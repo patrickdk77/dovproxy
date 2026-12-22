@@ -1,0 +1,633 @@
+service imap-login {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SASL-IR = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+  }
+  chroot = login
+  drop_priv_before_exec = no
+  executable = imap-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  inet_listener imap_haproxy {
+    haproxy = yes
+    port = 10143
+  }
+  inet_listener imaps_haproxy {
+    haproxy = yes
+    port = 10993
+    ssl = yes
+  }
+  unix_listener "srv.imap-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+service pop3-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = pop3-login
+  group = 
+  privileged_group = 
+  protocol = pop3
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  inet_listener pop3_haproxy {
+    haproxy = yes
+    port = 10110
+  }
+  unix_listener "srv.pop3-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener pop3 {
+    port = 110
+  }
+  inet_listener pop3s {
+    port = 995
+    ssl = yes
+  }
+}
+service managesieve-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = managesieve-login
+  group = 
+  privileged_group = 
+  protocol = sieve
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  inet_listener sieve {
+    port = 4190
+  }
+  inet_listener sieve_haproxy {
+    haproxy = yes
+    port = 14190
+  }
+  unix_listener "srv.managesieve-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+}
+service anvil {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = anvil
+  group = 
+  idle_kill_interval = infinite
+  privileged_group = 
+  process_limit = 1
+  process_min_avail = 1
+  protocol = 
+  reuse_port = no
+  type = anvil
+  user = 
+  unix_listener anvil {
+    group = $SET:default_internal_group
+    mode = 0660
+  }
+  unix_listener anvil-auth-penalty {
+    group = $SET:default_internal_group
+    mode = 0660
+    type = penalty
+  }
+  unix_listener anvil-connect-limit {
+    group = $SET:default_internal_group
+    mode = 0660
+    type = connect-limit
+  }
+}
+service auth {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = auth
+  group = 
+  privileged_group = 
+  process_limit = 1
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener auth-client {
+    mode = 0600
+    type = auth
+    user = $SET:default_internal_user
+  }
+  unix_listener auth-login {
+    mode = 0600
+    type = login
+    user = $SET:default_internal_user
+  }
+  unix_listener auth-token {
+    mode = 0666
+    type = token
+  }
+  unix_listener auth-master {
+    mode = 0600
+    type = master
+  }
+  unix_listener auth-userdb {
+    group = $SET:default_internal_group
+    mode = 0666
+    type = userdb
+    user = $SET:default_internal_user
+  }
+  unix_listener login/login {
+    mode = 0666
+    type = login
+  }
+  unix_listener token-login/tokenlogin {
+    mode = 0666
+    type = token-login
+  }
+}
+service auth-worker {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = auth -w
+  group = 
+  privileged_group = 
+  process_limit = 30
+  protocol = 
+  reuse_port = no
+  type = worker
+  user = 
+  unix_listener auth-worker {
+    mode = 0600
+    user = $SET:default_internal_user
+  }
+}
+service config {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = config
+  group = 
+  idle_kill_interval = infinite
+  privileged_group = 
+  protocol = 
+  reuse_port = no
+  type = config
+  user = 
+  unix_listener config {
+    mode = 0600
+  }
+}
+service dict {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = dict
+  group = 
+  privileged_group = 
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener dict {
+    group = $SET:default_internal_group
+    mode = 0660
+  }
+}
+service dict-async {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = dict
+  group = 
+  privileged_group = 
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener dict-async {
+    group = $SET:default_internal_group
+    mode = 0660
+  }
+}
+service dict-expire {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = dict-expire
+  group = 
+  privileged_group = 
+  process_limit = 1
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+}
+service dns-client {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = dns-client
+  group = 
+  privileged_group = 
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener dns-client {
+    mode = 0666
+  }
+  unix_listener login/dns-client {
+    mode = 0666
+  }
+}
+service doveadm {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = doveadm-server
+  extra_groups = 
+  group = 
+  privileged_group = 
+  protocol = 
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = 
+  unix_listener doveadm-server {
+    mode = 0600
+    type = tcp
+  }
+}
+service health-check {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = yes
+  executable = script -p health-check.sh
+  group = 
+  privileged_group = 
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+}
+service imap {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    SASL-IR = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SORT = yes
+    "SORT=DISPLAY" = yes
+    "THREAD=REFERENCES" = yes
+    "THREAD=REFS" = yes
+    "THREAD=ORDEREDSUBJECT" = yes
+    MULTIAPPEND = yes
+    URL-PARTIAL = yes
+    CATENATE = yes
+    UNSELECT = yes
+    CHILDREN = yes
+    NAMESPACE = yes
+    UIDPLUS = yes
+    LIST-EXTENDED = yes
+    "I18NLEVEL=1" = yes
+    CONDSTORE = yes
+    QRESYNC = yes
+    ESEARCH = yes
+    ESORT = yes
+    SEARCHRES = yes
+    WITHIN = yes
+    "CONTEXT=SEARCH" = yes
+    LIST-STATUS = yes
+    BINARY = yes
+    MOVE = yes
+    REPLACE = yes
+    "SNIPPET=FUZZY" = yes
+    "PREVIEW=FUZZY" = yes
+    PREVIEW = yes
+    SPECIAL-USE = yes
+    "STATUS=SIZE" = yes
+    SAVEDATE = yes
+    "COMPRESS=DEFLATE" = yes
+    INPROGRESS = yes
+    NOTIFY = yes
+    METADATA = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+    "UTF8=ACCEPT" = yes
+  }
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = imap
+  extra_groups = 
+  group = 
+  privileged_group = 
+  process_limit = 1024
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = 
+  unix_listener imap-master {
+    mode = 0600
+    type = master
+    user = $SET:default_internal_user
+  }
+  unix_listener login/imap {
+    mode = 0666
+    type = login
+  }
+  unix_listener "srv.imap/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+}
+service imap-hibernate {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = imap-hibernate
+  group = 
+  privileged_group = 
+  protocol = imap
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener imap-hibernate {
+    group = $SET:default_internal_group
+    mode = 0660
+  }
+  unix_listener "srv.imap-hibernate/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+}
+service imap-urlauth {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = imap-urlauth
+  group = 
+  privileged_group = 
+  process_limit = 1024
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener token-login/imap-urlauth {
+    mode = 0666
+  }
+}
+service imap-urlauth-login {
+  chroot = token-login
+  drop_priv_before_exec = no
+  executable = imap-urlauth-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  unix_listener imap-urlauth {
+    mode = 0666
+  }
+}
+service imap-urlauth-worker {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = imap-urlauth-worker
+  extra_groups = 
+  group = 
+  privileged_group = 
+  process_limit = 1024
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = 
+  unix_listener imap-urlauth-worker {
+    mode = 0600
+    user = $SET:default_internal_user
+  }
+}
+service indexer {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = indexer
+  group = 
+  privileged_group = 
+  process_limit = 1
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener indexer {
+    mode = 0666
+  }
+}
+service indexer-worker {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = indexer-worker
+  extra_groups = 
+  group = 
+  privileged_group = 
+  process_limit = 10
+  protocol = 
+  restart_request_count = 1
+  reuse_port = no
+  type = worker
+  user = 
+  unix_listener indexer-worker {
+    mode = 0600
+    user = $SET:default_internal_user
+  }
+  unix_listener "srv.indexer-worker/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+}
+service lmtp {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = lmtp
+  extra_groups = $SET:default_internal_group
+  group = 
+  privileged_group = 
+  protocol = lmtp
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = 
+  unix_listener lmtp {
+    mode = 0666
+  }
+}
+service log {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = log
+  group = 
+  idle_kill_interval = infinite
+  privileged_group = 
+  process_limit = 1
+  protocol = 
+  reuse_port = no
+  type = log
+  user = 
+  unix_listener log-errors {
+    mode = 0600
+    type = errors
+  }
+}
+service managesieve {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = managesieve
+  extra_groups = $SET:default_internal_group
+  group = 
+  privileged_group = 
+  protocol = sieve
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = 
+  unix_listener login/sieve {
+    mode = 0666
+  }
+  unix_listener "srv.managesieve/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+}
+service pop3 {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = pop3
+  extra_groups = 
+  group = 
+  privileged_group = 
+  process_limit = 1024
+  protocol = pop3
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = 
+  unix_listener login/pop3 {
+    mode = 0666
+  }
+  unix_listener "srv.pop3/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+}
+service stats {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = stats
+  group = 
+  idle_kill_interval = infinite
+  privileged_group = 
+  process_limit = 1
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+  unix_listener login/stats-writer {
+    mode = 0600
+    type = writer
+    user = $SET:default_login_user
+  }
+  unix_listener stats-reader {
+    mode = 0600
+    type = reader
+  }
+  unix_listener stats-writer {
+    group = $SET:default_internal_group
+    mode = 0660
+    type = writer
+  }
+}
+service submission {
+  chroot = 
+  client_limit = 1
+  drop_priv_before_exec = no
+  executable = submission
+  extra_groups = 
+  group = 
+  privileged_group = 
+  process_limit = 1024
+  protocol = submission
+  restart_request_count = 1
+  reuse_port = no
+  type = 
+  user = 
+  unix_listener login/submission {
+    mode = 0666
+  }
+  unix_listener "srv.submission/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+}
+service submission-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = submission-login
+  group = 
+  privileged_group = 
+  protocol = submission
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  submission_max_mail_size = unlimited
+  unix_listener "srv.submission-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener submission {
+    port = 587
+  }
+  inet_listener submissions {
+    port = 465
+    ssl = yes
+  }
+}
+service welcome {
+  chroot = 
+  drop_priv_before_exec = no
+  executable = 
+  group = 
+  privileged_group = 
+  protocol = 
+  reuse_port = no
+  type = 
+  user = $SET:default_internal_user
+}

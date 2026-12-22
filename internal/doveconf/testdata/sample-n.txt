@@ -1,0 +1,122 @@
+# 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf
+# Pigeonhole version 2.4.5 (742bb892)
+# 3 default setting changes since version 2.4.5
+dovecot_config_version = 2.4.5
+auth_allow_cleartext = yes
+dovecot_storage_version = 2.4.0
+haproxy_trusted_networks = 192.0.2.128/26
+login_trusted_networks = 192.0.2.128/25 203.0.113.99
+protocols = imap pop3 lmtp sieve
+ssl_cipher_list = ALL:!aNULL:!eNULL:!LOW:!MD5:!PSK:!SRP
+ssl_min_protocol = ANY
+ssl_server {
+  cert_file = /etc/dovecot/tls/default.crt
+  dh_file = /etc/dovecot/tls/dh.pem
+  key_file = # hidden, use -P to show it
+}
+service imap-login {
+  inet_listener imap_haproxy {
+    haproxy = yes
+    port = 10143
+  }
+  inet_listener imaps_haproxy {
+    haproxy = yes
+    port = 10993
+    ssl = yes
+  }
+}
+service pop3-login {
+  inet_listener pop3_haproxy {
+    haproxy = yes
+    port = 10110
+  }
+}
+service managesieve-login {
+  inet_listener sieve {
+    port = 4190
+  }
+  inet_listener sieve_haproxy {
+    haproxy = yes
+    port = 14190
+  }
+}
+local 192.0.2.128/25 {
+  mail_max_userip_connections = 20
+}
+local 203.0.113.0/25 {
+  mail_max_userip_connections = 30
+}
+local_name imap.example.com {
+  ssl_server {
+    cert_file = /etc/dovecot/tls/imap.example.com.crt
+    key_file = # hidden, use -P to show it
+  }
+}
+local_name mail.example.com {
+  ssl_server {
+    cert_file = /etc/dovecot/tls/mail.example.com.crt
+    key_file = # hidden, use -P to show it
+  }
+}
+local_name pop3.example.net {
+  ssl_server {
+    cert_file = /etc/dovecot/tls/pop3.example.net.crt
+    key_file = # hidden, use -P to show it
+  }
+}
+local_name sieve.example.org {
+  ssl_server {
+    cert_file = /etc/dovecot/tls/sieve.example.org.crt
+    key_file = # hidden, use -P to show it
+  }
+}
+local 192.0.2.0/25 {
+  login_greeting = Test local 192.0.2.0/25
+  ssl_peer_certificate_fingerprint_hash = sha512
+  ssl_server {
+    request_client_cert = any-cert
+  }
+}
+remote 198.51.100.0/24 {
+  imap_capability {
+    XTEST = yes
+    IDLE = no
+  }
+  imap_id_send {
+    name = Test
+    version = 2
+  }
+  imap_literal_minus = yes
+  login_greeting = Test remote 198.51.100.0/24
+  managesieve_extlists_capability = test-list
+  managesieve_notify_capability {
+    xtest = yes
+  }
+}
+local 203.0.113.128/25 {
+  auth_allow_cleartext = no
+  ssl = required
+  ssl_server {
+    ca_file = /etc/dovecot/tls/ca.crt
+    request_client_cert = yes
+    require_crl = no
+  }
+}
+local_name alt.lab.test {
+  ssl_server {
+    alt_cert_file = /etc/dovecot/tls/alt-rsa.crt
+    alt_key_file = # hidden, use -P to show it
+    cert_file = /etc/dovecot/tls/alt.lab.test.crt
+    key_file = # hidden, use -P to show it
+  }
+}
+local_name ciphers.lab.test {
+  ssl_cipher_list = HIGH:@SECLEVEL=2
+}
+local_name clientcert.lab.test {
+  ssl_server {
+    ca_file = /etc/dovecot/tls/ca.crt
+    request_client_cert = yes
+    require_crl = no
+  }
+}

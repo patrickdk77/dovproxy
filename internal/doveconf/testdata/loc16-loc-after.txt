@@ -1,0 +1,62 @@
+=== doveconf -P -n
+# 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf
+# Pigeonhole version 2.4.5 (742bb892)
+# 3 default setting changes since version 2.4.5
+dovecot_config_version = 2.4.5
+auth_allow_cleartext = yes
+dovecot_storage_version = 2.4.5
+haproxy_trusted_networks = 127.0.0.0/8
+protocols = imap
+ssl_server {
+  cert_file = /etc/tls/tls.crt
+  key_file = /etc/tls/tls.key
+}
+passdb static {
+  password = x
+}
+service imap-login {
+  inet_listener imaps_haproxy {
+    haproxy = yes
+    port = 10993
+    ssl = yes
+  }
+}
+local 192.0.2.0/24 {
+  local 192.0.2.16/28 {
+    ssl_cipher_list = ECDHE-ECDSA-AES256-GCM-SHA384
+  }
+}
+protocol imap {
+  ssl_cipher_list = ECDHE-ECDSA-CHACHA20-POLY1305
+}
+=== doveconf [raw] -P -n
+# 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf
+# Pigeonhole version 2.4.5 (742bb892)
+# 3 default setting changes since version 2.4.5
+dovecot_config_version = 2.4.5
+auth_allow_cleartext = yes
+dovecot_storage_version = 2.4.5
+haproxy_trusted_networks = 127.0.0.0/8
+protocols = imap
+ssl_server {
+  cert_file = /etc/tls/tls.crt
+  key_file = /etc/tls/tls.key
+}
+passdb static {
+  password = x
+}
+service imap-login {
+  inet_listener imaps_haproxy {
+    haproxy = yes
+    port = 10993
+    ssl = yes
+  }
+}
+local 192.0.2.0/24 {
+  local 192.0.2.16/28 {
+    ssl_cipher_list = ECDHE-ECDSA-AES256-GCM-SHA384
+  }
+}
+protocol imap {
+  ssl_cipher_list = ECDHE-ECDSA-CHACHA20-POLY1305
+}
