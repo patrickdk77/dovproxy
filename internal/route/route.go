@@ -30,6 +30,20 @@ type EpochRouter interface {
 	RouteEpoch(user string) (Backend, uint64, error)
 }
 
+// NowRouter routes from what this proxy has now: it never waits and never asks the
+// leader.
+type NowRouter interface {
+	RouteNow(user string) (Backend, error)
+}
+
+// Now routes user with r's RouteNow, or with its Route when r has none.
+func Now(r Router, user string) (Backend, error) {
+	if nr, ok := r.(NowRouter); ok {
+		return nr.RouteNow(user)
+	}
+	return r.Route(user)
+}
+
 type Static struct {
 	table atomic.Pointer[table]
 	gen   atomic.Uint64
@@ -124,7 +138,7 @@ func (s *Static) Len() int {
 }
 
 func LoadFile(path string) (map[string]string, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 	if err != nil {
 		return nil, err
 	}

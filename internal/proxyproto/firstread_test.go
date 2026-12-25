@@ -27,11 +27,15 @@ func TestV2HeaderInFirstRead(t *testing.T) {
 		cl, sv := net.Pipe()
 		go func() {
 			for _, w := range c.writes {
-				cl.Write(w)
+				if _, err := cl.Write(w); err != nil {
+					return
+				}
 				time.Sleep(50 * time.Millisecond)
 			}
 		}()
-		sv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := sv.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		r := bufio.NewReaderSize(sv, ReadSize)
 		_, err := Read(r)
 		got := ""
@@ -44,17 +48,17 @@ func TestV2HeaderInFirstRead(t *testing.T) {
 		if err != nil && r.Buffered() != 0 {
 			t.Errorf("%s: %d bytes left unread after the refusal", c.name, r.Buffered())
 		}
-		cl.Close()
-		sv.Close()
+		_ = cl.Close()
+		_ = sv.Close()
 	}
 
 	// A 1500 byte header, HAPROXY_READ_SIZE, arrives in one read, and the command
 	// after it stays for the session.
 	body := []byte{203, 0, 113, 7, 127, 0, 0, 1, 0x0f, 0xa0, 0, 143}
 	body = append(body, 0xEE)
-	body = binary.BigEndian.AppendUint16(body, uint16(1500-16-len(body)-2))
+	body = binary.BigEndian.AppendUint16(body, u16(1500-16-len(body)-2))
 	body = append(body, make([]byte, 1500-16-len(body))...)
-	hdr := append(append(append([]byte{}, v2sig...), 0x21, 0x11), byte(len(body)>>8), byte(len(body)))
+	hdr := binary.BigEndian.AppendUint16(append(append([]byte{}, v2sig...), 0x21, 0x11), u16(len(body)))
 	hdr = append(hdr, body...)
 	r := bufio.NewReaderSize(bytes.NewReader(append(hdr, "a NOOP\r\n"...)), ReadSize)
 	if _, err := Read(r); err != nil {
@@ -63,7 +67,7 @@ func TestV2HeaderInFirstRead(t *testing.T) {
 	if rest, _ := r.ReadString('\n'); rest != "a NOOP\r\n" {
 		t.Errorf("after the header: %q", rest)
 	}
-	hdr = append(append(append([]byte{}, v2sig...), 0x21, 0x11), byte((len(body)+1)>>8), byte(len(body)+1))
+	hdr = binary.BigEndian.AppendUint16(append(append([]byte{}, v2sig...), 0x21, 0x11), u16(len(body)+1))
 	hdr = append(append(hdr, body...), 0)
 	if _, err := Read(bufio.NewReaderSize(bytes.NewReader(hdr), ReadSize)); !errors.As(err, new(PeekError)) {
 		t.Errorf("1501 byte header: %v", err)

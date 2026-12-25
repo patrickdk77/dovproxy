@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -52,19 +53,9 @@ func verifyRaw(t *testing.T, b *Built, ders ...[]byte) (bool, string) {
 
 func hexDER(t *testing.T, s string) []byte {
 	t.Helper()
-	var out []byte
-	for _, f := range strings.Split(s, ":") {
-		var b byte
-		for _, c := range f {
-			b <<= 4
-			switch {
-			case c >= '0' && c <= '9':
-				b |= byte(c - '0')
-			default:
-				b |= byte(c-'a') + 10
-			}
-		}
-		out = append(out, b)
+	out, err := hex.DecodeString(strings.ReplaceAll(s, ":", ""))
+	if err != nil {
+		t.Fatal(err)
 	}
 	return out
 }
@@ -105,10 +96,17 @@ func TestInvalidExtensions(t *testing.T) {
 		if minimum != "" {
 			sub += ":" + minimum
 		}
-		subtree := hexDER(t, sub)
-		st := append([]byte{0x30, byte(len(subtree))}, subtree...)
-		perm := append([]byte{0xa0, byte(len(st))}, st...)
-		return pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 30}, Critical: true, Value: append([]byte{0x30, byte(len(perm))}, perm...)}
+		der := func(tag byte, body []byte) []byte {
+			n := len(body)
+			if n < 0 || n > 127 {
+				t.Fatalf("DER body of %d bytes", n)
+				return nil
+			}
+			return append([]byte{tag, byte(n)}, body...)
+		}
+		st := der(0x30, hexDER(t, sub))
+		perm := der(0xa0, st)
+		return pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 30}, Critical: true, Value: der(0x30, perm)}
 	}
 	for minimum, want := range map[string]bool{"": true, "80:02:00:00": false} {
 		in, ik := p.intermediate(t, []pkix.Extension{nc(minimum)}, nil)
@@ -186,14 +184,15 @@ func TestConstructedNameStrings(t *testing.T) {
 	}
 }
 
-// A malformed PEM block fails the whole CA or certificate file.
+// A malformed PEM block fails the whole CA or certificate file, and the context fails
+// with Dovecot's text for a context that fails to load.
 func TestMalformedPEMFailsTheFile(t *testing.T) {
 	p := newPKI(t)
 	good := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.ca.Raw})
 	bad := p.write(t, "bad-ca.pem")
 	writeFile(t, bad, append(append([]byte{}, good...), []byte("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n")...))
 	b := buildWith(t, p, func(st *doveconf.Settings) { st.CAFile = bad })
-	if b.Err == nil || !strings.HasPrefix(b.Err.Error(), "Couldn't parse ssl_server_ca_file: ") {
+	if b.Err == nil || !strings.HasPrefix(b.Err.Error(), "Couldn't initialize SSL server context: Couldn't parse ssl_server_ca_file: ") {
 		t.Errorf("CA file with bad base64: %v", b.Err)
 	}
 	certFile, keyFile := p.server(t)
@@ -204,7 +203,7 @@ func TestMalformedPEMFailsTheFile(t *testing.T) {
 	b = buildWith(t, p, func(st *doveconf.Settings) {
 		st.CertFile, st.KeyFile, st.RequestClientCert, st.CAFile = cut, keyFile, "no", ""
 	})
-	if b.Err == nil || !strings.HasPrefix(b.Err.Error(), "Can't load SSL certificate (ssl_server_cert_file setting): ") {
+	if b.Err == nil || !strings.HasPrefix(b.Err.Error(), "Couldn't initialize SSL server context: Can't load SSL certificate (ssl_server_cert_file setting): ") {
 		t.Errorf("chain cut short: %v", b.Err)
 	}
 }
@@ -261,7 +260,7 @@ func TestAltCertificateWithoutKey(t *testing.T) {
 	if b.Err != nil || len(b.certs) != 1 || b.certs[0].Leaf.Subject.CommonName != "renewed" {
 		t.Errorf("same-key alternative without a key: %v %d", b.Err, len(b.certs))
 	}
-	wk, _ := rsa.GenerateKey(rand.Reader, 1024)
+	wk, _ := rsa.GenerateKey(rand.Reader, 1024) // #nosec G403 -- a weak key on purpose, to test its refusal
 	wt := &x509.Certificate{SerialNumber: big.NewInt(1024), Subject: pkix.Name{CommonName: "weak int"}, IsCA: true, BasicConstraintsValid: true,
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	wder, _ := x509.CreateCertificate(rand.Reader, wt, wt, &wk.PublicKey, wk)
@@ -332,19 +331,23 @@ func TestTLS13TicketsWithoutStatelessOnes(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				s := tls.Server(ss, cfg)
-				err := s.Handshake()
+				err := s.HandshakeContext(t.Context())
 				if err == nil {
-					s.Write([]byte("x"))
+					_, err = s.Write([]byte("x"))
 				}
-				ss.Close()
+				_ = ss.Close()
 				done <- err
 			}()
-			cs.SetDeadline(time.Now().Add(5 * time.Second))
-			cl := tls.Client(cs, &tls.Config{ServerName: "lab.test", InsecureSkipVerify: true, ClientSessionCache: cache, MinVersion: c.version, MaxVersion: c.version})
-			if err := cl.Handshake(); err != nil {
+			if err := cs.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			cl := tls.Client(cs, &tls.Config{ServerName: "lab.test", RootCAs: inlineRoots(t), ClientSessionCache: cache, MinVersion: c.version, MaxVersion: c.version})
+			if err := cl.HandshakeContext(t.Context()); err != nil {
 				t.Fatalf("%q %s %x, handshake %d: %v", c.opts, c.request, c.version, i, err)
 			}
-			cl.Read(make([]byte, 1))
+			if _, err := cl.Read(make([]byte, 1)); err != nil {
+				t.Fatalf("%q %s %x, handshake %d: read: %v", c.opts, c.request, c.version, i, err)
+			}
 			if err := <-done; err != nil || cl.ConnectionState().DidResume {
 				t.Errorf("%q %s %x, handshake %d: server %v, resumed %v", c.opts, c.request, c.version, i, err, cl.ConnectionState().DidResume)
 			}
@@ -352,7 +355,7 @@ func TestTLS13TicketsWithoutStatelessOnes(t *testing.T) {
 			if ok := cache.puts > 0; ok != c.ticket {
 				t.Errorf("%q %s %x, handshake %d: ticket %v, want %v", c.opts, c.request, c.version, i, ok, c.ticket)
 			}
-			cs.Close()
+			_ = cs.Close()
 		}
 	}
 }

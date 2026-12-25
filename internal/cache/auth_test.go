@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -116,6 +117,64 @@ func TestAuthCacheSweeps(t *testing.T) {
 	}
 }
 
+// The drop records of failed logins go once they are older than the TTL, while no
+// login is stored.
+func TestAuthCacheDropRecordsSweepWithoutAStore(t *testing.T) {
+	c := NewAuthCache(time.Minute)
+	now := time.Unix(1000, 0)
+	c.now = func() time.Time { return now }
+	c.Mark()
+	for i := range 1000 {
+		c.DropUser(fmt.Sprintf("spray%d@example.com", i))
+	}
+	now = now.Add(30 * time.Second)
+	c.Mark()
+	c.DropUser("half@example.com")
+	if n := len(c.drops); n != 1001 {
+		t.Fatalf("%d drop records within the TTL, want 1001", n)
+	}
+	now = now.Add(31 * time.Second)
+	c.DropUser("late@example.com")
+	if n := len(c.drops); n != 2 {
+		t.Fatalf("%d drop records a TTL after the first drops, want 2", n)
+	}
+	for _, u := range []string{"half@example.com", "late@example.com"} {
+		if _, ok := c.drops[u]; !ok {
+			t.Errorf("the drop record of %s went within the TTL", u)
+		}
+	}
+}
+
+// A drop files a record only while the newest Mark is younger than the TTL. A store
+// from an older Mark is refused for its age, so a record could refuse nothing.
+func TestAuthCacheDropRecordsNeedAYoungMark(t *testing.T) {
+	c := NewAuthCache(time.Minute)
+	now := time.Unix(1000, 0)
+	c.now = func() time.Time { return now }
+	for i := range 1000 {
+		c.DropUser(fmt.Sprintf("spray%d@example.com", i))
+	}
+	if n := len(c.drops); n != 0 {
+		t.Fatalf("%d drop records with no Mark, want 0", n)
+	}
+	m := c.Mark()
+	now = now.Add(59 * time.Second)
+	c.DropUser("young@example.com")
+	if _, ok := c.drops["young@example.com"]; !ok {
+		t.Fatal("no drop record while a Mark is younger than the TTL")
+	}
+	now = now.Add(time.Second)
+	c.DropUser("old@example.com")
+	if _, ok := c.drops["old@example.com"]; ok {
+		t.Fatal("a drop record once the newest Mark is as old as the TTL")
+	}
+	k := c.Key("PLAIN", nil, []string{"old"})
+	c.PutLogin(k, "old@example.com", okReply("old@example.com"), Userdb{}, m)
+	if _, _, ok := c.GetLogin(k); ok {
+		t.Fatal("a store from a Mark as old as the TTL")
+	}
+}
+
 func TestAuthCacheReturnsCopies(t *testing.T) {
 	c := NewAuthCache(time.Minute)
 	k := c.Key("PLAIN", nil, []string{"x"})
@@ -176,5 +235,68 @@ func TestAuthCacheOriginalUser(t *testing.T) {
 		if n := c.DropUser(drop); n != 1 || c.Len() != 0 || len(c.byUser) != 0 {
 			t.Errorf("DropUser(%q) dropped %d, left %d entries and %d names", drop, n, c.Len(), len(c.byUser))
 		}
+	}
+}
+
+// PutLogin keeps the userdb reply with the OK reply, and Put keeps none.
+func TestAuthCacheUserdbFields(t *testing.T) {
+	c := NewAuthCache(time.Minute)
+	k := c.Key("PLAIN", nil, []string{"a"})
+	udb := Userdb{User: "robert@example.com", Fields: []authclient.Param{authclient.KV("dovproxy_backend", "b1")}}
+	c.PutLogin(k, "alice@example.com", okReply("alice@example.com"), udb, c.Mark())
+	udb.Fields[0].Value = "changed"
+	rep, got, ok := c.GetLogin(k)
+	if !ok || got.User != "robert@example.com" || len(got.Fields) != 1 || got.Fields[0] != authclient.KV("dovproxy_backend", "b1") ||
+		rep.Fields[0].Value != "alice@example.com" {
+		t.Fatalf("GetLogin = %+v %+v %v", rep, got, ok)
+	}
+	c.Put(k, "alice@example.com", okReply("alice@example.com"))
+	if _, got, ok := c.GetLogin(k); !ok || got.User != "" || got.Fields != nil {
+		t.Fatalf("after Put: %+v %v", got, ok)
+	}
+}
+
+// A login whose entry is stored after its userdb lookup stores nothing when a failed
+// login dropped its user, or its original_user, after auth's OK, or when the TTL
+// changed since. A drop before the OK, or of another user, changes nothing.
+func TestAuthCacheDropSinceMark(t *testing.T) {
+	now := time.Unix(1000, 0)
+	rep := authclient.Reply{Kind: "OK", Fields: []authclient.Param{authclient.KV("user", "alice@example.com"), authclient.KV("original_user", "Alice.Old@example.com")}}
+	for _, c := range []struct {
+		name   string
+		before func(c *AuthCache)
+		after  func(c *AuthCache)
+		stored bool
+	}{
+		{"no drop", nil, nil, true},
+		{"the user dropped before the OK", func(c *AuthCache) { c.DropUser("alice@example.com") }, nil, true},
+		{"another user dropped", nil, func(c *AuthCache) { c.DropUser("bob@example.com") }, true},
+		{"the user dropped", nil, func(c *AuthCache) { c.DropUser("Alice@Example.com") }, false},
+		{"the original user dropped", nil, func(c *AuthCache) { c.DropUser("alice.old@example.com") }, false},
+		{"the TTL changed", nil, func(c *AuthCache) { c.SetTTL(2 * time.Minute) }, false},
+		{"the same TTL again", nil, func(c *AuthCache) { c.SetTTL(time.Minute) }, true},
+		{"the OK is as old as the TTL", nil, func(*AuthCache) { now = now.Add(time.Minute) }, false},
+		{"a drop that a sweep forgot", nil, func(c *AuthCache) {
+			c.DropUser("alice@example.com")
+			now = now.Add(time.Minute)
+			c.Put(c.Key("PLAIN", nil, []string{"sweep"}), "carol@example.com", okReply("carol@example.com"))
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ac := NewAuthCache(time.Minute)
+			ac.now = func() time.Time { return now }
+			if c.before != nil {
+				c.before(ac)
+			}
+			k := ac.Key("PLAIN", nil, []string{c.name})
+			m := ac.Mark()
+			if c.after != nil {
+				c.after(ac)
+			}
+			ac.PutLogin(k, "alice@example.com", rep, Userdb{User: "alice@example.com"}, m)
+			if _, _, ok := ac.GetLogin(k); ok != c.stored {
+				t.Fatalf("stored %v, want %v", ok, c.stored)
+			}
+		})
 	}
 }

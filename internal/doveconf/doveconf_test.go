@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +16,7 @@ import (
 
 func readFile(t *testing.T, p string) []byte {
 	t.Helper()
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Clean(p))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,8 +32,9 @@ func TestParseDumps(t *testing.T) {
 	if il == nil {
 		t.Fatal("no service imap-login")
 	}
-	var names []string
-	for _, l := range il.Children("inet_listener") {
+	lns := il.Children("inet_listener")
+	names := make([]string, 0, len(lns))
+	for _, l := range lns {
 		names = append(names, l.Name)
 	}
 	if !slices.Equal(names, []string{"imap_haproxy", "imaps_haproxy", "imap", "imaps"}) {
@@ -146,9 +148,10 @@ func TestLoadSampleFixture(t *testing.T) {
 		t.Errorf("%d local names", len(snap.LocalNames))
 	}
 	// The local blocks set login_greeting and ssl, so every name gets its own runs;
-	// the -n dump and the listener query also run without -x.
-	if snap.Runs != 105 || len(fx.Out) != 105 {
-		t.Errorf("runs %d, fixture entries %d, want 105", snap.Runs, len(fx.Out))
+	// the -n dump and the listener queries also run without -x. lmtp adds 14: service
+	// lmtp twice, ten contexts, the list defaults and one run of the lmtp settings.
+	if snap.Runs != 119 || len(fx.Out) != 119 {
+		t.Errorf("runs %d, fixture entries %d, want 119", snap.Runs, len(fx.Out))
 	}
 
 	pod := netip.MustParseAddr("192.0.2.158")
@@ -248,8 +251,17 @@ func (f *fakeConf) Run(_ context.Context, args ...string) ([]byte, error) {
 	if f.fail != "" && strings.Contains(line, f.fail) {
 		return nil, errors.New("doveconf: Fatal: lab failure")
 	}
+	if line == "-d -P lmtp_client_workarounds mail_plugins" {
+		return []byte("lmtp_client_workarounds = \nmail_plugins = \n"), nil
+	}
 	if strings.HasPrefix(line, "-d -P") {
 		return []byte(fakeDefaults), nil
+	}
+	if line == "-P -f protocol=master service/lmtp" {
+		return []byte("service lmtp {\n  unix_listener lmtp {\n    mode = 0666\n  }\n}\n"), nil
+	}
+	if strings.HasSuffix(line, " hostname recipient_delimiter lmtp_client_workarounds mail_plugins quota_mail_size mail_utf8_extensions") {
+		return []byte("hostname = \nrecipient_delimiter = +\nlmtp_client_workarounds = \nmail_plugins = \nquota_mail_size = unlimited\nmail_utf8_extensions = no\n"), nil
 	}
 	if line == "-P -n" {
 		return []byte("protocols = imap pop3 lmtp\nlocal 192.0.2.0/24 {\n  login_greeting = local\n}\nlocal_name a.example.com {\n  ssl_server {\n    cert_file = /a.crt\n  }\n}\nlocal_name b.example.com {\n  ssl_server {\n    cert_file = /a.crt\n  }\n}\nlocal_name c.example.com {\n  ssl_server {\n    cert_file = /c.crt\n  }\n}\n"), nil
@@ -475,7 +487,7 @@ func inNet(ip, network string) bool {
 }
 
 // Dovecot evaluates local blocks against the PROXY destination and remote
-// blocks against the client, at any address. In the lab the later block wins.
+// blocks against the client, at any address. Where both match, the later block wins.
 func TestLocalAndRemoteGroups(t *testing.T) {
 	f := &scriptConf{
 		protos: "imap pop3",
@@ -626,9 +638,14 @@ func TestFilterBlockKeepsNameRunsApart(t *testing.T) {
 		}
 	}
 	f := &scriptConf{
-		protos:   "imap pop3",
-		dump:     "local_name a.example.com {\n  ssl_min_protocol = TLSv1.3\n}\nlocal 203.0.113.0/24 {\n  doveadm_password = x\n}\nlocal_name b.example.com {\n  ssl_min_protocol = TLSv1.3\n}\n",
-		settings: func(_, _, _, name string) map[string]string { return nil },
+		protos: "imap pop3",
+		dump:   "local_name a.example.com {\n  ssl_min_protocol = TLSv1.3\n}\nlocal 203.0.113.0/24 {\n  doveadm_password = x\n}\nlocal_name b.example.com {\n  ssl_min_protocol = TLSv1.3\n}\n",
+		settings: func(_, _, _, name string) map[string]string {
+			if name != "" {
+				return map[string]string{"ssl_min_protocol": "TLSv1.3"}
+			}
+			return nil
+		},
 	}
 	if _, err := (&Loader{Runner: f}).Load(context.Background()); err != nil {
 		t.Fatal(err)
@@ -649,12 +666,33 @@ func TestAllSettingsOrder(t *testing.T) {
 		{"imap", "", "203.0.113.0", ""}:  c,
 	}}
 	for i := 0; i < 50; i++ {
-		var got []string
-		for _, st := range snap.AllSettings() {
+		all := snap.AllSettings()
+		got := make([]string, 0, len(all))
+		for _, st := range all {
 			got = append(got, st.CertFile)
 		}
 		if !slices.Equal(got, []string{"/a", "/b", "/c"}) {
 			t.Fatalf("run %d: order %v", i, got)
 		}
+	}
+}
+
+// The master refuses to start with listen set empty, and so does the load.
+func TestEmptyListenRefused(t *testing.T) {
+	fx, err := ReadFixture(readFile(t, "testdata/sample.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, k := range []string{"doveconf -P -n", "doveconf [raw] -P -n"} {
+		if v, ok := fx.Out[k]; ok {
+			fx.Out[k], n = append(append([]byte{}, v...), "listen = \n"...), n+1
+		}
+	}
+	if n == 0 {
+		t.Fatal("the fixture has no -n dump")
+	}
+	if _, err := (&Loader{Runner: fx}).Load(context.Background()); err == nil || err.Error() != "listen can't be set empty" {
+		t.Fatalf("got %v", err)
 	}
 }

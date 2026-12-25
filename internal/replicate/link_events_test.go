@@ -53,7 +53,9 @@ func TestCommitFailureWithTTLZeroRetriesLater(t *testing.T) {
 		r.dead = true
 		r.mu.Unlock()
 	})
-	r.st.db.Close()
+	if err := r.st.db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	r.mu.Lock()
 	r.eventLocked("u", time.Now(), nil)
 	r.mu.Unlock()
@@ -76,7 +78,7 @@ func TestBatchResultForAnotherEntryIsSkipped(t *testing.T) {
 		e2 = newEntry("u", time.Now())
 		r.local["u"] = e2
 		r.mu.Unlock()
-		io.WriteString(w, `{"results":[{}],"doveadm_ok":true}`)
+		_, _ = io.WriteString(w, `{"results":[{}],"doveadm_ok":true}`)
 	})
 	r.mu.Lock()
 	r.linkUp, r.linkID = true, "P/1"
@@ -103,7 +105,7 @@ func TestBatchResultsAfterNewHelloIgnored(t *testing.T) {
 		r.linkID = "P/2"
 		r.local["u"].acked = true
 		r.mu.Unlock()
-		io.WriteString(w, `{"results":[{"mine":true}],"doveadm_ok":true}`)
+		_, _ = io.WriteString(w, `{"results":[{"mine":true}],"doveadm_ok":true}`)
 	})
 	r.mu.Lock()
 	r.linkUp, r.linkID = true, "P/1"
@@ -121,7 +123,7 @@ func TestBatchResultsAfterNewHelloIgnored(t *testing.T) {
 func postJSON(h http.HandlerFunc, path string, v any) int {
 	body, _ := json.Marshal(v)
 	w := httptest.NewRecorder()
-	h(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)))
+	h(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, path, bytes.NewReader(body)))
 	return w.Code
 }
 
@@ -200,15 +202,15 @@ func TestClearDuringHelloKeepsCopy(t *testing.T) {
 	}
 }
 
-// writeAtomic replaces path with data and moves its mtime on.
-func writeAtomic(t *testing.T, path string, data []byte) {
+// copyAtomic replaces path with a copy of from and moves its mtime on.
+func copyAtomic(t *testing.T, from, path string) {
 	t.Helper()
 	tmp := path + ".new"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	copyFile(t, from, tmp)
+	later := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(tmp, later, later); err != nil {
 		t.Fatal(err)
 	}
-	later := time.Now().Add(2 * time.Second)
-	os.Chtimes(tmp, later, later)
 	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
@@ -225,22 +227,18 @@ func TestLinkReloadsTLSFiles(t *testing.T) {
 	fresh := t.TempDir()
 	testCA(t, fresh, "a", "b")
 	for _, n := range []string{"ca.crt", "a.crt", "a.key", "b.crt", "b.key"} {
-		data, err := os.ReadFile(filepath.Join(fresh, n))
-		if err != nil {
-			t.Fatal(err)
-		}
-		writeAtomic(t, filepath.Join(dir, n), data)
+		copyAtomic(t, filepath.Join(fresh, n), filepath.Join(dir, n))
 	}
 	nf, err := newLinkFiles(config.ReplicateTLS{CAFile: filepath.Join(fresh, "ca.crt"), CertFile: filepath.Join(fresh, "a.crt"), KeyFile: filepath.Join(fresh, "a.key")}, a.r.log)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: nf.clientConfig("127.0.0.1")}}
-	resp, err := cl.Post("https://"+b.cfg.Listen+"/v1/probe", "application/json", strings.NewReader("{}"))
+	resp, err := postProbe(t, cl, b.cfg.Listen)
 	if err != nil {
 		t.Fatalf("a certificate from the new CA, checked against the new CA: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	// a's client side: new connections must check b's new certificate with the
 	// new CA and present a's new one.
 	a.r.peer.http.CloseIdleConnections()
@@ -261,21 +259,21 @@ func TestDoveadmSecretReloadedAfter401(t *testing.T) {
 			http.Error(w, "no", http.StatusUnauthorized)
 			return
 		}
-		io.WriteString(w, `[["doveadmResponse",{"userList":["a"]},"c"]]`)
+		_, _ = io.WriteString(w, `[["doveadmResponse",{"userList":["a"]},"c"]]`)
 	}))
 	defer srv.Close()
 	file := filepath.Join(t.TempDir(), "key")
-	os.WriteFile(file, []byte("old\n"), 0o600)
+	mustWriteFile(t, file, []byte("old\n"))
 	d := &Doveadm{URL: srv.URL, APIKey: "old", SecretFile: file, HTTP: srv.Client()}
 	if _, err := d.Users(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(file, []byte("new\n"), 0o600)
+	mustWriteFile(t, file, []byte("new\n"))
 	want.Store("X-Dovecot-API " + "bmV3")
 	if _, err := d.Users(context.Background()); err != nil {
 		t.Fatalf("after the key changed: %v", err)
 	}
-	os.WriteFile(file, []byte("newer\n"), 0o600)
+	mustWriteFile(t, file, []byte("newer\n"))
 	want.Store("X-Dovecot-API " + "bmV3ZXI=")
 	if err := d.Ping(context.Background()); err != nil {
 		t.Fatalf("ping after the key changed: %v", err)
@@ -342,15 +340,19 @@ func TestRotationRetryWarnsOnce(t *testing.T) {
 	r.pollEvents(warned)
 	seq := r.seq
 	dir := filepath.Dir(b.cfg.Events.File)
-	os.Chmod(dir, 0o500)
-	defer os.Chmod(dir, 0o700)
+	if err := os.Chmod(dir, 0o500); err != nil { // #nosec G302 -- the test needs this mode so the rotation fails
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }() // #nosec G302 -- gives the directory its bits back for the cleanup
 	for range 5 {
 		r.maybeRotate(context.Background(), warned)
 	}
 	if n := logCount(b, "rotating the event file failed"); n != 1 {
 		t.Fatalf("%d log lines for one failing rotation", n)
 	}
-	os.Chmod(dir, 0o700)
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- gives the directory its bits back for the cleanup
+		t.Fatal(err)
+	}
 	r.maybeRotate(context.Background(), warned)
 	if _, err := os.Stat(fmt.Sprintf("%s.%d", b.cfg.Events.File, seq)); err != nil {
 		t.Fatalf("the rotation after the failures did not use number %d: %v", seq, err)
@@ -364,7 +366,7 @@ func TestReopenRetryWarnsOnce(t *testing.T) {
 	r := b.build()
 	name := b.cfg.Events.File + ".1"
 	writeEvents(t, name, "u")
-	f, _ := os.Open(name)
+	f, _ := os.Open(filepath.Clean(name))
 	r.files = append([]*evFile{{rec: fileRec{Name: name}, f: f, rotated: true}}, r.files...)
 	warned := map[string]bool{}
 	for range 4 {
@@ -428,7 +430,7 @@ func TestHeldCheckBacksOff(t *testing.T) {
 	r := b.build()
 	name := b.cfg.Events.File + ".1"
 	writeEvents(t, name, "u")
-	f, _ := os.Open(name)
+	f, _ := os.Open(filepath.Clean(name))
 	r.files = append([]*evFile{{rec: fileRec{Name: name}, f: f, rotated: true, reopened: true}}, r.files...)
 	var checks int
 	r.held = func(string, uint64, uint64) (bool, error) { checks++; return true, nil }
@@ -448,20 +450,20 @@ func TestHeldCheckBacksOff(t *testing.T) {
 func TestRetireNeedsDovecotMaster(t *testing.T) {
 	dir := t.TempDir()
 	proc, base := filepath.Join(dir, "proc"), filepath.Join(dir, "run")
-	os.MkdirAll(base, 0o700)
+	mustMkdirAll(t, base)
 	if err := masterRunning(proc, base); err == nil {
 		t.Fatal("no master.pid passed")
 	}
-	os.WriteFile(filepath.Join(base, "master.pid"), []byte("4242\n"), 0o600)
+	mustWriteFile(t, filepath.Join(base, "master.pid"), []byte("4242\n"))
 	if err := masterRunning(proc, base); err == nil {
 		t.Fatal("a master not in the process table passed")
 	}
-	os.MkdirAll(filepath.Join(proc, "4242"), 0o700)
-	os.WriteFile(filepath.Join(proc, "4242", "comm"), []byte("sleep\n"), 0o600)
+	mustMkdirAll(t, filepath.Join(proc, "4242"))
+	mustWriteFile(t, filepath.Join(proc, "4242", "comm"), []byte("sleep\n"))
 	if err := masterRunning(proc, base); err == nil {
 		t.Fatal("another program under the master's PID passed")
 	}
-	os.WriteFile(filepath.Join(proc, "4242", "comm"), []byte("dovecot\n"), 0o600)
+	mustWriteFile(t, filepath.Join(proc, "4242", "comm"), []byte("dovecot\n"))
 	if err := masterRunning(proc, base); err != nil {
 		t.Fatalf("the master: %v", err)
 	}
@@ -469,15 +471,29 @@ func TestRetireNeedsDovecotMaster(t *testing.T) {
 	r := b.build()
 	r.baseDir = base
 	name := filepath.Join(dir, "replicate.jsonl.1")
-	os.WriteFile(name, []byte("x\n"), 0o600)
+	mustWriteFile(t, name, []byte("x\n"))
 	fi, _ := os.Stat(name)
 	dv, ino := fileID(fi)
 	if held, err := r.heldByDovecot(proc, name, dv, ino); held || err != nil {
 		t.Fatalf("with the master and no holder: %v %v", held, err)
 	}
-	os.WriteFile(filepath.Join(proc, "4242", "comm"), []byte("sleep\n"), 0o600)
+	mustWriteFile(t, filepath.Join(proc, "4242", "comm"), []byte("sleep\n"))
 	if held, err := r.heldByDovecot(proc, name, dv, ino); !held || err == nil {
 		t.Fatalf("without the master: held %v err %v", held, err)
+	}
+}
+
+func TestEmptyBaseDirKeepsRotatedFile(t *testing.T) {
+	_, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
+	r := b.build()
+	r.baseDir = ""
+	r.cfg.Dovecot.Doveconf, r.cfg.Dovecot.Config = "/bin/true", "/dev/null"
+	held, err := r.heldByDovecot(t.TempDir(), "replicate.jsonl.1", 1, 1)
+	if !held || err == nil || err.Error() != "doveconf -h base_dir printed nothing" {
+		t.Fatalf("held %v, err %v", held, err)
+	}
+	if r.baseDir != "" {
+		t.Fatalf("base_dir %q kept", r.baseDir)
 	}
 }
 
@@ -487,8 +503,10 @@ func TestReadErrorKeepsRotatedFile(t *testing.T) {
 	r := b.build()
 	name := b.cfg.Events.File + ".1"
 	writeEvents(t, name, "u")
-	f, _ := os.Open(name)
-	f.Close()
+	f, _ := os.Open(filepath.Clean(name))
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 	r.files = append([]*evFile{{rec: fileRec{Name: name}, f: f, rotated: true, reopened: true}}, r.files...)
 	r.held = func(string, uint64, uint64) (bool, error) { return false, nil }
 	r.retireRotated(context.Background(), map[string]bool{})
@@ -520,7 +538,7 @@ func TestTruncatedEventFileReadFromStart(t *testing.T) {
 // A missing event directory is logged at start.
 func TestMissingEventDirLogged(t *testing.T) {
 	_, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
-	os.RemoveAll(filepath.Dir(b.cfg.Events.File))
+	mustRemoveAll(t, filepath.Dir(b.cfg.Events.File))
 	b.build()
 	if !b.logHas("the event file's directory does not exist") {
 		t.Fatalf("nothing logged:\n%s", b.log.String())
@@ -549,7 +567,7 @@ func TestRotationSwapKeepsBothFiles(t *testing.T) {
 }
 
 func fileNames(files []*evFile) []string {
-	var n []string
+	n := make([]string, 0, len(files))
 	for _, f := range files {
 		n = append(n, f.rec.Name)
 	}
@@ -601,7 +619,7 @@ func TestDoveadmProbeSendsVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	got := make(chan string, 1)
 	go func() {
 		c, err := ln.Accept()
@@ -609,13 +627,13 @@ func TestDoveadmProbeSendsVersion(t *testing.T) {
 			got <- err.Error()
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		line, err := bufio.NewReader(c).ReadString('\n')
 		if err != nil {
 			got <- err.Error()
 			return
 		}
-		io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n-\n")
+		_, _ = io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n-\n")
 		got <- c.(*tls.Conn).ConnectionState().NegotiatedProtocol + " " + line
 	}()
 	if err := probeDoveadm(context.Background(), "tcps:"+ln.Addr().String(), probeTLS(t, false, "", "")); err != nil {
@@ -633,14 +651,16 @@ func TestEmptySieveListKept(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	defer func() { _ = s.close() }()
 	t0 := time.Unix(1000, 0).UTC()
 	l := func(gen uint64, kv ...string) *SieveList {
 		x := sl("", kv...)
 		x.Gen, x.Time = gen, t0
 		return x
 	}
-	s.putSieve(map[string]*SieveList{"u": l(1, "x", "h")}, false)
+	if _, err := s.putSieve(map[string]*SieveList{"u": l(1, "x", "h")}, false); err != nil {
+		t.Fatal(err)
+	}
 	if n, _ := s.putSieve(map[string]*SieveList{"u": l(3)}, false); n != 1 {
 		t.Fatal("the empty list was not saved")
 	}
@@ -654,7 +674,7 @@ func TestEmptySieveListKept(t *testing.T) {
 
 // Every doveadm call but the sync has a time limit.
 func TestDoveadmCallsTimeOut(t *testing.T) {
-	defer func(d time.Duration) { callTimeout = d }(callTimeout)
+	restoreAfterPair(t, &callTimeout)
 	callTimeout = 200 * time.Millisecond
 	a, _, w := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	w.hang[key("a", "u")] = true
@@ -778,7 +798,11 @@ func TestSyncFailureOrOutage(t *testing.T) {
 	w.exitAfter["o"] = 75
 	w.mu.Unlock()
 	a.change(w, "o", "m")
-	waitUntil(t, 5*time.Second, "o's sync running", func() bool { return a.counter("dovproxy_replicate_syncs_running", nil) == 1 })
+	waitUntil(t, 5*time.Second, "o's sync in dsync", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.running["o"] == 1
+	})
 	b.dv.setListener(false)
 	close(block)
 	waitUntil(t, 5*time.Second, "75 with the listener down", func() bool {
@@ -794,10 +818,10 @@ func TestSieveGetReplyCut(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(body), "sieveList") {
-			io.WriteString(w, `[["doveadmResponse",[{"script":"x","active":""}],"c"]]`)
+			_, _ = io.WriteString(w, `[["doveadmResponse",[{"script":"x","active":""}],"c"]]`)
 			return
 		}
-		fmt.Fprintf(w, `[["doveadmResponse",[{"script body":%q}],"c"]]`, long)
+		_, _ = fmt.Fprintf(w, `[["doveadmResponse",[{"script body":%q}],"c"]]`, long)
 	}))
 	defer srv.Close()
 	_, err := readSieve(context.Background(), &Doveadm{URL: srv.URL, APIKey: "k", HTTP: srv.Client()}, "u")
@@ -958,7 +982,7 @@ func TestSieveMarkTravels(t *testing.T) {
 		`{"event":"mail_user_session_finished","fields":{"user":"u","reason_code":["doveadm:cmd_save"]}}`:         {user: "u"},
 		`{"event":"imap_command_finished","fields":{"user":"u"}}`:                                                 {user: "u"},
 	} {
-		if got := parseEvent([]byte(line)); got.user != want.user || (got.sieve == nil) != (want.sieve == nil) || (got.sieve != nil && *got.sieve != *want.sieve) {
+		if got := parseEvent([]byte(line), ""); got.user != want.user || (got.sieve == nil) != (want.sieve == nil) || (got.sieve != nil && *got.sieve != *want.sieve) {
 			t.Errorf("%s: %+v %+v, want %+v", line, got, got.sieve, want)
 		}
 	}
@@ -1118,7 +1142,9 @@ func TestSkippedSieveSaveLogged(t *testing.T) {
 	armed.Store(true)
 	w.setOnSieve(func(cmd, side, user string, _ map[string]any) {
 		if cmd == "sieveList" && side == "b" && armed.CompareAndSwap(true, false) {
-			a.r.st.putSieve(map[string]*SieveList{"u": ahead}, false)
+			if _, err := a.r.st.putSieve(map[string]*SieveList{"u": ahead}, false); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 	w.putScript("a", "u", "two", "stop;", false)

@@ -772,7 +772,8 @@ static char *client_error(struct dp_client *c, int ret, const char *func_name)
 			e = dp_openssl_error();
 			r = e == NULL ? -1 : asprintf(&out, "%s syscall failed: %s", func_name, e);
 		} else {
-			r = asprintf(&out, "%s syscall failed: Disconnected", func_name);
+			out = strdup("Disconnected");
+			r = out == NULL ? -1 : 0;
 		}
 		break;
 	case SSL_ERROR_ZERO_RETURN:
@@ -917,6 +918,27 @@ void dp_client_shutdown(struct dp_client *c)
 	ERR_clear_error();
 }
 
+/* SSL_key_update asking the server to update its keys too, written at once by
+   SSL_do_handshake. Returns 0, -1 with *error_r set, -2 when an allocation failed. */
+int dp_client_key_update(struct dp_client *c, char **error_r)
+{
+	int ret;
+
+	*error_r = NULL;
+	ERR_clear_error();
+	if (SSL_key_update(c->ssl, SSL_KEY_UPDATE_REQUESTED) != 1) {
+		*error_r = client_error(c, 0, "SSL_key_update()");
+		return *error_r == NULL ? -2 : -1;
+	}
+	ret = SSL_do_handshake(c->ssl);
+	if (ret != 1) {
+		*error_r = client_error(c, ret, "SSL_do_handshake()");
+		return *error_r == NULL ? -2 : -1;
+	}
+	ERR_clear_error();
+	return 0;
+}
+
 int dp_use_init(void)
 {
 	SSL_CTX *all;
@@ -929,4 +951,12 @@ int dp_use_init(void)
 	}
 	ERR_clear_error();
 	return dp_ssl_idx >= 0 && cipher_ssl != NULL;
+}
+
+/* After a failed dp_client_handshake: whether SSL_connect finished and the
+   certificate checks failed, the INVALID_CERT and NAME_MISMATCH states of a Dovecot
+   client. */
+int dp_client_cert_refused(struct dp_client *c)
+{
+	return SSL_is_init_finished(c->ssl) && !c->st.oom;
 }

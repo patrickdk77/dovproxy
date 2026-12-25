@@ -109,6 +109,13 @@ func (r *Replicator) dispatchLoop(ctx, work context.Context, syncs *sync.WaitGro
 				if !e.acked || e.running {
 					continue
 				}
+				if r.refuseLocked(e.user, "queue") {
+					delete(r.local, e.user)
+					r.dLocal[e.user] = true
+					r.enqueueLocked(intent{kind: kindClear, user: e.user})
+					r.changedLocked(r.heldLocked())
+					continue
+				}
 				if d := e.due(); !d.After(now) {
 					due = append(due, e)
 				} else if next.IsZero() || d.Before(next) {
@@ -158,14 +165,14 @@ func (r *Replicator) dispatchLoop(ctx, work context.Context, syncs *sync.WaitGro
 	}
 }
 
-// syncUser runs one sync. A sync cancelled at shutdown leaves the entry as it
+// syncUser runs one sync. A sync canceled at shutdown leaves the entry as it
 // was, for the next start.
 func (r *Replicator) syncUser(ctx context.Context, user string) {
 	t0 := time.Now()
 	res := r.syncOnce(ctx, user, t0)
 	took := time.Since(t0)
 	if ctx.Err() != nil && res.err != nil {
-		r.log.Warn("sync cancelled at shutdown; the next start syncs the user again", "user", user, "took", took, "err", res.err)
+		r.log.Warn("sync canceled at shutdown; the next start syncs the user again", "user", user, "took", took, "err", res.err)
 		r.mu.Lock()
 		if e := r.local[user]; e != nil {
 			e.running = false
@@ -218,9 +225,9 @@ func (r *Replicator) syncOnce(ctx context.Context, user string, t0 time.Time) sy
 		var sg *scriptGoneError
 		return syncResult{kind: r.failKind(ctx, err), err: fmt.Errorf("%s: %w", step, err), noSync: true, raced: errors.As(err, &sg), used: used}
 	}
-	saved, err := r.st.sieve(user)
-	if err != nil {
-		return syncResult{kind: resFailed, err: fmt.Errorf("saved sieve list: %w", err)}
+	saved, serr := r.st.sieve(user)
+	if serr != nil {
+		return syncResult{kind: resFailed, err: fmt.Errorf("saved sieve list: %w", serr)}
 	}
 	theirs, theirSaved, perr := r.peer.sieveList(ctx, r.currentLink(), user)
 	if perr != nil && exitCode(perr) != exitNoUser {
@@ -334,22 +341,22 @@ func (r *Replicator) syncOnce(ctx context.Context, user string, t0 time.Time) sy
 		// activation; the side that recorded no activation change gets it back.
 		now := unionMarks(r.marksNow(user), seen)
 		if ops := restoreOp(saved, after, theirs, marksBy(now, r.cfg.ID)); len(ops) > 0 {
-			r.log.Info("sieve activation restored here", "user", user, "ops", fmt.Sprint(ops))
-			if err := r.applySieve(ctx, user, ops); err != nil {
-				r.log.Warn("restoring the sieve activation here failed; keeping the saved list and syncing again", "user", user, "err", err)
-				res.again = true
+			if err = r.applySieve(ctx, user, ops); err != nil {
+				res = fail("sieve activation restore here", err)
+				res.noSync = false
 				return res
 			}
+			r.log.Info("sieve activation restored here", "user", user, "ops", fmt.Sprint(ops))
 			for _, op := range ops {
 				r.m.sieveOps.WithLabelValues(op.Op).Inc()
 			}
 		} else if ops := restoreOp(saved, theirs, after, marksBy(now, r.cfg.Peer.ID)); len(ops) > 0 {
-			r.log.Info("sieve activation restored on the peer", "user", user, "ops", fmt.Sprint(ops))
-			if err := r.peer.sieveApply(ctx, r.currentLink(), user, ops); err != nil {
-				r.log.Warn("restoring the sieve activation on the peer failed; keeping the saved list and syncing again", "user", user, "err", err)
-				res.again = true
+			if err = r.peer.sieveApply(ctx, r.currentLink(), user, ops); err != nil {
+				res = fail("sieve activation restore on the peer", err)
+				res.noSync = false
 				return res
 			}
+			r.log.Info("sieve activation restored on the peer", "user", user, "ops", fmt.Sprint(ops))
 		}
 	}
 	if !theirs.same(after) {
@@ -431,8 +438,9 @@ func (r *Replicator) finishLocked(user string, t0 time.Time, res syncResult) {
 			r.synced[user] = t0
 			r.dSynced[user] = true
 		}
+		r.ownLeaveLocked(user, ownGoSynced)
 		if res.sieveChanged {
-			r.enqueueLocked(intent{kind: "sieve", user: user, sieve: res.sieve})
+			r.enqueueLocked(intent{kind: kindSieve, user: user, sieve: res.sieve})
 		}
 		var removes []sieveMark
 		if res.listsAgree {
@@ -458,28 +466,29 @@ func (r *Replicator) finishLocked(user string, t0 time.Time, res syncResult) {
 				}
 				e.nextTry = now.Add(r.backoff(e.changedRuns - maxChangedRuns))
 			}
-			r.enqueueLocked(intent{kind: "clear", user: user, synced: synced, rerun: true, queued: e.queued, sieveBy: e.sieveBy, removes: removes})
+			r.enqueueLocked(intent{kind: kindClear, user: user, synced: synced, rerun: true, queued: e.queued, sieveBy: e.sieveBy, removes: removes})
 		} else {
 			delete(r.local, user)
 			r.dLocal[user] = true
-			r.enqueueLocked(intent{kind: "clear", user: user, synced: synced, removes: removes})
+			r.enqueueLocked(intent{kind: kindClear, user: user, synced: synced, removes: removes})
 		}
 		r.changedLocked(r.heldLocked())
 	case resNoUser:
+		r.ownLeaveLocked(user, ownGoNoUser)
 		if _, ok := r.synced[user]; ok {
 			delete(r.synced, user)
 			r.dSynced[user] = true
 		}
 		if res.sieveChanged {
-			r.enqueueLocked(intent{kind: "sieve", user: user, sieve: res.sieve})
+			r.enqueueLocked(intent{kind: kindSieve, user: user, sieve: res.sieve})
 		}
 		if rerun {
 			keep(false, false)
-			r.enqueueLocked(intent{kind: "clear", user: user, synced: t0, forget: true, rerun: true, queued: e.queued, sieveBy: e.sieveBy})
+			r.enqueueLocked(intent{kind: kindClear, user: user, synced: t0, forget: true, rerun: true, queued: e.queued, sieveBy: e.sieveBy})
 		} else {
 			delete(r.local, user)
 			r.dLocal[user] = true
-			r.enqueueLocked(intent{kind: "clear", user: user, synced: t0, forget: true})
+			r.enqueueLocked(intent{kind: kindClear, user: user, synced: t0, forget: true})
 		}
 		r.changedLocked(r.heldLocked())
 	case resOutage:
@@ -510,9 +519,11 @@ func probeDoveadm(ctx context.Context, dest string, conf *dsyncTLS) error {
 	if err != nil {
 		return err
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if dl, ok := ctx.Deadline(); ok {
-		c.SetDeadline(dl)
+		if err = c.SetDeadline(dl); err != nil {
+			return err
+		}
 	}
 	var rw io.ReadWriter = c
 	if scheme == "tcps" {
@@ -521,22 +532,22 @@ func probeDoveadm(ctx context.Context, dest string, conf *dsyncTLS) error {
 		}
 		set := conf.set
 		set.Host = dsyncHost(addr)
-		tc, err := VerifyListenerCert(set)
-		if err != nil {
+		var tc TLSClient
+		if tc, err = VerifyListenerCert(set); err != nil {
 			return err
 		}
 		defer tc.Free()
 		t := &tlsConn{c: tc, conn: c, buf: make([]byte, 16<<10)}
-		if err := t.handshake(); err != nil {
+		if err = t.handshake(); err != nil {
 			return err
 		}
 		defer func() {
 			tc.Shutdown()
-			t.flush()
+			_ = t.flush()
 		}()
 		rw = t
 	}
-	if _, err := io.WriteString(rw, "VERSION\tdoveadm-server\t1\t4\n"); err != nil {
+	if _, err = io.WriteString(rw, "VERSION\tdoveadm-server\t1\t4\n"); err != nil {
 		return err
 	}
 	line, err := bufio.NewReader(rw).ReadString('\n')
@@ -586,10 +597,14 @@ func (t *tlsConn) fill() error {
 		return t.c.Feed(t.buf[:n])
 	}
 	if errors.Is(err, io.EOF) {
-		return errors.New("Connection closed")
+		return connClosedError{}
 	}
 	return err
 }
+
+type connClosedError struct{}
+
+func (connClosedError) Error() string { return "Connection closed" }
 
 func (t *tlsConn) handshake() error {
 	for {
@@ -657,9 +672,9 @@ func (r *Replicator) probeLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		localErr := r.dv.Ping(ctx)
 		tcpErr := r.probeListener(ctx)
-		r.probePeer(ctx)
+		answered := r.probePeer(ctx)
 		r.mu.Lock()
-		r.localOK, r.peerTCPOK = localErr == nil, tcpErr == nil
+		r.localOK, r.peerTCPOK, r.localChecked = localErr == nil, tcpErr == nil, true
 		r.probeNeeded = false
 		ready := r.readyLocked()
 		var parts []string
@@ -669,14 +684,15 @@ func (r *Replicator) probeLoop(ctx context.Context) {
 		if tcpErr != nil {
 			parts = append(parts, "peer doveadm listener: "+errKey(tcpErr))
 		}
-		if r.linkUp && !r.peerOK {
+		peerDown := r.linkUp && answered && !r.peerOK
+		if peerDown {
 			parts = append(parts, "peer doveadm: down")
 		}
 		if probeErr := strings.Join(parts, "; "); probeErr == "" {
 			lastErr = ""
 		} else if probeErr != lastErr {
 			lastErr = probeErr
-			r.log.Warn("probe failed", "local_doveadm", localErr, "peer_doveadm_listener", tcpErr, "peer_doveadm", !r.linkUp || r.peerOK)
+			r.log.Warn("probe failed", "local_doveadm", localErr, "peer_doveadm_listener", tcpErr, "peer_doveadm", !peerDown)
 		} else {
 			r.log.Debug("probe failed", "err", probeErr)
 		}
@@ -789,8 +805,9 @@ var dsyncKeys = []string{"ssl_client_require_valid_cert", "ssl_client_ca_file", 
 // first, an empty one included, then one set outside the block, then the
 // block's default, then the default. doveconf -N prints every setting that was
 // set, the block with the ssl_client_ settings' prefix cut off, and -d the
-// defaults, where ssl_cipher_list's ssl_client default is "". A Reload while
-// doveconf runs keeps the result from being stored.
+// defaults, where ssl_cipher_list's ssl_client default is "". The -N output
+// settles a heredoc doveconf printed ambiguously as the proxy's loader does. A
+// Reload while doveconf runs keeps the result from being stored.
 func (r *Replicator) dsyncSettings(ctx context.Context) (*dsyncTLS, error) {
 	r.probeMu.Lock()
 	conf, gen := r.dsyncConf, r.probeGen
@@ -798,23 +815,29 @@ func (r *Replicator) dsyncSettings(ctx context.Context) (*dsyncTLS, error) {
 	if conf != nil {
 		return conf, nil
 	}
-	run := func(args ...string) (*doveconf.Block, error) {
+	dc := doveconf.ExecRunner{Path: r.cfg.Dovecot.Doveconf, Config: r.cfg.Dovecot.Config, Timeout: 10 * time.Second}
+	run := func(settle bool, args ...string) (*doveconf.Block, error) {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(cctx, r.cfg.Dovecot.Doveconf, append([]string{"-c", r.cfg.Dovecot.Config}, args...)...).Output()
+		out, err := exec.CommandContext(cctx, r.cfg.Dovecot.Doveconf, append([]string{"-c", r.cfg.Dovecot.Config}, args...)...).Output() // #nosec G204 -- runs the doveconf named in the operator's config, without a shell
 		if err == nil {
 			var b *doveconf.Block
-			if b, err = doveconf.Parse(out); err == nil {
+			if settle {
+				b, err = doveconf.SettleHeredocs(ctx, dc, doveconf.RunOpts{Raw: true}, out, []string{"-f", "protocol=doveadm"})
+			} else {
+				b, err = doveconf.Parse(out)
+			}
+			if err == nil {
 				return b, nil
 			}
 		}
-		return nil, fmt.Errorf("doveconf %s: %v", strings.Join(args, " "), err)
+		return nil, fmt.Errorf("doveconf %s: %w", strings.Join(args, " "), err)
 	}
-	set, err := run("-N", "-P", "-f", "protocol=doveadm")
+	set, err := run(true, "-N", "-P", "-f", "protocol=doveadm")
 	if err != nil {
 		return nil, err
 	}
-	defs, err := run(append([]string{"-d", "-P", "-f", "protocol=doveadm", "ssl_client/"}, dsyncKeys...)...)
+	defs, err := run(false, append([]string{"-d", "-P", "-f", "protocol=doveadm", "ssl_client/"}, dsyncKeys...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -837,7 +860,7 @@ func (r *Replicator) dsyncSettings(ctx context.Context) (*dsyncTLS, error) {
 		}
 	}
 	conf = &dsyncTLS{caFile: vals["ssl_client_ca_file"], certFile: vals["ssl_client_cert_file"], keyFile: vals["ssl_client_key_file"],
-		set: ListenerTLS{Verify: vals["ssl_client_require_valid_cert"] == "yes", CADir: vals["ssl_client_ca_dir"],
+		set: ListenerTLS{Verify: vals["ssl_client_require_valid_cert"] == boolYes, CADir: vals["ssl_client_ca_dir"],
 			KeyPassword: vals["ssl_client_key_password"], MinProtocol: vals["ssl_min_protocol"], CipherList: vals["ssl_cipher_list"],
 			CipherSuites: vals["ssl_cipher_suites"], CurveList: vals["ssl_curve_list"], CertHashAlgo: vals["ssl_peer_certificate_fingerprint_hash"],
 			CryptoDevice: vals["ssl_crypto_device"], Tickets: true}}

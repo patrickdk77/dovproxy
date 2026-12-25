@@ -1,11 +1,15 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"dovproxy/internal/backend"
+	"dovproxy/internal/route"
 )
 
 // sieveQuote follows managesieve_quote_append: QUOTED-SPECIALS are escaped, CR or LF
@@ -105,8 +109,9 @@ func sieveReply(verb, code, text string) string {
 
 // sieveCaps follows client_send_capabilities, which writes the values as they are.
 func (s *Session) sieveCaps(ctx context.Context) string {
-	var names []string
-	for _, m := range s.mechs(ctx) {
+	mechs := s.mechs(ctx)
+	names := make([]string, 0, len(mechs))
+	for _, m := range mechs {
 		names = append(names, m.Name)
 	}
 	var sb strings.Builder
@@ -155,7 +160,7 @@ func (x sieveSASL) response() (string, *authFail, error) {
 func (s *Session) sieveAuthResponse(initial bool) (resp string, noIR bool, msg string, err error) {
 	in := input{s.r}
 	if s.sieveSkip {
-		if _, err := pop3ReadArgs(in); err != nil {
+		if _, err = pop3ReadArgs(in); err != nil {
 			return "", false, "", err
 		}
 		s.sieveSkip = false
@@ -168,7 +173,7 @@ func (s *Session) sieveAuthResponse(initial bool) (resp string, noIR bool, msg s
 	if p.err != "" {
 		s.sieveSkip = true
 		if p.fatal {
-			s.write(sieveReply("BYE", "", p.err))
+			_ = s.write(sieveReply("BYE", "", p.err))
 			return "", false, "", errAuthTooLarge
 		}
 		return "", false, p.err, nil
@@ -207,11 +212,9 @@ func (s *Session) sieveAuthResponse(initial bool) (resp string, noIR bool, msg s
 func sieveSkipLine(in input) error {
 	for {
 		d := in.data()
-		for i, c := range d {
-			if c == '\n' {
-				in.skip(i + 1)
-				return nil
-			}
+		if i := bytes.IndexByte(d, '\n'); i >= 0 {
+			in.skip(i + 1)
+			return nil
 		}
 		in.skip(len(d))
 		if err := in.more(); err != nil {
@@ -220,7 +223,7 @@ func sieveSkipLine(in input) error {
 	}
 }
 
-var sieveCommands = map[string]int{"AUTHENTICATE": 1, "CAPABILITY": -1, "STARTTLS": -1, "NOOP": 0, "LOGOUT": -1, "XCLIENT": 0}
+var sieveCommands = map[string]int{kwAUTHENTICATE: 1, kwCAPABILITY: -1, kwSTARTTLS: -1, kwNOOP: 0, kwLOGOUT: -1, kwXCLIENT: 0}
 
 func (s *Session) sieve(ctx context.Context) {
 	if s.write(s.sieveCaps(ctx)+sieveReply("OK", "", s.greeting)) != nil {
@@ -230,7 +233,7 @@ func (s *Session) sieve(ctx context.Context) {
 	invalid := func() bool {
 		bad++
 		if bad >= maxBadCommands {
-			s.write(sieveReply("BYE", "", "Too many invalid MANAGESIEVE commands."))
+			_ = s.write(sieveReply("BYE", "", "Too many invalid MANAGESIEVE commands."))
 			return true
 		}
 		return s.write(sieveReply("NO", "", "Error in MANAGESIEVE command received by server.")) != nil
@@ -253,11 +256,7 @@ func (s *Session) sieve(ctx context.Context) {
 		p := &sieveParser{in: in}
 		for {
 			d := in.data()
-			i := 0
-			for i < len(d) && d[i] != ' ' && d[i] != '\r' && d[i] != '\n' {
-				i++
-			}
-			if i < len(d) {
+			if i := bytes.IndexAny(d, " \r\n"); i >= 0 {
 				word = string(d[:i])
 				n := i
 				if d[i] == ' ' {
@@ -291,7 +290,7 @@ func (s *Session) sieve(ctx context.Context) {
 		}
 		if p.err != "" {
 			if p.fatal {
-				s.write(sieveReply("BYE", "", p.err))
+				_ = s.write(sieveReply("BYE", "", p.err))
 				return
 			}
 			s.sieveSkip = true
@@ -317,9 +316,9 @@ func (s *Session) sieve(ctx context.Context) {
 		var werr error
 		ok := true
 		switch cmd {
-		case "CAPABILITY":
+		case kwCAPABILITY:
 			werr = s.write(s.sieveCaps(ctx) + sieveReply("OK", "", "Capability completed."))
-		case "NOOP":
+		case kwNOOP:
 			switch {
 			case len(args) == 0:
 				werr = s.write(sieveReply("OK", "", "NOOP Completed"))
@@ -332,10 +331,10 @@ func (s *Session) sieve(ctx context.Context) {
 				tag, _, _ := strings.Cut(args[0].s, "\x00")
 				werr = s.write("OK (TAG " + sieveQuote(tag, false) + ") " + sieveQuote("Done", true) + "\r\n")
 			}
-		case "LOGOUT":
-			s.write(sieveReply("OK", "", "Logout completed."))
+		case kwLOGOUT:
+			_ = s.write(sieveReply("OK", "", "Logout completed."))
 			return
-		case "STARTTLS":
+		case kwSTARTTLS:
 			switch {
 			case s.tls != nil || s.proxyTLS:
 				werr = s.write(sieveReply("NO", "", "TLS is already active."))
@@ -357,13 +356,13 @@ func (s *Session) sieve(ctx context.Context) {
 				s.sieveSkip = false
 				werr = s.write(s.sieveCaps(ctx) + sieveReply("OK", "", "TLS negotiation successful."))
 			}
-		case "XCLIENT":
+		case kwXCLIENT:
 			var over bool
 			over, ok, werr = s.sieveXClient(args)
 			if over {
 				return
 			}
-		case "AUTHENTICATE":
+		case kwAUTHENTICATE:
 			mech, _, _ := strings.Cut(args[0].s, "\x00")
 			if args[0].kind != argString || mech == "" {
 				ok = false
@@ -417,7 +416,7 @@ func (s *Session) sieveXClient(args []arg) (over, ok bool, werr error) {
 		return false, false, nil
 	}
 	if !s.addressesChanged() {
-		s.write(sieveReply("NO", "TRYLATER/NORETRY", "Failed to reload configuration"))
+		_ = s.write(sieveReply("NO", "TRYLATER/NORETRY", "Failed to reload configuration"))
 		return true, false, nil
 	}
 	return false, true, s.write(sieveReply("OK", "", "Updated"))
@@ -439,20 +438,29 @@ func (s *Session) sieveLogin(ctx context.Context, mech string, ir *string) bool 
 		s.log.Info("authentication failed", "mech", mech, "user", f.user, "reason", f.res.String())
 		return s.write(sieveFailLine(f)) != nil
 	}
-	res, b, err := s.connectBackend(ctx, user)
+	t, err := s.afterAuth(ctx, user)
+	if line, end, ok := s.afterAuthLine("", err); ok {
+		werr := s.write(line)
+		return end || werr != nil
+	}
+	var res *backend.Result
+	var b route.Backend
+	if err == nil {
+		res, b, err = s.connectBackend(ctx, user, t)
+	}
 	if le := (*limitError)(nil); errors.As(err, &le) {
-		s.write(le.line + "\r\n")
+		_ = s.write(le.line + "\r\n")
 		return true
 	}
-	if errors.Is(err, errProxyLoop) {
-		return s.write(sieveReply("NO", "TRYLATER/NORETRY", "Account is temporarily unavailable.")) != nil
-	}
 	if err != nil {
-		s.d.Metrics.TempFailure(s.ln.Proto, "backend")
-		return s.write(sieveReply("NO", "TRYLATER", "Account is temporarily unavailable.")) != nil
+		reply, temp := s.proxyFailReply(err)
+		if temp {
+			s.d.Metrics.TempFailure(s.ln.Proto, "backend")
+		}
+		return s.write(reply+"\r\n") != nil
 	}
 	if err := s.write(res.Reply + "\r\n"); err != nil {
-		res.Conn.Close()
+		_ = res.Conn.Close()
 		return true
 	}
 	s.splice(res, b, user, newTracker(true))

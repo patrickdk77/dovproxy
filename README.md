@@ -1,12 +1,18 @@
 # dovproxy
 
-dovproxy is a proxy for Dovecot 2.4. It sits in front of Dovecot backends and handles the client side of IMAP, POP3 and ManageSieve: TLS, STARTTLS, the PROXY protocol and the login. Every login goes to Dovecot's own auth service over the auth-client protocol, so any mechanism Dovecot supports works. After a login, dovproxy logs in to the user's backend as a master user and passes the session through.
+dovproxy is a proxy for Dovecot 2.4. It sits in front of Dovecot backends and handles the client side of IMAP, POP3, ManageSieve and submission: TLS, STARTTLS, the PROXY protocol and the login. It also takes LMTP deliveries and hands each recipient to that user's backend, proxies doveadm commands to the backends, and runs doveadm commands on a schedule. Every login goes to Dovecot's own auth service over the auth-client protocol, so any mechanism Dovecot supports works. After a login, dovproxy logs in to the user's backend as a master user and passes the session through.
 
 It reads its listeners, certificates and TLS settings from dovecot.conf by running `doveconf`, and makes its TLS decisions through OpenSSL 3.5, the library Dovecot links. Settings Dovecot doesn't know go in `dovproxy.yaml`.
 
 What it does now:
 
 - static backends, with a routing file that maps users to backends
+- a cluster of proxies, set up in the `cluster` block of `dovproxy.yaml`, that keeps every user's backend in a Raft group, so every proxy sends a user to the same backend; a proxy that loses the cluster stops starting sessions
+- an LMTP front end, when dovecot.conf's `protocols` lists `lmtp` and `service lmtp` has an `inet_listener`, which looks each recipient up over the auth-userdb socket and delivers to that recipient's backend
+- a submission front end in three modes, set in the `submission` block of `dovproxy.yaml`: `backend` passes the session to the backend's submission service, and `dovecot` and `own` relay the mail themselves
+- a doveadm proxy for doveadm's TCP protocol and HTTP API, set in the `doveadm` block, which runs a command for one user on that user's backend and a command for many users on each one's backend
+- scheduled jobs that run a doveadm command for the users that match a mask, set in the `jobs` block
+- `dovproxyctl`, a CLI for the admin API on the admin port
 - an auth cache and a session cache for chosen source networks, so a webmail client that logs in and out on every page reuses a parked backend connection
 - Prometheus metrics on the admin port, and a Grafana dashboard in `deploy/grafana`
 - `/readyz` and `/healthz` on the admin port, and a drain on SIGTERM
@@ -32,7 +38,10 @@ docker build --build-arg BUILD_VERSION=<version> -t dovproxy:<version> .
 dovproxy proxy -config /etc/dovproxy/dovproxy.yaml
 dovproxy config -config /etc/dovproxy/dovproxy.yaml
 dovproxy replicate -config /etc/dovproxy/dovproxy.yaml
+dovproxyctl status
 ```
+
+`dovproxyctl` is the same binary under another name; `dovproxy ctl` does the same. It talks to `http://127.0.0.1:8080` unless `-server` names another proxy, and sends the token from `-token-file`, `/etc/dovproxy/admin-token` by default. `dovproxyctl -h` lists its commands.
 
 `dovproxy config` loads the config and doveconf and prints what the proxy would use.
 
@@ -44,6 +53,7 @@ dovecot:
   auth:
     client_socket: /run/dovecot-auth/auth-client
     userdb_socket: /run/dovecot-auth/auth-userdb
+    master_socket: /run/dovecot-auth/auth-master
 backend:
   static:
     - id: mail1
@@ -57,9 +67,183 @@ admin:
   listen: ":8080"
 ```
 
+dovproxy talks to auth the way a Dovecot login process does. `client_socket` must be an auth listener of `type = login`. After each login dovproxy sends a REQUEST for it to `master_socket`, a listener of `type = master`, and takes the user's userdb fields from the reply, as Dovecot's post-login process does. Auth keeps no request for a passdb reply with `proxy`. If that reply has no host, or its host is a backend, dovproxy looks the user up over `userdb_socket`, a `type = userdb` listener, as LMTP and doveadm do. It does the same for every login when `master_socket` is `""`. A `proxy` reply to a host outside the backends goes on its passdb fields alone. The auth cache never stores a reply with `proxy`, so each such login goes to auth. `userdb_socket` also serves a destuser's own fields and user imports. A login routes by the user name the userdb reply gives, which a userdb can change with its `user` field.
+
+```
+service auth {
+  unix_listener /run/dovecot-auth/auth-client {
+    type = login
+    mode = 0666
+  }
+  unix_listener /run/dovecot-auth/auth-master {
+    type = master
+    group = nobody
+    mode = 0660
+  }
+}
+```
+
 The routing file maps users to backend IDs. `"*": mail1` sends every user to `mail1`.
 
+A cluster replaces the routing file. Each proxy lists the same peers, and its own `cluster.id`, which defaults to the first label of the host name, must be one of them. `bootstrap` names the first voters:
+
+```yaml
+cluster:
+  raft:
+    data_dir: /var/lib/dovproxy/raft
+    bootstrap: [proxy1, proxy2, proxy3]
+    peers:
+      - id: proxy1
+        address: 192.0.2.21:7000
+      - id: proxy2
+        address: 192.0.2.22:7000
+      - id: proxy3
+        address: 192.0.2.23:7000
+  tls:
+    ca_file: /etc/dovproxy/cluster-ca.pem
+    cert_file: /etc/dovproxy/cluster.pem
+    key_file: /etc/dovproxy/cluster.key
+admin:
+  listen: ":8080"
+  token_file: /etc/dovproxy/admin-token
+```
+
+A proxy with an empty `data_dir` bootstraps a cluster only when `bootstrap` names it. It first asks every peer it knows whether it has Raft state, and bootstraps only once every one of them has answered that it has none. A peer that doesn't answer keeps it waiting, whether `bootstrap` names that peer or not, and the proxy asks again every 2 seconds. Every other proxy waits until the leader adds it, so a proxy added to the lists later joins the running cluster. Give every proxy the same `bootstrap` when the cluster first starts. Two proxies with different lists that start together can each bootstrap a cluster of their own.
+
+`bootstrap` names at most `voters` proxies. To lower `voters` below the length of the list, drop IDs from `bootstrap` in the same change. Once the cluster runs, that is safe. The list matters only to a proxy that starts with an empty `data_dir`, and that proxy still waits for an answer from every peer it knows.
+
+The proxies talk to each other over mutual TLS. Each one needs a certificate that chains to `ca_file`, and one certificate can serve them all. Any certificate that CA signs is a full peer and can change assignments, import users and remove peers without the admin token, so use a CA that signs nothing else. The proxies reload when the three files change.
+
+With `cluster.raft.dns` instead of the list, the peers are the `_raft._tcp` SRV records of that name, and each peer's ID is the first label of its target. A proxy then bootstraps only once the records list every ID in `bootstrap` and every proxy the records list has answered. A stale record, one whose proxy is gone, keeps a new cluster from bootstrapping until the record goes.
+
+The first time a user logs in, the leader picks a backend by weighted rendezvous hashing over the backends it reaches. `weight` on a backend entry sets its share, 1 by default. `dovproxyctl user import` assigns existing users to a backend before their first login. `dovproxyctl user assign` refuses a user who already has another backend. `user import -userdb` lists the users through `dovecot.auth.userdb_socket`, and Dovecot refuses that listing on a socket with mode 0666 unless dovproxy's uid or gid owns the socket. Give the `auth-userdb` listener a `group` that matches dovproxy's gid and mode 0660.
+
 Each backend needs a master passdb that accepts the proxy's master user from the proxies' addresses. The proxies' addresses also go in the backend's `login_trusted_networks`, so the backend logs the client's address instead of the proxy's.
+
+On SIGTERM dovproxy fails readiness and waits `drain.delay`. Then it stops accepting, gives the open sessions `drain.grace` to finish, and ends the rest the way Dovecot does at shutdown. It waits up to 5 seconds for them to close. An LMTP session that has the whole message and is still waiting for the backends' replies gets longer. A backend may have saved the message already, and Postfix would deliver it again if dovproxy cut the session. So dovproxy waits for those replies and sends its 421 after them, for up to 125 seconds after the end of the message, the reply timeout of Dovecot's LMTP proxy. The pod's `terminationGracePeriodSeconds` has to cover `drain.delay`, `drain.grace` and those 125 seconds.
+
+## Backends, moves and failover
+
+With a `cluster` block the proxies also keep a table of backends. Backends come from `backend.static`, from `backend.dns` or from `dovproxyctl backend add`. A new backend starts down and takes users once a majority of the proxies probe it up. `dovproxyctl backend list` shows the table. `user move`, `backend drain -flush`, `flush` and `rebalance` move users. A move stops new logins for the user, kicks the user on the old backend, waits until no process of the user is left there and then sends logins to the new backend. A move between storage pools first has the old backend copy the mail to the new one with `doveadm sync`, and runs a final sync after the kick. The leader runs the kick, the count and the syncs through each backend's doveadm listener, the first one in dovecot.conf without `ssl` and `haproxy`, with the `doveadm_password` that dovecot.conf gives. So a load with a `cluster` block reads the doveadm settings, as `doveadm.proxy` and jobs do. Set `doveadm_password` at the top level of every backend's dovecot.conf, not only inside `local` blocks. The old backend's doveadm server runs the copy's syncs, and Dovecot 2.4.5 gives a sync's connection to the new backend only the top-level settings. With the password only in `local` blocks, every copy fails, and the old backend logs `doveadm_password not set, can't authenticate to remote server`. doveadm reads a user name with `*` or `?`, or one that looks like an address or a network, as more than that one user. `user move` refuses such a user, and the leader cancels its queued moves, except a failover off a dead backend, which kicks no one. Bulk moves list the users they leave where they are, with the reason: a user that already has a move, one whose database fields pin it to another backend than the target, one whose fields put it in another group than its backend's, one that no up and active backend of its group can take, and one whose move would need a copy of its mail from its backend while that backend is confirmed dead.
+
+Queued moves off a dead backend that copy no mail start first, then the other failovers, then the rest. The leader cancels a queued move, and logs it, when the move's target leaves `backend.static` or `backend.dns` before the move starts. Once the backend is back, run the `user move` or bulk move again. Failover and database-field moves queue again by themselves. The leader also cancels a queued drain, flush, rebalance or failover move when a login after the move was queued shows database fields that rule out the target. That user stays where it is.
+
+The settings, with their defaults where they have one:
+
+```yaml
+backend:
+  static:
+    - id: mail1
+      address: 192.0.2.11
+      group: archive
+  probe:
+    interval: 2s
+    fail_rounds: 3
+moves:
+  max_parallel: 20
+  retry_after: 5m
+  deadline:
+    stop: 30s
+    kick: 30s
+    activate: 30s
+failover:
+  confirm: manual
+```
+
+`group` is empty unless set. Users with no group land on backends with no group. `backend.dns` replaces `backend.static` and takes one name, a list of names, or a list of `name` and `group` entries. The backends of a name are its `_imap._tcp` SRV records, and each one's ID is the first label of its target.
+
+`failover.confirm` decides what proves a down backend dead before its users move elsewhere. `manual` waits for `dovproxyctl backend confirm-dead`. Run it only once the backend is powered off or its pod is gone. A backend that is only frozen, such as a paused container or a stopped VM, runs a command a client sent before the freeze as soon as it thaws. Its fence agent thaws with it and self-fences a moment later, too late for that command. `command` runs `failover.command` with the backend's ID, and exit 0 means dead. `kubernetes` watches the pods of `failover.kubernetes.namespace`, or of the service account's namespace, and the pod named for the backend is dead once it is deleted or created again, or once all its containers have terminated. A pod the watch never listed settles nothing, so a wrong namespace or a backend ID that isn't the pod name leaves the move to `confirm-dead`. The leader starts the watch when it takes over, so it sees a pod deleted before the first question, and stops it when it no longer leads.
+
+A dead backend's users move only to the other backends of its storage pool or, when none of those can take them, to the backends of the pool's mirror. Among those, their database fields decide, as the proxies last saw them at a login. A user pinned to one of them moves there once it takes users. A user with a group moves to an up and active one of that group, and a user with no fields seen yet to one of the dead backend's group. A user pinned to the dead backend, or one whose fields send it to no backend there, stays and gets the temporary failure until the backend is back, a backend can take it, or `dovproxyctl user move` moves it. The leader cancels such a user's queued failover, drain, flush or rebalance move when its fields rule out the move's target. A dead mark goes when the backend is up again, when its fence agent holds a lease again, or when its storage check passes again after it failed. The leader then cancels the backend's queued failover moves, and their users stay. An admin's `user move` off a backend confirmed dead to its pool's mirror copies nothing, as a failover there doesn't, so it takes the place of the user's queued failover. A failover move that has started goes on, and kicks the user on the old backend first once that backend is up and its dead mark has gone.
+
+On Kubernetes:
+
+- The kubernetes confirmer lists and then watches pods, so the proxies' role needs `list` and `watch` on pods. With `get` and `watch` only, the first list fails and every confirmation gives up after 30 seconds.
+- `backend.dns` on a headless Service needs `publishNotReadyAddresses: true` on that Service, as the Raft Service does. Without it a backend pod that fails readiness leaves the SRV records. Its row is then marked gone and takes no new users, and the leader deletes it once it has none left. From then on its fence agent gets no lease until the pod is ready again.
+
+Each backend runs a fence agent, `dovproxy fence`, which answers the backend's userdb whether the backend owns a user. `deploy/fence/README.md` says how to set it up.
+
+The cluster can take two CAs:
+
+- `cluster.tls.ca_file` signs the proxies' certificates. A certificate from it reaches every endpoint, Raft included, so this CA must sign nothing else.
+- `cluster.tls.agent_ca_file` signs the fence agents' and the replicators' certificates. The proxies take a certificate from it on the agents' endpoints only, `/v1/agent/` and `/v1/replica/report`. Raft, every other RPC endpoint and forwarded admin writes refuse it.
+
+An agent certificate speaks for one backend. On `/v1/agent/` a proxy takes a request about a backend only from a certificate with a DNS SAN equal to the backend ID, or with that ID as its CN when it has no DNS SAN. Any other request gets 403 `forbidden`, and the proxy logs the certificate's names and the first 255 bytes of the backend ID it asked about, once a minute for each certificate and backend. A request body over 1 MiB from an agent certificate gets 413, and the proxy logs the certificate's names and the path. Every RPC request has one `cluster.lease.ttl` to send its body. An endpoint's reply has one `cluster.lease.ttl` to go out once the proxy starts to write it. Any other reply on the RPC listener has until four times the `cluster.lease.ttl`, or 60 s if that is longer, after the proxy has read the request's head. That covers the 403 to an agent certificate on a path it may not call, a 404 or 405, the HTTP server's own error replies and its `100 Continue`. When the request has a body, the bound comes from the TTL in force when the head arrived, so it follows a reload. Otherwise it comes from the TTL the proxy started with. Anything else the proxy writes on an RPC connection between requests, such as its TLS answer to a client's key update, has until 6 s past the longer of two limits, counted from the end of the TLS handshake or of the previous request. One is four times the TTL in force, or 60 s if that is longer. The other is the idle limit in the next sentence. The 6 s are the 5 s a request's head has once its first bytes arrive, plus 1 s. Before each batch of 1000 moves that `backend drain -flush`, `flush` or `rebalance` queues, the proxy starts that bound over on the request's connection. A proxy closes an RPC connection that sits idle for four times the `cluster.lease.ttl` it started with, or for 60 s if that is longer. The proxies and the agents close their own idle RPC connections after twice the TTL they started with, or after 30 s if that is shorter, so a client drops an idle connection before the proxy at the other end closes it, whatever TTL each side has. A renewal whose `dovecot` value is neither empty nor a decimal PID gets 400, and the proxy logs it once a minute for each certificate and backend. Issue each fence agent its own certificate with its `fence.id` as the DNS SAN; `deploy/fence/README.md` shows how. An agent with a certificate from `agent_ca_file` that doesn't name its `fence.id` doesn't start, and keeps the certificate it has when renewed files don't name it. A stolen agent key then holds its own backend's lease only. It can keep that backend from failing over and pause the moves of its storage pool by reporting its storage as failing, but it can't renew, watch or report for any other backend.
+
+A replicator certificate speaks for one side. On `/v1/replica/report` a proxy takes a report only from a certificate with a DNS SAN equal to the side it reports, or with that side as its CN when it has no DNS SAN. Any other report gets 403 `forbidden`, and the proxy logs the certificate's names and the side, once a minute for each certificate and side.
+
+Without `agent_ca_file` the proxies refuse every agent certificate, and each load logs a warning. An agent can still join with a peer certificate, which reaches everything and may ask about any backend.
+
+Run doveadm commands for users through dovproxy, never as a local cron job with `doveadm -A` on a backend. A proxy holds a user's move until the doveadm commands it proxies for that user have ended. A local command bypasses that. With the fence on, a local `doveadm -A` also fails every user the backend doesn't own and still exits 0, so a cron job that checks the exit code never notices.
+
+## Submission
+
+With no `submission` block, dovproxy serves submission in backend mode when dovecot.conf's `protocols` lists `submission`. The block sets `mode`:
+
+- `backend` takes the `submission-login` listeners from dovecot.conf. After the login dovproxy logs in to the user's backend and passes the session through, as it does for IMAP.
+- `dovecot` takes the same listeners. After the login dovproxy relays the mail itself, as Dovecot's submission service does, to `submission_relay_host` with the `submission_*` settings dovecot.conf gives for `protocol submission`.
+- `own` binds the listeners of the block and relays to `relay`.
+
+Backend and dovecot mode need `submission` in `protocols`. Own mode doesn't. The other keys are for own mode only, and a load that sets them in another mode fails:
+
+```yaml
+submission:
+  mode: own
+  listeners:
+    - listen: "*:587"
+      tls: starttls
+    - listen: "*:465"
+      tls: implicit
+  max_mail_size: 40M
+  max_recipients: unlimited
+  relay:
+    host: smtp.example.com
+    port: 25
+    tls: starttls
+    master_user: submit
+    password_file: /etc/dovproxy/relay-password
+```
+
+`listen` is host:port. A host of `*` is every IPv4 address and `::` every IPv6 one. `tls` is `starttls` or `implicit`, and `haproxy: true` makes the listener read a PROXY protocol header first. The listeners take their certificates and login settings from dovecot.conf's settings for `protocol submission`. `max_mail_size` is 40M by default and `max_recipients` unlimited.
+
+`relay.host` has no default. `relay.port` is 25 by default, and `relay.tls` is `none`, `starttls` or `implicit`, `none` by default. dovproxy checks the relay's certificate with dovecot.conf's `ssl_client_*` settings for `protocol submission`. With `user` and `password_file` it logs in to the relay as that user. With `master_user` and `password_file` it logs in as the master user for the user who logged in to dovproxy. With `trusted: true` it logs in to nothing and sends the relay XCLIENT, with the fields the relay lists, before the first MAIL. A trusted relay takes no `user`, `master_user` or `password_file`.
+
+## doveadm
+
+```yaml
+doveadm:
+  proxy: true
+  extra_mail_commands: ["quota get", "quota recalc"]
+```
+
+`proxy: true` binds the `inet_listener`s of dovecot.conf's `service doveadm`. A listener with `type = http`, or named `http` or `<name>-http`, serves the HTTP API, and the others serve the TCP protocol. Clients log in with the `doveadm_password` or `doveadm_api_key` that dovecot.conf gives, as on a backend. A command for one user runs on that user's backend. A command with `-A` or a user mask runs for each matching user on that user's backend, four users at a time on one backend. `who` and `kick` run on every backend. With `proxy` on, a doveadm listener with `ssl = yes` fails the load, and so does an empty `dovecot.auth.userdb_socket`, since the proxy looks users up and lists them through it. With `proxy` off, dovproxy binds no doveadm listener.
+
+`extra_mail_commands` names plugin commands that act on the user a command names, next to the built-in mail commands, such as `quota get`. A name is lowercase words of letters, digits and `-`, one space apart.
+
+`dovproxyctl doveadm` runs a command through the proxy's own doveadm client. It works with `proxy` off too, once the load reads the backends' doveadm settings, which a `cluster` block or a job also makes it do.
+
+## Jobs
+
+The `jobs` block runs a doveadm command on a schedule for the users that match a mask. It needs a `cluster` block. The Raft leader runs every job and writes each user's progress to the Raft log, so a new leader picks a run up where the old one stopped and runs no user twice.
+
+```yaml
+jobs:
+  timezone: UTC
+  expunge-trash:
+    schedule: "0 3 * * *"
+    command: [expunge, mailbox, Trash, savedbefore, 30d]
+    users: "*"
+    per_backend: 4
+```
+
+`timezone` is the zone of every schedule, UTC when unset. Each other key names a job. A name has letters, digits, `.`, `_` and `-`, and starts with a letter or digit.
+
+- `schedule` is a five-field cron schedule. A start up to a minute late still runs, so a leader change at that moment loses nothing. The leader skips a start that comes while the job's last run is still going.
+- `command` is a doveadm mail command and its arguments, one word per item. It may not pick users itself.
+- `users` is `*` for every user, or a mask with `*` and `?`. The leader matches it against the users the auth-userdb socket lists and the users the cluster has assigned.
+- `per_backend` is how many users run at once on one backend, 4 by default.
+
+The command runs on the user's backend, and again on a backend of each other pool that holds the user's mail, such as the mirror pool. The leader skips a user that is being moved and tries it again at the end of the run. Jobs reach the backends' doveadm servers on the first doveadm listener in dovecot.conf without `ssl` and `haproxy`, with the `doveadm_password` dovecot.conf gives, and a load with a job and no such listener fails. Like the doveadm proxy, jobs need `dovecot.auth.userdb_socket`. `dovproxyctl job list`, `job run <name>`, `job status <name>` and `job history [<name>]` show and start the runs.
 
 ## License
 

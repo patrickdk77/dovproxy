@@ -142,7 +142,7 @@ func IPString(ip netip.Addr) string {
 	if z := ip.Zone(); z != "" {
 		if id, err := strconv.ParseUint(z, 10, 32); err == nil {
 			scope = id
-		} else if ifc, err := net.InterfaceByName(z); err == nil {
+		} else if ifc, err := net.InterfaceByName(z); err == nil && ifc.Index >= 0 {
 			scope = uint64(ifc.Index)
 		}
 	}
@@ -198,7 +198,7 @@ func ParseNetRange(s string) (Network, bool) {
 	n := ip.BitLen()
 	if hasBits {
 		v, rest, ok := parseUintPrefix(bits)
-		if !ok || rest != "" || v > uint64(ip.BitLen()) {
+		if !ok || rest != "" || v > 128 || int(v) > ip.BitLen() {
 			return Network{}, false
 		}
 		n = int(v)

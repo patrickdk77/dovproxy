@@ -17,7 +17,7 @@ func TestSecondCheckLeftFailsHandshake(t *testing.T) {
 	}
 	failed := errors.New("handshake failed")
 	c = &alertConn{second: func() error { return nil }}
-	if err := c.handshakeDone(failed); err != failed || c.second != nil {
+	if err := c.handshakeDone(failed); !errors.Is(err, failed) || c.second != nil {
 		t.Errorf("a failed handshake: %v, hook kept %v", err, c.second != nil)
 	}
 	c = &alertConn{}
@@ -49,8 +49,8 @@ func TestAltCertificateFromProbe(t *testing.T) {
 		suite uint16
 		want  string
 	}{{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, "lab-rsa"}, {tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, "lab-ec"}} {
-		_, tc := tlsClient(t, h, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{c.suite}})
-		if err := tc.Handshake(); err != nil {
+		_, tc := tlsClient(t, h, &tls.Config{MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{c.suite}}) // #nosec G402 -- the suite comes from the test's table
+		if err := tc.HandshakeContext(t.Context()); err != nil {
 			t.Errorf("TLS 1.2 client with only %s: %v", tls.CipherSuiteName(c.suite), err)
 		} else if cn := tc.ConnectionState().PeerCertificates[0].Subject.CommonName; cn != c.want {
 			t.Errorf("TLS 1.2 client with only %s: %s, want %s", tls.CipherSuiteName(c.suite), cn, c.want)
@@ -58,7 +58,7 @@ func TestAltCertificateFromProbe(t *testing.T) {
 	}
 	// Go's client lists rsa_pss_rsae_sha256 first, and OpenSSL follows the client.
 	_, tc := tlsClient(t, h, &tls.Config{MinVersion: tls.VersionTLS13})
-	if err := tc.Handshake(); err != nil {
+	if err := tc.HandshakeContext(t.Context()); err != nil {
 		t.Errorf("TLS 1.3: %v", err)
 	} else if cn := tc.ConnectionState().PeerCertificates[0].Subject.CommonName; cn != "lab-rsa" {
 		t.Errorf("TLS 1.3: %s, want lab-rsa", cn)

@@ -78,7 +78,9 @@ static unsigned char *dp_stored_block(unsigned char *in, unsigned int inlen, uns
 import "C"
 
 import (
+	"bytes"
 	"errors"
+	"math"
 	"unsafe"
 )
 
@@ -93,13 +95,17 @@ type Inflater struct {
 // ErrEnd is a stream that ended with its final block.
 var ErrEnd = errors.New("deflate stream ended")
 
+var errDeflate = errors.New("zlib: deflate failed")
+
+const outSize = 32 * 1024
+
 // NewInflater is inflateInit2 with -15 window bits: raw deflate, as RFC 4978 has it.
 func NewInflater() (*Inflater, error) {
 	zs := C.dp_inflate_new()
 	if zs == nil {
 		return nil, errors.New("zlib: inflateInit2 failed")
 	}
-	return &Inflater{zs: zs, out: make([]byte, 32*1024), boundary: true}, nil
+	return &Inflater{zs: zs, out: make([]byte, outSize), boundary: true}, nil
 }
 
 // Write inflates p and gives each piece of output to emit. boundary reports whether
@@ -120,7 +126,7 @@ func (z *Inflater) Write(p []byte, emit func([]byte)) (boundary bool, err error)
 		}
 		var used, made C.uint
 		var dt C.int
-		r := C.dp_inflate(z.zs, in, C.uint(len(p)), (*C.uchar)(unsafe.Pointer(&z.out[0])), C.uint(len(z.out)), &used, &made, &dt)
+		r := C.dp_inflate(z.zs, in, C.uint(min(len(p), math.MaxUint32)), (*C.uchar)(unsafe.Pointer(&z.out[0])), outSize, &used, &made, &dt)
 		p = p[used:]
 		if made > 0 {
 			emit(z.out[:made])
@@ -149,17 +155,22 @@ func (z *Inflater) Write(p []byte, emit func([]byte)) (boundary bool, err error)
 // deflate writes it at Z_NO_COMPRESSION with -15 window bits and Z_BLOCK at the start
 // of a raw stream.
 func StoredBlock(p []byte) ([]byte, error) {
+	inLen := len(p)
+	if inLen > math.MaxUint32 {
+		return nil, errDeflate
+	}
 	var in *C.uchar
-	if len(p) > 0 {
+	if inLen > 0 {
 		in = (*C.uchar)(unsafe.Pointer(&p[0]))
 	}
+	cInLen := C.uint(inLen)
 	var n C.uint
-	out := C.dp_stored_block(in, C.uint(len(p)), &n)
+	out := C.dp_stored_block(in, cInLen, &n)
 	if out == nil {
-		return nil, errors.New("zlib: deflate failed")
+		return nil, errDeflate
 	}
 	defer C.free(unsafe.Pointer(out))
-	return C.GoBytes(unsafe.Pointer(out), C.int(n)), nil
+	return bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(out)), n)), nil
 }
 
 // Close frees zlib's state.

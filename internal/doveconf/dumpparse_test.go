@@ -195,8 +195,12 @@ func TestHeredocMarkerOfALaterHeredoc(t *testing.T) {
 // A fixture keeps no interface list, and one recorded before still loads.
 func TestFixtureWithoutInterfaces(t *testing.T) {
 	r := &RecordRunner{Inner: &optsConf{out: map[string]string{"-P -n": "protocols = imap\n", "[raw] -P -n": "protocols = imap\n"}}}
-	r.Run(context.Background(), "-P", "-n")
-	r.RunOpts(context.Background(), RunOpts{Raw: true}, "-P", "-n")
+	if _, err := r.Run(context.Background(), "-P", "-n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.RunOpts(context.Background(), RunOpts{Raw: true}, "-P", "-n"); err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	if err := r.WriteFixture(&buf); err != nil {
 		t.Fatal(err)
@@ -219,7 +223,9 @@ func TestFixtureWithoutHostLines(t *testing.T) {
 	dump := "# 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf\n# OS: Linux 6.12.0 x86_64  \n# Hostname: host.example.com\n" +
 		"# 1 default setting changes since version 2.4.5\nprotocols = imap\n"
 	r := &RecordRunner{Inner: &optsConf{out: map[string]string{"-P -n": dump}}}
-	r.Run(context.Background(), "-P", "-n")
+	if _, err := r.Run(context.Background(), "-P", "-n"); err != nil {
+		t.Fatal(err)
+	}
 	var buf bytes.Buffer
 	if err := r.WriteFixture(&buf); err != nil {
 		t.Fatal(err)
@@ -243,3 +249,60 @@ func TestExactNameMatchASCII(t *testing.T) {
 }
 
 func ip(s string) netip.Addr { return netip.MustParseAddr(s) }
+
+// doveconf prints an empty line after a list whose last element ends in a newline,
+// such as one read from a file, as in the image's -x dump of mail_plugins = <plug.txt.
+// Both parses take an empty line right after an unquoted setting on one line as that
+// setting's final newline. The loader's parse refuses any other empty line outside a
+// heredoc and a quoted value, and a line of blanks, which a list from a file that ends
+// in a newline and a tab gives, and Parse skips them.
+func TestEmptyLines(t *testing.T) {
+	for _, c := range []struct {
+		out, key, want string
+		ok             bool
+	}{
+		{"mail_plugins = quota\n\nprotocols = imap\n", "mail_plugins", "quota\n", true},
+		{"local_name x.example {\n  mail_plugins = quota\n\n}\n", "mail_plugins", "quota\n", true},
+		{"valid_chroot_dirs = /srv/mail\n\n", "valid_chroot_dirs", "/srv/mail\n", true},
+		{"mail_plugins =\n\nprotocols = imap\n", "mail_plugins", "\n", true},
+		{"mail_plugins = quota\n\n\nprotocols = imap\n", "mail_plugins", "quota\n", false},
+		{"mail_plugins = quota\n\t\nprotocols = imap\n", "mail_plugins", "quota", false},
+		{"local_name x.example {\n  mail_plugins = quota\n  \n}\n", "mail_plugins", "quota", false},
+		{"\nprotocols = imap\n", "protocols", "imap", false},
+		{"local_name x.example {\n\n  protocols = imap\n}\n", "protocols", "imap", false},
+		{"local_name x.example {\n}\n\nprotocols = imap\n", "protocols", "imap", false},
+		{"# 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf\n\nprotocols = imap\n", "protocols", "imap", false},
+		{"login_greeting = \"hello\"\n\nprotocols = imap\n", "login_greeting", "hello", false},
+		{"login_greeting = \"hello\n\n\"\nprotocols = imap\n", "login_greeting", "hello\n\n", true},
+		{"login_greeting = <<EOT\nline\n\nEOT\nprotocols = imap\n", "login_greeting", "line\n\n", true},
+		{"login_greeting = <<EOT\nline\nEOT\n\nprotocols = imap\n", "login_greeting", "line\n", false},
+	} {
+		value := func(b *Block) (v string) {
+			b.Walk(func(_ []*Block, x *Block) {
+				if s, ok := x.Get(c.key); ok {
+					v = s
+				}
+			})
+			if s, ok := b.Get(c.key); ok {
+				v = s
+			}
+			return v
+		}
+		b, err := parseDecided([]byte(c.out), nil, true)
+		if (err == nil) != c.ok || err == nil && value(b) != c.want {
+			t.Errorf("%q: %v", c.out, err)
+		}
+		if b, err = Parse([]byte(c.out)); err != nil || value(b) != c.want {
+			t.Errorf("Parse %q: %v", c.out, err)
+		}
+		if b != nil && c.key == "mail_plugins" {
+			blk := b
+			if len(b.Blocks) > 0 {
+				blk = b.Blocks[0]
+			}
+			if kv := blk.Settings[0]; kv.Raw != c.want {
+				t.Errorf("%q: Raw %q", c.out, kv.Raw)
+			}
+		}
+	}
+}

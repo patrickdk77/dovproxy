@@ -10,10 +10,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"os"
@@ -44,12 +47,24 @@ type chHello struct {
 	after    []byte
 }
 
-func chU16(v int) []byte { return []byte{byte(v >> 8), byte(v)} }
+func chU16(v int) []byte {
+	if v < 0 || v > math.MaxUint16 {
+		panic(fmt.Sprintf("%d does not fit in 16 bits", v))
+	}
+	return binary.BigEndian.AppendUint16(nil, uint16(v))
+}
+
+func testU8(v int) byte {
+	if v < 0 || v > math.MaxUint8 {
+		panic(fmt.Sprintf("%d does not fit in a byte", v))
+	}
+	return byte(v)
+}
 
 func (h chHello) bytes() []byte {
 	body := chU16(int(h.vers))
 	body = append(body, make([]byte, 32)...)
-	body = append(body, byte(len(h.sid)))
+	body = append(body, testU8(len(h.sid)))
 	body = append(body, h.sid...)
 	body = append(body, chU16(2*len(h.suites))...)
 	for _, s := range h.suites {
@@ -81,7 +96,7 @@ func (h chHello) bytes() []byte {
 }
 
 func chList16(items ...uint16) []byte {
-	var b []byte
+	b := make([]byte, 0, 2*len(items))
 	for _, i := range items {
 		b = append(b, chU16(int(i))...)
 	}
@@ -89,11 +104,11 @@ func chList16(items ...uint16) []byte {
 }
 
 func chVersions(vs ...uint16) chExt {
-	var b []byte
+	b := make([]byte, 0, 2*len(vs))
 	for _, v := range vs {
 		b = append(b, chU16(int(v))...)
 	}
-	return chExt{43, append([]byte{byte(len(b))}, b...)}
+	return chExt{43, append([]byte{testU8(len(b))}, b...)}
 }
 
 // chNames is a server_name extension; each entry is a name type and a name.
@@ -130,7 +145,8 @@ func chSigalgs() chExt {
 
 // chTLS13 is a TLS 1.3 ClientHello with an X25519 key share after extra.
 func chTLS13(t *testing.T, extra ...chExt) chHello {
-	exts := []chExt{{10, chList16(0x001d, 0x0017, 0x0018)}, {11, []byte{1, 0}}, chSigalgs(), chVersions(0x0304, 0x0303), {45, []byte{1, 1}}}
+	exts := make([]chExt, 0, 5+len(extra)+1)
+	exts = append(exts, chExt{10, chList16(0x001d, 0x0017, 0x0018)}, chExt{11, []byte{1, 0}}, chSigalgs(), chVersions(0x0304, 0x0303), chExt{45, []byte{1, 1}})
 	exts = append(exts, extra...)
 	exts = append(exts, chKeyShare(0x001d, chX25519(t)))
 	return chHello{vers: 0x0303, sid: make([]byte, 32), suites: chSuites13, exts: exts}
@@ -138,7 +154,8 @@ func chTLS13(t *testing.T, extra ...chExt) chHello {
 
 // chTLS12 is a ClientHello without supported_versions.
 func chTLS12(vers uint16, extra ...chExt) chHello {
-	exts := []chExt{{10, chList16(0x001d, 0x0017, 0x0018)}, {11, []byte{1, 0}}, chSigalgs()}
+	exts := make([]chExt, 0, 3+len(extra))
+	exts = append(exts, chExt{10, chList16(0x001d, 0x0017, 0x0018)}, chExt{11, []byte{1, 0}}, chSigalgs())
 	return chHello{vers: vers, suites: chSuites13[3:], exts: append(exts, extra...)}
 }
 
@@ -146,12 +163,14 @@ func chTLS12(vers uint16, extra ...chExt) chHello {
 // ECDHE-ECDSA-AES128-SHA and AES128-SHA.
 func chSSLv2(vers uint16) []byte {
 	specs := []byte{0, 0xc0, 0x13, 0, 0xc0, 0x09, 0, 0, 0x2f}
-	body := []byte{1, byte(vers >> 8), byte(vers)}
+	body := binary.BigEndian.AppendUint16([]byte{1}, vers)
 	body = append(body, chU16(len(specs))...)
 	body = append(body, 0, 0, 0, 16)
 	body = append(body, specs...)
 	body = append(body, make([]byte, 16)...)
-	return append([]byte{0x80 | byte(len(body)>>8), byte(len(body))}, body...)
+	hdr := chU16(len(body))
+	hdr[0] |= 0x80
+	return append(hdr, body...)
 }
 
 var chHRRRandom, _ = hex.DecodeString("CF21AD74E59A6111BE1D8C021E65B891C2A211167ABB8C5E079E09E2C8A8339C")
@@ -224,13 +243,17 @@ func chSummary(nc net.Conn) string {
 func chAnswer(t *testing.T, hello []byte, opts ...func(*Deps, *Config)) string {
 	t.Helper()
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, append([]func(*Deps, *Config){withTLS(t)}, opts...)...)
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	nc.Write(hello)
+	defer func() { _ = nc.Close() }()
+	if err := nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nc.Write(hello); err != nil {
+		t.Fatal(err)
+	}
 	return chSummary(nc)
 }
 
@@ -347,15 +370,20 @@ func TestNotTLSAsTheImageAnswers(t *testing.T) {
 func writeRSASelfSigned(t *testing.T, dir, name string) (string, string) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		IPAddresses: []net.IP{net.ParseIP(testNoSNI)}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	testTrust(t, der)
 	kder, _ := x509.MarshalPKCS8PrivateKey(key)
 	certFile, keyFile := filepath.Join(dir, name+".crt"), filepath.Join(dir, name+".key")
-	os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
-	os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder}), 0o600)
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kder}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return certFile, keyFile
 }
 
@@ -399,8 +427,8 @@ func TestSNINameWithSSLNo(t *testing.T) {
 		}
 		cfg.TLS[st] = b
 	})
-	cl, tc := tlsClient(t, h, &tls.Config{ServerName: name, InsecureSkipVerify: true})
-	if err := tc.Handshake(); err != nil {
+	cl, tc := tlsClient(t, h, &tls.Config{ServerName: name, RootCAs: testRoots()})
+	if err := tc.HandshakeContext(t.Context()); err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
 	if g := cl.line(); !strings.HasSuffix(g, "] name block") || strings.Contains(g, "STARTTLS") {
@@ -423,13 +451,17 @@ func TestSSLNoBeforeSNI(t *testing.T) {
 			st.SSL = "no"
 		}
 	})
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	nc.Write(chTLS12(0x0303).bytes())
+	defer func() { _ = nc.Close() }()
+	if err := nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nc.Write(chTLS12(0x0303).bytes()); err != nil {
+		t.Fatal(err)
+	}
 	if got := chSummary(nc); got != "closed" {
 		t.Errorf("ssl = no: %s", got)
 	}
@@ -470,14 +502,20 @@ func TestByeInCompressedSession(t *testing.T) {
 		{"another command with the same tag first", "a CHECK\r\na COMPRESS DEFLATE\r\n", "a"},
 	} {
 		s, c, zw, zr := compressed(tc.cmds, tc.tag)
-		io.WriteString(zw, "c NOOP\r\n")
-		zw.Flush()
+		if _, err := io.WriteString(zw, "c NOOP\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Flush(); err != nil {
+			t.Fatal(err)
+		}
 		if l, err := zr.ReadString('\n'); l != "ECHO c NOOP\r\n" {
 			t.Fatalf("%s: NOOP: %q %v", tc.what, l, err)
 		}
 		start := time.Now()
 		s.Bye()
-		c.c.SetReadDeadline(time.Now().Add(byeFollow + 2*time.Second))
+		if err := c.c.SetReadDeadline(time.Now().Add(byeFollow + 2*time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		if l, err := zr.ReadString('\n'); l != "* BYE Server shutting down.\r\n" {
 			t.Errorf("%s: drain: %q %v", tc.what, l, err)
 		}
@@ -493,8 +531,12 @@ func TestByeInCompressedSession(t *testing.T) {
 		{"a whole line, no sync flush after it", "c NOSYNC\r\n", ""},
 	} {
 		s, c, zw, zr := compressed("b COMPRESS DEFLATE\r\n", "b")
-		io.WriteString(zw, tc.cmd)
-		zw.Flush()
+		if _, err := io.WriteString(zw, tc.cmd); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Flush(); err != nil {
+			t.Fatal(err)
+		}
 		var rd io.Reader = zr
 		if tc.want != "" {
 			buf := make([]byte, len(tc.want))
@@ -503,7 +545,9 @@ func TestByeInCompressedSession(t *testing.T) {
 			}
 		} else {
 			waitUntil(t, func() bool { return slices.Contains(h.backend.all(), "c NOSYNC") })
-			c.c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+			if err := c.c.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
 			if n, _ := io.Copy(io.Discard, c.r); n == 0 {
 				t.Fatalf("%s: no reply", tc.what)
 			}
@@ -511,9 +555,11 @@ func TestByeInCompressedSession(t *testing.T) {
 		}
 		start := time.Now()
 		s.Bye()
-		c.c.SetReadDeadline(time.Now().Add(byeFollow + 2*time.Second))
+		if err := c.c.SetReadDeadline(time.Now().Add(byeFollow + 2*time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		rest, err := io.ReadAll(rd)
-		if len(rest) != 0 || err != nil && err != io.ErrUnexpectedEOF || tc.want != "" && err == nil {
+		if len(rest) != 0 || err != nil && !errors.Is(err, io.ErrUnexpectedEOF) || tc.want != "" && err == nil {
 			t.Errorf("%s: %q %v", tc.what, rest, err)
 		}
 		if d := time.Since(start); d < byeFollow-200*time.Millisecond {
@@ -528,8 +574,12 @@ func TestByeInCompressedSession(t *testing.T) {
 func TestTrackerCompressFromTheBackendLine(t *testing.T) {
 	var comp bytes.Buffer
 	zw, _ := flate.NewWriter(&comp, flate.BestSpeed)
-	io.WriteString(zw, "* 1 EXISTS\r\n")
-	zw.Flush()
+	if _, err := io.WriteString(zw, "* 1 EXISTS\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	plain := "a OK NOOP completed (0.001 + 0.000 secs).\r\n+ OK\r\n* OK Begin compression.\r\n" +
 		"x OK Begin compressions\r\n* 1 FETCH (BODY[] {25}\r\na OK Begin compression.\r\n)\r\n"
 	tag := strings.Repeat("q", 100)

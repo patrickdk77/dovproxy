@@ -28,6 +28,9 @@ type Replicate struct {
 	Sync     ReplicateSync    `yaml:"sync"`
 	Sweep    ReplicateSweep   `yaml:"sweep"`
 	Metrics  ReplicateMetrics `yaml:"metrics"`
+	// Backends are the IDs of the backends on this side's storage, which the
+	// replicator reports to the cluster leader.
+	Backends []string `yaml:"backends"`
 	// Dovecot is the top-level dovecot block, which names doveconf and
 	// dovecot.conf; the replicator reads Dovecot's base_dir with them.
 	Dovecot Dovecot `yaml:"-"`
@@ -60,6 +63,10 @@ type ReplicateDoveadm struct {
 	URL          string `yaml:"url"`
 	APIKeyFile   string `yaml:"api_key_file"`
 	PasswordFile string `yaml:"password_file"`
+	// OwnField names the event field that Dovecot sets to yes on the events of
+	// the commands sent through URL's listener alone. When set, only an event
+	// with it is taken for one of the replicator's own Sieve commands.
+	OwnField string `yaml:"own_field"`
 }
 
 type ReplicateEvents struct {
@@ -107,7 +114,7 @@ func ReplicateDefaults() Replicate {
 // LoadReplicate reads dovproxy.yaml for "dovproxy replicate". It checks the
 // replicate block only, so a storage server's file needs no proxy settings.
 func LoadReplicate(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +137,11 @@ func ParseReplicate(data []byte) (*Config, error) {
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errors.New("more than one YAML document")
 	}
+	c.ClusterSet = hasCluster(data)
 	if err := c.Replicate.validate(); err != nil {
+		return nil, err
+	}
+	if err := c.validateReplicateCluster(); err != nil {
 		return nil, err
 	}
 	c.Replicate.Dovecot = c.Dovecot
@@ -181,6 +192,9 @@ func (r *Replicate) validate() error {
 		add("replicate.doveadm.url is empty")
 	} else if u, err := url.Parse(r.Doveadm.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		add("replicate.doveadm.url %q is not an http or https URL", r.Doveadm.URL)
+	}
+	if strings.ContainsAny(r.Doveadm.OwnField, " \t\r\n") {
+		add("replicate.doveadm.own_field %q has white space", r.Doveadm.OwnField)
 	}
 	switch {
 	case r.Doveadm.APIKeyFile == "" && r.Doveadm.PasswordFile == "":

@@ -17,7 +17,7 @@ func TestKeptAuthClientTakesTimeout(t *testing.T) {
 	e := newTestServer(t)
 	before := e.s.currentAuth()
 	data, _ := os.ReadFile(e.s.ConfigPath)
-	os.WriteFile(e.s.ConfigPath, []byte(strings.Replace(string(data), "dovecot:\n", "dovecot:\n  auth:\n    timeout: 7s\n", 1)), 0o644)
+	mustWriteFile(t, e.s.ConfigPath, []byte(strings.Replace(string(data), "dovecot:\n", "dovecot:\n  auth:\n    timeout: 7s\n", 1)), 0o600)
 	if err := e.s.Reload("test"); err != nil {
 		t.Fatal(err)
 	}
@@ -31,11 +31,11 @@ func TestKeptAuthClientTakesTimeout(t *testing.T) {
 func TestNewAuthClientConnectedAtReload(t *testing.T) {
 	e := newTestServer(t)
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -43,13 +43,15 @@ func TestNewAuthClientConnectedAtReload(t *testing.T) {
 				return
 			}
 			go func() {
-				c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n"))
-				io.Copy(io.Discard, c)
+				if _, err := c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n")); err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, c)
 			}()
 		}
 	}()
 	data, _ := os.ReadFile(e.s.ConfigPath)
-	os.WriteFile(e.s.ConfigPath, []byte(strings.Replace(string(data), "dovecot:\n", "dovecot:\n  auth:\n    client_socket: "+path+"\n", 1)), 0o644)
+	mustWriteFile(t, e.s.ConfigPath, []byte(strings.Replace(string(data), "dovecot:\n", "dovecot:\n  auth:\n    client_socket: "+path+"\n", 1)), 0o600)
 	if err := e.s.Reload("test"); err != nil {
 		t.Fatal(err)
 	}

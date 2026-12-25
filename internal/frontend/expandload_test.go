@@ -47,7 +47,7 @@ func TestFingerprintHashExpandedAtLoad(t *testing.T) {
 	}
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, opt)
 	c := h.dial()
-	tc := tls.Client(c.c, &tls.Config{InsecureSkipVerify: true, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: ckey}}})
+	tc := tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: ckey}}})
 	tl := &client{t: t, c: tc, r: newReader(tc)}
 	tl.line()
 	tl.send("a LOGIN alice@example.com lab-alice-pass\r\n")

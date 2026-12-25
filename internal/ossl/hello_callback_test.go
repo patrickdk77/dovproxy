@@ -16,7 +16,9 @@ const oomChild = "DOVPROXY_TEST_OOM_CHILD"
 // with internal_error. The child process runs with a strndup that fails for oom.test.
 func TestHelloCallbackOutOfMemory(t *testing.T) {
 	name := []byte("oom.test")
-	sni := append([]byte{0, byte(len(name) + 3), 0, 0, byte(len(name))}, name...)
+	sni := append(be16(len(name)+3), 0)
+	sni = append(sni, be16(len(name))...)
+	sni = append(sni, name...)
 	hello := rawHello([]uint16{0xc02b}, helloExt(0, sni), helloExt(10, []byte{0, 2, 0, 0x17}), helloExt(11, []byte{1, 0}),
 		helloExt(13, []byte{0, 2, 4, 3}))
 	run := func() string {
@@ -41,10 +43,10 @@ func TestHelloCallbackOutOfMemory(t *testing.T) {
 		t.Fatalf("control without the failing strndup: %s, want %s", got, want)
 	}
 	so := filepath.Join(t.TempDir(), "oomshim.so")
-	if out, err := exec.Command("gcc", "-shared", "-fPIC", "-o", so, "testdata/oomshim/strndup.c").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "gcc", "-shared", "-fPIC", "-o", so, "testdata/oomshim/strndup.c").CombinedOutput(); err != nil { // #nosec G204 -- runs gcc to build the test's shim
 		t.Fatalf("gcc: %v\n%s", err, out)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelloCallbackOutOfMemory$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHelloCallbackOutOfMemory$") // #nosec G204 G702 -- runs this test's own binary
 	cmd.Env = append(os.Environ(), oomChild+"=1", "LD_PRELOAD="+so)
 	out, err := cmd.CombinedOutput()
 	got := ""

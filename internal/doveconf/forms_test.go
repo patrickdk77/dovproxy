@@ -42,7 +42,9 @@ func TestParseMultiLineQuoted(t *testing.T) {
 func TestExecRunnerExpands(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "doveconf")
-	os.WriteFile(script, []byte("#!/bin/sh\necho \"$@\"\n"), 0o755)
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"$@\"\n"), 0o755); err != nil { // #nosec G306 -- the code under test runs this script
+		t.Fatal(err)
+	}
 	out, err := ExecRunner{Path: script, Config: "/etc/dovecot/dovecot.conf"}.Run(context.Background(), "-P", "-n")
 	if err != nil || strings.TrimSpace(string(out)) != "-x -c /etc/dovecot/dovecot.conf -P -n" {
 		t.Errorf("%q %v", out, err)

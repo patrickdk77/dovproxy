@@ -1,0 +1,535 @@
+=== doveconf -P -f protocol=imap -f local_name=submit.example.com ssl ssl_server_cert_file ssl_server_key_file ssl_server_key_password ssl_server_alt_cert_file ssl_server_alt_key_file ssl_server_dh_file ssl_server_ca_file ssl_server_request_client_cert ssl_peer_certificate_fingerprint_hash ssl_server_require_crl ssl_server_cert_username_field ssl_min_protocol ssl_cipher_list ssl_cipher_suites ssl_curve_list ssl_server_prefer_ciphers ssl_options ssl_crypto_device ssl_client_ca_file ssl_client_ca_dir ssl_client_cert_file ssl_client_key_file ssl_client_key_password auth_ssl_require_client_cert auth_ssl_username_from_cert auth_allow_cleartext login_trusted_networks haproxy_trusted_networks haproxy_timeout login_greeting managesieve_sieve_capability managesieve_notify_capability managesieve_extlists_capability managesieve_implementation_string imap_capability imap_literal_minus imap4rev2_enable imap_id_send imap_id_retain
+ssl = yes
+ssl_server_cert_file = /etc/dovecot/subm.crt
+ssl_server_key_file = /etc/dovecot/subm.key
+ssl_server_key_password = 
+ssl_server_alt_cert_file = 
+ssl_server_alt_key_file = 
+ssl_server_dh_file = 
+ssl_server_ca_file = 
+ssl_server_request_client_cert = no
+ssl_peer_certificate_fingerprint_hash = 
+ssl_server_require_crl = yes
+ssl_server_cert_username_field = commonName
+ssl_min_protocol = TLSv1.2
+ssl_cipher_list = ALL:!kRSA:!SRP:!kDHd:!DSS:!aNULL:!eNULL:!EXPORT:!DES:!3DES:!MD5:!PSK:!RC4:!ADH:!LOW@STRENGTH
+ssl_cipher_suites = 
+ssl_curve_list = 
+ssl_server_prefer_ciphers = client
+ssl_options = 
+ssl_crypto_device = 
+ssl_client_ca_file = 
+ssl_client_ca_dir = 
+ssl_client_cert_file = 
+ssl_client_key_file = 
+ssl_client_key_password = 
+auth_ssl_require_client_cert = no
+auth_ssl_username_from_cert = no
+auth_allow_cleartext = no
+login_trusted_networks = 127.0.0.0/8 192.0.2.0/24
+haproxy_trusted_networks = 127.0.0.0/8
+haproxy_timeout = 3 secs
+login_greeting = Dovecot ready.
+managesieve_sieve_capability = fileinto reject envelope encoded-character vacation subaddress comparator-i;ascii-numeric relational regex imap4flags copy include body variables enotify environment mailbox date index ihave duplicate mime foreverypart extracttext
+managesieve_notify_capability = mailto
+managesieve_extlists_capability = 
+managesieve_implementation_string = Dovecot Pigeonhole
+imap_capability = 
+imap_literal_minus = no
+imap4rev2_enable = no
+imap_id_send {
+  name = Dovecot
+}
+imap_id_retain = no
+=== doveconf -P -f protocol=imap ssl ssl_server_cert_file ssl_server_key_file ssl_server_key_password ssl_server_alt_cert_file ssl_server_alt_key_file ssl_server_dh_file ssl_server_ca_file ssl_server_request_client_cert ssl_peer_certificate_fingerprint_hash ssl_server_require_crl ssl_server_cert_username_field ssl_min_protocol ssl_cipher_list ssl_cipher_suites ssl_curve_list ssl_server_prefer_ciphers ssl_options ssl_crypto_device ssl_client_ca_file ssl_client_ca_dir ssl_client_cert_file ssl_client_key_file ssl_client_key_password auth_ssl_require_client_cert auth_ssl_username_from_cert auth_allow_cleartext login_trusted_networks haproxy_trusted_networks haproxy_timeout login_greeting managesieve_sieve_capability managesieve_notify_capability managesieve_extlists_capability managesieve_implementation_string imap_capability imap_literal_minus imap4rev2_enable imap_id_send imap_id_retain
+ssl = yes
+ssl_server_cert_file = /etc/dovecot/tls.crt
+ssl_server_key_file = /etc/dovecot/tls.key
+ssl_server_key_password = 
+ssl_server_alt_cert_file = 
+ssl_server_alt_key_file = 
+ssl_server_dh_file = 
+ssl_server_ca_file = 
+ssl_server_request_client_cert = no
+ssl_peer_certificate_fingerprint_hash = 
+ssl_server_require_crl = yes
+ssl_server_cert_username_field = commonName
+ssl_min_protocol = TLSv1.2
+ssl_cipher_list = ALL:!kRSA:!SRP:!kDHd:!DSS:!aNULL:!eNULL:!EXPORT:!DES:!3DES:!MD5:!PSK:!RC4:!ADH:!LOW@STRENGTH
+ssl_cipher_suites = 
+ssl_curve_list = 
+ssl_server_prefer_ciphers = client
+ssl_options = 
+ssl_crypto_device = 
+ssl_client_ca_file = 
+ssl_client_ca_dir = 
+ssl_client_cert_file = 
+ssl_client_key_file = 
+ssl_client_key_password = 
+auth_ssl_require_client_cert = no
+auth_ssl_username_from_cert = no
+auth_allow_cleartext = no
+login_trusted_networks = 127.0.0.0/8 192.0.2.0/24
+haproxy_trusted_networks = 127.0.0.0/8
+haproxy_timeout = 3 secs
+login_greeting = Dovecot ready.
+managesieve_sieve_capability = fileinto reject envelope encoded-character vacation subaddress comparator-i;ascii-numeric relational regex imap4flags copy include body variables enotify environment mailbox date index ihave duplicate mime foreverypart extracttext
+managesieve_notify_capability = mailto
+managesieve_extlists_capability = 
+managesieve_implementation_string = Dovecot Pigeonhole
+imap_capability = 
+imap_literal_minus = no
+imap4rev2_enable = no
+imap_id_send {
+  name = Dovecot
+}
+imap_id_retain = no
+=== doveconf -P -f protocol=master listen protocols ssl service/imap-login service/pop3-login service/managesieve-login
+listen = *
+protocols = imap submission
+ssl = yes
+service imap-login {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SASL-IR = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+  }
+  chroot = login
+  drop_priv_before_exec = no
+  executable = imap-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  unix_listener "srv.imap-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+service pop3-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = pop3-login
+  group = 
+  privileged_group = 
+  protocol = pop3
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  unix_listener "srv.pop3-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener pop3 {
+    port = 110
+  }
+  inet_listener pop3s {
+    port = 995
+    ssl = yes
+  }
+}
+service managesieve-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = managesieve-login
+  group = 
+  privileged_group = 
+  protocol = sieve
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  unix_listener "srv.managesieve-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener sieve {
+    port = 4190
+  }
+}
+=== doveconf -P -f protocol=master service/submission-login
+service submission-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = submission-login
+  group = 
+  privileged_group = 
+  protocol = submission
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  submission_max_mail_size = unlimited
+  inet_listener submission_haproxy {
+    haproxy = yes
+    port = 10587
+  }
+  unix_listener "srv.submission-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener submission {
+    port = 587
+  }
+  inet_listener submissions {
+    port = 465
+    ssl = yes
+  }
+}
+=== doveconf -P -f protocol=submission -f local_name=submit.example.com ssl ssl_server_cert_file ssl_server_key_file ssl_server_key_password ssl_server_alt_cert_file ssl_server_alt_key_file ssl_server_dh_file ssl_server_ca_file ssl_server_request_client_cert ssl_peer_certificate_fingerprint_hash ssl_server_require_crl ssl_server_cert_username_field ssl_min_protocol ssl_cipher_list ssl_cipher_suites ssl_curve_list ssl_server_prefer_ciphers ssl_options ssl_crypto_device ssl_client_ca_file ssl_client_ca_dir ssl_client_cert_file ssl_client_key_file ssl_client_key_password auth_ssl_require_client_cert auth_ssl_username_from_cert auth_allow_cleartext login_trusted_networks haproxy_trusted_networks haproxy_timeout login_greeting managesieve_sieve_capability managesieve_notify_capability managesieve_extlists_capability managesieve_implementation_string imap_capability imap_literal_minus imap4rev2_enable imap_id_send imap_id_retain
+ssl = yes
+ssl_server_cert_file = /etc/dovecot/subm.crt
+ssl_server_key_file = /etc/dovecot/subm.key
+ssl_server_key_password = 
+ssl_server_alt_cert_file = 
+ssl_server_alt_key_file = 
+ssl_server_dh_file = 
+ssl_server_ca_file = 
+ssl_server_request_client_cert = no
+ssl_peer_certificate_fingerprint_hash = 
+ssl_server_require_crl = yes
+ssl_server_cert_username_field = commonName
+ssl_min_protocol = TLSv1.2
+ssl_cipher_list = ALL:!kRSA:!SRP:!kDHd:!DSS:!aNULL:!eNULL:!EXPORT:!DES:!3DES:!MD5:!PSK:!RC4:!ADH:!LOW@STRENGTH
+ssl_cipher_suites = 
+ssl_curve_list = 
+ssl_server_prefer_ciphers = client
+ssl_options = 
+ssl_crypto_device = 
+ssl_client_ca_file = 
+ssl_client_ca_dir = 
+ssl_client_cert_file = 
+ssl_client_key_file = 
+ssl_client_key_password = 
+auth_ssl_require_client_cert = no
+auth_ssl_username_from_cert = no
+auth_allow_cleartext = no
+login_trusted_networks = 127.0.0.0/8 192.0.2.0/24
+haproxy_trusted_networks = 127.0.0.0/8
+haproxy_timeout = 3 secs
+login_greeting = Dovecot ready.
+managesieve_sieve_capability = fileinto reject envelope encoded-character vacation subaddress comparator-i;ascii-numeric relational regex imap4flags copy include body variables enotify environment mailbox date index ihave duplicate mime foreverypart extracttext
+managesieve_notify_capability = mailto
+managesieve_extlists_capability = 
+managesieve_implementation_string = Dovecot Pigeonhole
+imap_capability = 
+imap_literal_minus = no
+imap4rev2_enable = no
+imap_id_send {
+  name = Dovecot
+}
+imap_id_retain = no
+=== doveconf -P -f protocol=submission hostname submission_max_mail_size submission_max_recipients submission_logout_format submission_add_received_header mail_utf8_extensions submission_relay_host submission_relay_port submission_relay_trusted submission_relay_user submission_relay_master_user submission_relay_password submission_relay_ssl submission_relay_ssl_verify submission_relay_rawlog_dir submission_relay_max_idle_time submission_relay_connect_timeout submission_relay_command_timeout rawlog_dir
+hostname = 
+submission_max_mail_size = 40 M
+submission_max_recipients = unlimited
+submission_logout_format = in=%{input} out=%{output}
+submission_add_received_header = yes
+mail_utf8_extensions = no
+submission_relay_host = 192.0.2.25
+submission_relay_port = 25
+submission_relay_trusted = no
+submission_relay_user = 
+submission_relay_master_user = 
+submission_relay_password = 
+submission_relay_ssl = no
+submission_relay_ssl_verify = yes
+submission_relay_rawlog_dir = 
+submission_relay_max_idle_time = 29 mins
+submission_relay_connect_timeout = 30 secs
+submission_relay_command_timeout = 5 mins
+rawlog_dir = 
+=== doveconf -P -f protocol=submission ssl ssl_server_cert_file ssl_server_key_file ssl_server_key_password ssl_server_alt_cert_file ssl_server_alt_key_file ssl_server_dh_file ssl_server_ca_file ssl_server_request_client_cert ssl_peer_certificate_fingerprint_hash ssl_server_require_crl ssl_server_cert_username_field ssl_min_protocol ssl_cipher_list ssl_cipher_suites ssl_curve_list ssl_server_prefer_ciphers ssl_options ssl_crypto_device ssl_client_ca_file ssl_client_ca_dir ssl_client_cert_file ssl_client_key_file ssl_client_key_password auth_ssl_require_client_cert auth_ssl_username_from_cert auth_allow_cleartext login_trusted_networks haproxy_trusted_networks haproxy_timeout login_greeting managesieve_sieve_capability managesieve_notify_capability managesieve_extlists_capability managesieve_implementation_string imap_capability imap_literal_minus imap4rev2_enable imap_id_send imap_id_retain
+ssl = yes
+ssl_server_cert_file = /etc/dovecot/tls.crt
+ssl_server_key_file = /etc/dovecot/tls.key
+ssl_server_key_password = 
+ssl_server_alt_cert_file = 
+ssl_server_alt_key_file = 
+ssl_server_dh_file = 
+ssl_server_ca_file = 
+ssl_server_request_client_cert = no
+ssl_peer_certificate_fingerprint_hash = 
+ssl_server_require_crl = yes
+ssl_server_cert_username_field = commonName
+ssl_min_protocol = TLSv1.2
+ssl_cipher_list = ALL:!kRSA:!SRP:!kDHd:!DSS:!aNULL:!eNULL:!EXPORT:!DES:!3DES:!MD5:!PSK:!RC4:!ADH:!LOW@STRENGTH
+ssl_cipher_suites = 
+ssl_curve_list = 
+ssl_server_prefer_ciphers = client
+ssl_options = 
+ssl_crypto_device = 
+ssl_client_ca_file = 
+ssl_client_ca_dir = 
+ssl_client_cert_file = 
+ssl_client_key_file = 
+ssl_client_key_password = 
+auth_ssl_require_client_cert = no
+auth_ssl_username_from_cert = no
+auth_allow_cleartext = no
+login_trusted_networks = 127.0.0.0/8 192.0.2.0/24
+haproxy_trusted_networks = 127.0.0.0/8
+haproxy_timeout = 3 secs
+login_greeting = Dovecot ready.
+managesieve_sieve_capability = fileinto reject envelope encoded-character vacation subaddress comparator-i;ascii-numeric relational regex imap4flags copy include body variables enotify environment mailbox date index ihave duplicate mime foreverypart extracttext
+managesieve_notify_capability = mailto
+managesieve_extlists_capability = 
+managesieve_implementation_string = Dovecot Pigeonhole
+imap_capability = 
+imap_literal_minus = no
+imap4rev2_enable = no
+imap_id_send {
+  name = Dovecot
+}
+imap_id_retain = no
+=== doveconf -P -n
+# 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf
+# Pigeonhole version 2.4.5 (742bb892)
+# 37 default setting changes since version 2.4.0
+dovecot_config_version = 2.4.0
+auth_mechanisms = plain login
+dovecot_storage_version = 2.4.0
+haproxy_trusted_networks = 127.0.0.0/8
+listen = *
+login_trusted_networks = 127.0.0.0/8 192.0.2.0/24
+mail_driver = maildir
+mail_path = ~/Maildir
+protocols = imap submission
+submission_relay_host = 192.0.2.25
+ssl_server {
+  cert_file = /etc/dovecot/tls.crt
+  key_file = /etc/dovecot/tls.key
+}
+passdb static {
+  password = example-pass
+}
+userdb static {
+  fields {
+    gid = 1000
+    home = /var/mail/%{user}
+    uid = 1000
+  }
+}
+local_name submit.example.com {
+  ssl_server {
+    cert_file = /etc/dovecot/subm.crt
+    key_file = /etc/dovecot/subm.key
+  }
+}
+service submission-login {
+  inet_listener submission_haproxy {
+    haproxy = yes
+    port = 10587
+  }
+}
+=== doveconf -d -P listen protocols ssl service/imap-login login_trusted_networks managesieve_sieve_capability managesieve_notify_capability managesieve_extlists_capability imap_id_send
+listen = * ::
+protocols = 
+ssl = yes
+service imap-login {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SASL-IR = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+  }
+  chroot = login
+  drop_priv_before_exec = no
+  executable = imap-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  unix_listener "srv.imap-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+login_trusted_networks = 
+managesieve_sieve_capability = fileinto reject envelope encoded-character vacation subaddress comparator-i;ascii-numeric relational regex imap4flags copy include body variables enotify environment mailbox date index ihave duplicate mime foreverypart extracttext
+managesieve_notify_capability = mailto
+managesieve_extlists_capability = 
+imap_id_send {
+  name = Dovecot
+}
+=== doveconf [raw] -P -f protocol=master listen protocols ssl service/imap-login service/pop3-login service/managesieve-login
+listen = *
+protocols = imap submission
+ssl = yes
+service imap-login {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SASL-IR = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+  }
+  chroot = login
+  drop_priv_before_exec = no
+  executable = imap-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  unix_listener "srv.imap-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+service pop3-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = pop3-login
+  group = 
+  privileged_group = 
+  protocol = pop3
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  unix_listener "srv.pop3-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener pop3 {
+    port = 110
+  }
+  inet_listener pop3s {
+    port = 995
+    ssl = yes
+  }
+}
+service managesieve-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = managesieve-login
+  group = 
+  privileged_group = 
+  protocol = sieve
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  unix_listener "srv.managesieve-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener sieve {
+    port = 4190
+  }
+}
+=== doveconf [raw] -P -f protocol=master service/submission-login
+service submission-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = submission-login
+  group = 
+  privileged_group = 
+  protocol = submission
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  submission_max_mail_size = unlimited
+  inet_listener submission_haproxy {
+    haproxy = yes
+    port = 10587
+  }
+  unix_listener "srv.submission-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener submission {
+    port = 587
+  }
+  inet_listener submissions {
+    port = 465
+    ssl = yes
+  }
+}
+=== doveconf [raw] -P -n
+# 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf
+# Pigeonhole version 2.4.5 (742bb892)
+# 37 default setting changes since version 2.4.0
+dovecot_config_version = 2.4.0
+auth_mechanisms = plain login
+dovecot_storage_version = 2.4.0
+haproxy_trusted_networks = 127.0.0.0/8
+listen = *
+login_trusted_networks = 127.0.0.0/8 192.0.2.0/24
+mail_driver = maildir
+mail_path = ~/Maildir
+protocols = imap submission
+submission_relay_host = 192.0.2.25
+ssl_server {
+  cert_file = /etc/dovecot/tls.crt
+  key_file = /etc/dovecot/tls.key
+}
+passdb static {
+  password = example-pass
+}
+userdb static {
+  fields {
+    gid = 1000
+    home = /var/mail/%{user}
+    uid = 1000
+  }
+}
+local_name submit.example.com {
+  ssl_server {
+    cert_file = /etc/dovecot/subm.crt
+    key_file = /etc/dovecot/subm.key
+  }
+}
+service submission-login {
+  inet_listener submission_haproxy {
+    haproxy = yes
+    port = 10587
+  }
+}

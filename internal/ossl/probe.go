@@ -12,7 +12,9 @@ static void dp_openssl_free(void *p)
 import "C"
 
 import (
+	"bytes"
 	"errors"
+	"math"
 	"runtime"
 	"unsafe"
 )
@@ -55,11 +57,16 @@ func NewProbe(pre *Ctx, proto string) (*Probe, error) {
 
 // Feed adds the client's bytes and runs SSL_accept.
 func (p *Probe) Feed(b []byte) (ProbeResult, error) {
+	n := len(b)
+	if n > math.MaxInt32 {
+		return ProbeRefuse, errNoMem
+	}
 	var in *C.uchar
-	if len(b) > 0 {
+	if n > 0 {
 		in = (*C.uchar)(unsafe.Pointer(&b[0]))
 	}
-	r := C.dp_probe_feed(p.p, in, C.int(len(b)))
+	cn := C.int(n)
+	r := C.dp_probe_feed(p.p, in, cn)
 	runtime.KeepAlive(b)
 	runtime.KeepAlive(p)
 	if r < 0 {
@@ -71,11 +78,11 @@ func (p *Probe) Feed(b []byte) (ProbeResult, error) {
 // Host is the name extract_server_name takes from the server_name extension, as the C
 // string Dovecot makes of it; ok is false where Dovecot's callback gets NULL.
 func (p *Probe) Host() (name string, ok bool) {
-	var h *C.char
-	if C.dp_probe_host(p.p, &h) == 0 {
+	h := new(*C.char)
+	if C.dp_probe_host(p.p, h) == 0 {
 		return "", false
 	}
-	return C.GoString(h), true
+	return C.GoString(*h), true
 }
 
 // JA3 is the string ssl_clienthello_callback stores.
@@ -94,7 +101,13 @@ func (p *Probe) Answer(sni *Ctx, alert byte) {
 
 // Group is the key_share group of OpenSSL's first ServerHello or HelloRetryRequest, 0
 // before it wrote one or when it has none, as in TLS 1.2.
-func (p *Probe) Group() uint16 { return uint16(C.dp_probe_group(p.p)) }
+func (p *Probe) Group() uint16 {
+	g := C.dp_probe_group(p.p)
+	if g > math.MaxUint16 {
+		return 0
+	}
+	return uint16(g)
+}
 
 // Reason is the error Dovecot logs for the failed SSL_accept: "SSL_accept() failed: "
 // and OpenSSL's error queue.
@@ -103,24 +116,24 @@ func (p *Probe) Reason() string { return C.GoString(C.dp_probe_reason(p.p)) }
 // Leaf is the DER of the certificate OpenSSL chose for the ClientHello it accepted, or
 // nil when it chose none.
 func (p *Probe) Leaf() []byte {
-	var der *C.uchar
-	n := C.dp_probe_leaf(p.p, &der)
+	der := new(*C.uchar)
+	n := C.dp_probe_leaf(p.p, der)
 	runtime.KeepAlive(p)
 	if n <= 0 {
 		return nil
 	}
-	defer C.dp_openssl_free(unsafe.Pointer(der))
-	return C.GoBytes(unsafe.Pointer(der), n)
+	defer C.dp_openssl_free(unsafe.Pointer(*der))
+	return C.GoBytes(unsafe.Pointer(*der), n)
 }
 
 // Output is everything OpenSSL wrote.
 func (p *Probe) Output() []byte {
-	var out *C.char
-	n := C.dp_probe_output(p.p, &out)
+	out := new(*C.char)
+	n := C.dp_probe_output(p.p, out)
 	if n <= 0 {
 		return nil
 	}
-	return C.GoBytes(unsafe.Pointer(out), C.int(n))
+	return bytes.Clone(unsafe.Slice((*byte)(unsafe.Pointer(*out)), n))
 }
 
 func (p *Probe) Free() {

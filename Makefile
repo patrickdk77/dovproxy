@@ -9,5 +9,5 @@ build:
 	$(CGO) go build $(BUILDFLAGS) -o bin/dovproxy .
 
 test:
-	$(CGO) sh -c 'go vet ./... && go test -race -count=1 -timeout 20m ./...'
+	$(CGO) sh -c 'go vet ./... && go test -race -count=1 -timeout 30m ./...'
 

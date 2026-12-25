@@ -1,11 +1,14 @@
 package frontend
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
 	"strings"
+
+	"dovproxy/internal/backend"
 )
 
 func (s *Session) imapCaps(ctx context.Context) string {
@@ -57,7 +60,7 @@ func (s *Session) imapInvalid(st *imapState) bool {
 	}
 	st.bad++
 	if st.bad >= maxBadCommands {
-		s.write("* BYE Too many invalid IMAP commands.\r\n")
+		_ = s.write("* BYE Too many invalid IMAP commands.\r\n")
 		return true
 	}
 	return s.write(tag+" BAD Error in IMAP command received by server.\r\n") != nil
@@ -68,12 +71,14 @@ func (s *Session) imapInvalid(st *imapState) bool {
 func (s *Session) inputError(err error) {
 	if errors.Is(err, errBufferFull) {
 		switch s.ln.Proto {
-		case "imap":
-			s.write("* BYE " + inputFull + "\r\n")
-		case "pop3":
-			s.write("-ERR " + inputFull + "\r\n")
+		case protoIMAP:
+			_ = s.write("* BYE " + inputFull + "\r\n")
+		case protoPOP3:
+			_ = s.write("-ERR " + inputFull + "\r\n")
+		case protoSubmission:
+			_ = s.write(s.smtpBye("4.0.0", inputFull))
 		default:
-			s.write(sieveReply("BYE", "", inputFull))
+			_ = s.write(sieveReply("BYE", "", inputFull))
 		}
 		return
 	}
@@ -129,8 +134,8 @@ func (s *Session) imap(ctx context.Context) {
 			continue
 		}
 		var over bool
-		switch strings.ToUpper(name) {
-		case "AUTHENTICATE":
+		switch asciiUpper(name) {
+		case kwAUTHENTICATE:
 			over = s.imapAuthenticate(ctx, st)
 		case "ID":
 			over = s.imapID(st)
@@ -146,7 +151,7 @@ func (s *Session) imap(ctx context.Context) {
 // imapParserError follows client_handle_parser_error; it returns true when the session is over.
 func (s *Session) imapParserError(st *imapState, pe *parseError) bool {
 	if pe.kind == parseLiteralTooBig {
-		s.write("* BYE " + pe.msg + "\r\n")
+		_ = s.write("* BYE " + pe.msg + "\r\n")
 		return true
 	}
 	st.skip = true
@@ -169,22 +174,22 @@ func (s *Session) imapCommand(ctx context.Context, st *imapState, name string) b
 	}
 	tag := st.tag
 	var werr error
-	switch strings.ToUpper(name) {
-	case "CAPABILITY":
+	switch asciiUpper(name) {
+	case kwCAPABILITY:
 		// cmd_capability: a client that asks before any STARTTLS gets the post-login
 		// list untagged.
 		if !s.usedStartTLS {
 			s.ignoresCapResp = true
 		}
 		werr = s.write("* CAPABILITY " + s.imapCaps(ctx) + "\r\n" + tag + " OK Pre-login capabilities listed, post-login capabilities have more.\r\n")
-	case "NOOP":
+	case kwNOOP:
 		werr = s.write(tag + " OK NOOP completed.\r\n")
-	case "LOGOUT":
-		s.write("* BYE Logging out\r\n" + tag + " OK Logout completed.\r\n")
+	case kwLOGOUT:
+		_ = s.write("* BYE Logging out\r\n" + tag + " OK Logout completed.\r\n")
 		return true
-	case "ENABLE":
+	case kwENABLE:
 		werr = s.write("* ENABLED\r\n" + tag + " OK ENABLE ignored in non-authenticated state.\r\n")
-	case "STARTTLS":
+	case kwSTARTTLS:
 		switch {
 		case s.tls != nil || s.proxyTLS:
 			werr = s.write(tag + " BAD TLS is already active.\r\n")
@@ -204,7 +209,7 @@ func (s *Session) imapCommand(ctx context.Context, st *imapState, name string) b
 				return true
 			}
 		}
-	case "LOGIN":
+	case kwLOGIN:
 		// cmd_login takes two astrings as C strings, so a NUL ends each.
 		if len(args) != 2 {
 			return s.imapInvalid(st)
@@ -227,7 +232,7 @@ func (s *Session) imapCommand(ctx context.Context, st *imapState, name string) b
 		ir := base64.StdEncoding.EncodeToString([]byte("\x00" + user + "\x00" + pass))
 		return s.imapLogin(ctx, tag, "PLAIN", &ir, user)
 	default:
-		if strings.EqualFold(tag, "LOGIN") {
+		if asciiUpper(tag) == kwLOGIN {
 			werr = s.write(tag + " BAD First parameter in line is IMAP's command tag, not the command name. Add that before the command, like: a login user pass\r\n")
 			break
 		}
@@ -243,11 +248,7 @@ func (s *Session) imapAuthenticate(ctx context.Context, st *imapState) bool {
 	var mech string
 	for {
 		d := in.data()
-		i := 0
-		for i < len(d) && d[i] != ' ' && d[i] != '\r' && d[i] != '\n' {
-			i++
-		}
-		if i < len(d) {
+		if i := bytes.IndexAny(d, " \r\n"); i >= 0 {
 			if i == 0 {
 				st.skip = true
 				return s.imapInvalid(st)
@@ -303,18 +304,26 @@ func (s *Session) imapLogin(ctx context.Context, tag, mech string, ir *string, h
 		s.log.Info("authentication failed", "mech", mech, "user", cmp.Or(f.user, hint), "reason", f.res.String())
 		return s.write(imapFailLine(tag, f)) != nil
 	}
-	if s.sessionCacheOn() {
-		return s.imapCachedLogin(ctx, tag, user)
+	t, err := s.afterAuth(ctx, user)
+	if line, end, ok := s.afterAuthLine(tag, err); ok {
+		werr := s.write(line)
+		return end || werr != nil
 	}
-	res, b, err := s.connectBackend(ctx, user)
 	if err != nil {
 		return s.imapBackendFail(tag, err)
 	}
-	if s.noSessionCache && s.sessionCacheApplies() {
+	if s.sessionCacheOn(t, user) {
+		return s.imapCachedLogin(ctx, tag, user, t)
+	}
+	res, b, err := s.connectBackend(ctx, user, t)
+	if err != nil {
+		return s.imapBackendFail(tag, err)
+	}
+	if s.noSessionCache && s.sessionCacheApplies() && !s.direct {
 		s.d.Metrics.Park(b.ID, "passdb")
 	}
-	if err := s.imapLoginReply(tag, res.Reply); err != nil {
-		res.Conn.Close()
+	if err := s.imapLoginReply(tag, res.Reply, res.Caps); err != nil {
+		_ = res.Conn.Close()
 		return true
 	}
 	s.splice(res, b, user, newTracker(true))
@@ -325,25 +334,65 @@ func (s *Session) imapLogin(ctx context.Context, tag, mech string, ir *string, h
 // the session is over.
 func (s *Session) imapBackendFail(tag string, err error) bool {
 	if le := (*limitError)(nil); errors.As(err, &le) {
-		s.write(tag + " " + le.line + "\r\n")
+		_ = s.write(tag + " " + le.line + "\r\n")
 		return true
 	}
-	if errors.Is(err, errProxyLoop) {
-		return s.write(tag+" NO [SERVERBUG] Account is temporarily unavailable.\r\n") != nil
+	reply, temp := s.proxyFailReply(err)
+	if temp {
+		s.d.Metrics.TempFailure(s.ln.Proto, "backend")
 	}
-	s.d.Metrics.TempFailure(s.ln.Proto, "backend")
-	return s.write(tag+" NO [UNAVAILABLE] Account is temporarily unavailable.\r\n") != nil
+	return s.write(tag+" "+reply+"\r\n") != nil
 }
 
-// imapLoginReply sends the backend's login reply with the client's tag.
-func (s *Session) imapLoginReply(tag, rep string) error {
+// imapLoginReply sends the backend's login reply with the client's tag; rep is "OK "
+// and the text after the backend's OK, and caps the backend's capabilities, empty when
+// it listed none.
+func (s *Session) imapLoginReply(tag, rep, caps string) error {
+	return s.write(loginReply(tag, rep, caps, s.ignoresCapResp))
+}
+
+// loginReply is client_send_login_reply: a reply without capabilities gets the
+// backend's, and a client that sent CAPABILITY before login gets them untagged
+// instead. Where the reply opens with another response code, 2.4.5 means to skip it
+// and keeps its ']'; dovproxy skips it whole.
+func loginReply(tag, rep, caps string, ignores bool) string {
+	line := strings.TrimPrefix(rep, "OK ")
+	tagged := hasPrefixFold(line, "[CAPABILITY ")
+	if tagged {
+		caps, _, _ = strings.Cut(line[len("[CAPABILITY "):], "]")
+	}
+	var sb strings.Builder
+	if ignores && caps != "" {
+		sb.WriteString("* CAPABILITY " + caps + "\r\n")
+	}
+	sb.WriteString(tag + " OK ")
+	if !ignores && !tagged && caps != "" {
+		sb.WriteString("[CAPABILITY " + caps + "] ")
+		if strings.HasPrefix(line, "[") {
+			_, line, _ = strings.Cut(line, "]")
+			line = strings.TrimPrefix(line, " ")
+		}
+	}
+	sb.WriteString(line + "\r\n")
+	return sb.String()
+}
+
+// heldLoginReply sends the login reply a parked connection keeps. A client that sent
+// CAPABILITY before login gets the capabilities untagged and the reply without them,
+// which is what a Dovecot backend makes of the CAPABILITY imap-login sends it for such
+// a client.
+func (s *Session) heldLoginReply(tag, rep string) error {
 	reply := tag + " " + rep + "\r\n"
-	// client_send_login_reply: the capabilities go untagged to a client that sent
-	// CAPABILITY before login.
 	if c, ok := strings.CutPrefix(rep, "OK [CAPABILITY "); ok && s.ignoresCapResp {
 		if caps, text, ok := strings.Cut(c, "] "); ok {
 			reply = "* CAPABILITY " + caps + "\r\n" + tag + " OK " + text + "\r\n"
 		}
 	}
 	return s.write(reply)
+}
+
+// cachedReply is the login reply a parked connection keeps: the one a client that sent
+// no CAPABILITY before login gets, without the tag.
+func cachedReply(res *backend.Result) string {
+	return strings.TrimSuffix(strings.TrimPrefix(loginReply("", res.Reply, res.Caps, false), " "), "\r\n")
 }

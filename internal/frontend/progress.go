@@ -49,7 +49,9 @@ func (c *progressConn) Write(b []byte) (int, error) {
 	}
 	total := 0
 	for {
-		c.Conn.SetWriteDeadline(time.Now().Add(d))
+		if err := c.Conn.SetWriteDeadline(time.Now().Add(d)); err != nil {
+			return total, err
+		}
 		n, err := c.Conn.Write(b[total:])
 		total += n
 		if err == nil {

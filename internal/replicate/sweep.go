@@ -24,6 +24,15 @@ func (r *Replicator) sweep(ctx context.Context) error {
 	for u := range r.synced {
 		all[u] = true
 	}
+	for u := range all {
+		if r.refuseLocked(u, "sweep") {
+			delete(all, u)
+			if _, ok := r.synced[u]; ok {
+				delete(r.synced, u)
+				r.dSynced[u] = true
+			}
+		}
+	}
 	cut := now.Add(-r.cfg.Sweep.MaxAge)
 	first := r.firstSweep
 	stale, queued := 0, 0

@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,16 +65,24 @@ func TestV1Rejects(t *testing.T) {
 	}
 }
 
+func u16(n int) uint16 {
+	if n < 0 || n > math.MaxUint16 {
+		panic(fmt.Sprintf("%d does not fit in 16 bits", n))
+	}
+	return uint16(n)
+}
+
 func tlv(typ byte, v []byte) []byte {
-	b := []byte{typ, 0, 0}
-	binary.BigEndian.PutUint16(b[1:], uint16(len(v)))
+	b := make([]byte, 3, 3+len(v))
+	b[0] = typ
+	binary.BigEndian.PutUint16(b[1:], u16(len(v)))
 	return append(b, v...)
 }
 
 func v2(cmd, fam byte, body []byte) []byte {
 	b := append([]byte{}, v2sig...)
 	b = append(b, 0x20|cmd, fam, 0, 0)
-	binary.BigEndian.PutUint16(b[14:], uint16(len(body)))
+	binary.BigEndian.PutUint16(b[14:], u16(len(body)))
 	return append(b, body...)
 }
 
@@ -79,7 +90,7 @@ func TestV2(t *testing.T) {
 	addr := []byte{203, 0, 113, 7, 192, 0, 2, 30, 0x9c, 0x41, 0x03, 0xe1}
 	ssl := append([]byte{clientSSL | clientCert, 0, 0, 0, 0}, tlv(0x21, []byte("TLSv1.3"))...)
 	ssl = append(ssl, tlv(tlvSSLCN, []byte("alice"))...)
-	body := append(append(append(addr, tlv(tlvAuthority, []byte("imap.example.com"))...), tlv(tlvSSL, ssl)...), tlv(0xEE, []byte("unknown"))...)
+	body := slices.Concat(addr, tlv(tlvAuthority, []byte("imap.example.com")), tlv(tlvSSL, ssl), tlv(0xEE, []byte("unknown")))
 	r := rd(append(v2(1, 0x11, body), []byte("next")...))
 	h, err := Read(r)
 	if err != nil {
@@ -92,7 +103,9 @@ func TestV2(t *testing.T) {
 		t.Errorf("TLVs %+v", h)
 	}
 	rest := make([]byte, 4)
-	r.Read(rest)
+	if _, err = r.Read(rest); err != nil {
+		t.Fatal(err)
+	}
 	if string(rest) != "next" {
 		t.Errorf("header read past its end: %q", rest)
 	}

@@ -390,23 +390,31 @@ static void set_crypto_params(SSL_CTX *ssl_ctx)
 	SSL_CTX_set_options(ssl_ctx, SSL_OP_SINGLE_DH_USE);
 }
 
+/* dovecot_openssl_common_global_set_engine's load of ssl_crypto_device, which
+   openssl_iostream_global_init runs once per process. Returns the provider, or
+   NULL when it did not load. */
+OSSL_PROVIDER *dp_provider_load(const char *name)
+{
+	OSSL_PROVIDER *prov = OSSL_PROVIDER_try_load(NULL, name, 1);
+
+	ERR_clear_error();
+	return prov;
+}
+
+int dp_provider_available(const char *name)
+{
+	int ret = OSSL_PROVIDER_available(NULL, name);
+
+	ERR_clear_error();
+	return ret;
+}
+
 /* openssl_iostream_context_init_client with ssl_iostream_context_init_common,
    ssl_iostream_context_set and ssl_iostream_context_load_ca for a client, as dsync's
    connection to a doveadm listener makes the context, ALPN "doveadm" included. The
    settings are those ssl_client_settings_to_iostream_set gives: no CRL check, and
    the CAs load only with verify_remote_cert. Returns NULL with *error_r set, which
    is NULL when an allocation failed. */
-/* dovecot_openssl_common_global_set_engine's load of ssl_crypto_device, which
-   openssl_iostream_global_init runs once per process. The provider stays loaded.
-   Returns 1 when it loaded. */
-int dp_provider_load(const char *name)
-{
-	int ret = OSSL_PROVIDER_try_load(NULL, name, 1) != NULL;
-
-	ERR_clear_error();
-	return ret;
-}
-
 SSL_CTX *dp_client_ctx_new(const struct dp_client_settings *set, char **error_r)
 {
 	static const unsigned char alpn[] = "\x07" "doveadm";
@@ -523,7 +531,8 @@ SSL_CTX *dp_client_ctx_new(const struct dp_client_settings *set, char **error_r)
 			goto fail;
 		}
 	}
-	(void)SSL_CTX_set_alpn_protos(ssl_ctx, alpn, sizeof(alpn) - 1);
+	if (!set->no_alpn)
+		(void)SSL_CTX_set_alpn_protos(ssl_ctx, alpn, sizeof(alpn) - 1);
 	ERR_clear_error();
 	return ssl_ctx;
 fail:

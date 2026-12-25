@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"strings"
@@ -30,10 +31,23 @@ const (
 
 var (
 	// errBufferFull is client_read's -2: the input buffer is full and nothing more can be parsed.
-	errBufferFull = errors.New(inputFull)
+	errBufferFull error = textError(inputFull)
 	// errAuthTooLarge is client_auth_read_line's "Authentication response too large".
-	errAuthTooLarge = errors.New("Authentication response too large")
+	errAuthTooLarge error = textError("Authentication response too large")
 )
+
+type textError string
+
+func (e textError) Error() string { return string(e) }
+
+type wrapError struct {
+	text string
+	err  error
+}
+
+func (e *wrapError) Error() string { return e.text + ": " + e.err.Error() }
+
+func (e *wrapError) Unwrap() error { return e.err }
 
 // input is the login process's view of the client: the bytes buffered so far.
 type input struct{ r *bufio.Reader }
@@ -59,7 +73,7 @@ func (in input) more() error {
 	return err
 }
 
-func (in input) skip(n int) { in.r.Discard(n) }
+func (in input) skip(n int) { _, _ = in.r.Discard(n) }
 
 // readAuthLine follows client_auth_read_line: the rest of the line, without the LF and
 // a CR before it, at most LOGIN_MAX_AUTH_BUF_SIZE bytes.
@@ -92,12 +106,9 @@ func readAuthLine(r *bufio.Reader) (string, error) {
 // skipLine follows imap-login's client_skip_line: it waits for the LF.
 func (in input) skipLine() error {
 	for {
-		d := in.data()
-		for i, c := range d {
-			if c == '\n' {
-				in.skip(i + 1)
-				return nil
-			}
+		if i := bytes.IndexByte(in.data(), '\n'); i >= 0 {
+			in.skip(i + 1)
+			return nil
 		}
 		if err := in.more(); err != nil {
 			return err
@@ -157,7 +168,7 @@ func readAtom(in input, parsingTag bool, lineSize *int) (string, int, error) {
 func isBase64(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=') {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '+' && c != '/' && c != '=' {
 			return false
 		}
 	}

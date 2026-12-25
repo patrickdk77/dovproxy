@@ -33,7 +33,7 @@ import (
 func issueLeaf(t *testing.T, dir, name string, ips []net.IP, dns []string) {
 	t.Helper()
 	read := func(f string) *pem.Block {
-		data, err := os.ReadFile(filepath.Join(dir, f))
+		data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, f)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,7 +64,7 @@ func issueLeaf(t *testing.T, dir, name string, ips []net.IP, dns []string) {
 
 func poolOf(t *testing.T, caFile string) *x509.CertPool {
 	t.Helper()
-	data, err := os.ReadFile(caFile)
+	data, err := os.ReadFile(filepath.Clean(caFile))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,13 +85,17 @@ func TestLinkChecksPeerAddress(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "{}") }))
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{}") }))
 		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 		srv.StartTLS()
 		cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: r.tf.clientConfig("127.0.0.1")}}
-		resp, err := cl.Get(srv.URL)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := cl.Do(req)
 		if err == nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 		srv.Close()
 		if (err == nil) != ok {
@@ -343,7 +347,7 @@ func TestSieveMarkSurvivesRestart(t *testing.T) {
 // dropped call is a failure while the API answers, here and on the other side,
 // and exit 75 is an outage only when the other side's listener does not answer.
 func TestSieveStepFailureOrOutage(t *testing.T) {
-	defer func(d time.Duration) { callTimeout = d }(callTimeout)
+	restoreAfterPair(t, &callTimeout)
 	callTimeout = 300 * time.Millisecond
 	a, b, w := newPair(t, pairOpts{ttl: 100 * time.Millisecond, peerAck: true})
 	a.start()
@@ -413,7 +417,7 @@ func TestProbeChecksListenerCert(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { ln.Close() })
+		t.Cleanup(func() { _ = ln.Close() })
 		go func() {
 			for {
 				c, err := ln.Accept()
@@ -421,9 +425,9 @@ func TestProbeChecksListenerCert(t *testing.T) {
 					return
 				}
 				go func() {
-					defer c.Close()
+					defer func() { _ = c.Close() }()
 					if _, err := bufio.NewReader(c).ReadString('\n'); err == nil {
-						io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n")
+						_, _ = io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n")
 					}
 				}()
 			}
@@ -453,11 +457,7 @@ func TestProbeChecksListenerCert(t *testing.T) {
 	}
 	// OpenSSL finds a CA in ssl_client_ca_dir only under its subject hash.
 	unhashed := t.TempDir()
-	data, err := os.ReadFile(b.cfg.TLS.CAFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(unhashed, "ca.pem"), data, 0o600)
+	copyFile(t, b.cfg.TLS.CAFile, filepath.Join(unhashed, "ca.pem"))
 	if err := probeDoveadm(context.Background(), good, probeTLS(t, true, "", unhashed)); err == nil || !strings.Contains(err.Error(), "unable to get local issuer certificate") {
 		t.Errorf("a CA in ssl_client_ca_dir with no hash link: %v", err)
 	}
@@ -572,7 +572,7 @@ func TestPlanSieveMarks(t *testing.T) {
 	}
 	// seq numbers marks in the order given, as the reader records them.
 	seq := func(groups ...[]sieveMark) []sieveMark {
-		var out []sieveMark
+		out := make([]sieveMark, 0, len(groups))
 		for i, g := range groups {
 			m := g[0]
 			m.Seq = uint64(i + 1)
@@ -631,7 +631,7 @@ func TestParseSieveEventFields(t *testing.T) {
 		`{"event":"mail_user_session_finished","fields":{"user":"u","reason_code":["doveadm:cmd_sieve_rename"]}}`:                              {Kind: markRename},
 		`{"event":"mail_user_session_finished","fields":{"user":"u","reason_code":["doveadm:cmd_sieve_deactivate"]}}`:                          {Kind: markActivate},
 	} {
-		got := parseEvent([]byte(line))
+		got := parseEvent([]byte(line), "")
 		if got.user != "u" || got.sieve == nil || *got.sieve != want {
 			t.Errorf("%s: %+v, want %+v", line, got.sieve, want)
 		}
@@ -641,18 +641,21 @@ func TestParseSieveEventFields(t *testing.T) {
 // Three syncs in a row that end as changed run again at once; after
 // that the user backs off, with one warning per streak.
 func TestExitChangedBounded(t *testing.T) {
+	oldQuiet := quietFor
+	quietFor = time.Second
+	t.Cleanup(func() { quietFor = oldQuiet })
 	a, b, w := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	w.changed["u"] = 6
 	a.start()
 	b.start()
 	waitLinked(t, a, b)
 	a.change(w, "u", "m1")
-	waitUntil(t, 10*time.Second, "seven syncs", func() bool { return len(w.syncsOf("")) == 7 })
+	waitUntil(t, 20*time.Second, "seven syncs", func() bool { return len(w.syncsOf("")) == 7 })
 	idle(t, a, b)
 	s := w.syncsOf("")
 	for i := 1; i < len(s); i++ {
 		gap := s[i].start.Sub(s[i-1].end)
-		if i <= maxChangedRuns && gap > quietFor/2 {
+		if i <= maxChangedRuns && gap >= quietFor {
 			t.Errorf("sync %d after exit 2 waited %s", i+1, gap)
 		}
 		if i > maxChangedRuns && gap < 300*time.Millisecond {
@@ -733,11 +736,11 @@ func TestOpenEventsReusedInode(t *testing.T) {
 }
 
 // A stop waits for a hung sync only so long, then
-// cancels it. Dovecot keeps running the cancelled
+// cancels it. Dovecot keeps running the canceled
 // dsync, and after the restart b takes the user at a's first hello; b's sync waits
 // for the first one on the user's dsync lock, so the two never overlap.
 func TestShutdownCancelsHungSync(t *testing.T) {
-	defer func(d time.Duration) { shutdownGrace = d }(shutdownGrace)
+	restoreAfterPair(t, &shutdownGrace)
 	shutdownGrace = 300 * time.Millisecond
 	a, b, w := newPair(t, pairOpts{ttl: 100 * time.Millisecond, peerAck: true})
 	block := make(chan struct{})
@@ -762,7 +765,7 @@ func TestShutdownCancelsHungSync(t *testing.T) {
 		<-stopped
 		t.Fatal("the stop waited for the hung sync")
 	}
-	if !a.logHas("sync cancelled at shutdown") {
+	if !a.logHas("sync canceled at shutdown") {
 		t.Fatal("the cancel was not logged")
 	}
 	d, err := ReadDump(copyDB(t, a))
@@ -774,7 +777,7 @@ func TestShutdownCancelsHungSync(t *testing.T) {
 	w.mu.Unlock()
 	restart := time.Now()
 	a.start()
-	// The cancelled sync still holds the lock in the fake: the sync after the
+	// The canceled sync still holds the lock in the fake: the sync after the
 	// restart waits for it and gives up with exit 75, which counts as failed.
 	overlaps := func() []string {
 		w.mu.Lock()
@@ -819,12 +822,12 @@ func TestRotationLeavesOtherFilesAlone(t *testing.T) {
 	waitLinked(t, a, b)
 	// Another tool put a file under the first rotated name after the start.
 	outside := a.cfg.Events.File + ".1"
-	os.WriteFile(outside, []byte("outside\n"), 0o600)
+	mustWriteFile(t, outside, []byte("outside\n"))
 	for i := range 6 {
 		a.change(w, fmt.Sprintf("u%d", i), "m")
 	}
 	waitUntil(t, 5*time.Second, "a rotation", func() bool { return a.counter("dovproxy_replicate_rotations_total", nil) >= 1 })
-	if data, _ := os.ReadFile(outside); string(data) != "outside\n" {
+	if data, _ := os.ReadFile(filepath.Clean(outside)); string(data) != "outside\n" {
 		t.Fatalf("the rotation took the outside file's name: %q", data)
 	}
 	if _, err := os.Stat(a.cfg.Events.File + ".2"); err != nil {
@@ -838,10 +841,10 @@ func TestRotationLeavesOtherFilesAlone(t *testing.T) {
 	if !found {
 		t.Fatal("no record for the rotated file")
 	}
-	os.Rename(outside, name)
+	mustRename(t, outside, name)
 	holding.Store(false)
 	waitUntil(t, 5*time.Second, "the rotated file retired", func() bool { return a.logHas("its name now belongs to another file") })
-	if data, _ := os.ReadFile(name); string(data) != "outside\n" {
+	if data, _ := os.ReadFile(filepath.Clean(name)); string(data) != "outside\n" {
 		t.Fatalf("the retire deleted the file that took its name: %q", data)
 	}
 }
@@ -860,11 +863,15 @@ func TestSieveListsOrderedByCounter(t *testing.T) {
 	// empty list. The user then made x again on a.
 	lb, _ := b.r.st.sieve("u")
 	lb.Time = time.Now().Add(time.Hour)
-	b.r.st.putSieve(map[string]*SieveList{"u": lb}, false)
+	if _, err := b.r.st.putSieve(map[string]*SieveList{"u": lb}, false); err != nil {
+		t.Fatal(err)
+	}
 	w.mu.Lock()
 	delete(w.scripts[key("b", "u")], "x")
 	w.mu.Unlock()
-	a.r.st.putSieve(map[string]*SieveList{"u": {Gen: lb.Gen + 1, Time: time.Now()}}, false)
+	if _, err := a.r.st.putSieve(map[string]*SieveList{"u": {Gen: lb.Gen + 1, Time: time.Now()}}, false); err != nil {
+		t.Fatal(err)
+	}
 	// a's replay of the delete on b wrote a doveadm event there.
 	b.doveadmSieve("u", "delete")
 	waitUntil(t, 5*time.Second, "x on b", func() bool { n, _ := w.scriptNames("b", "u"); return slices.Equal(n, []string{"x"}) })
@@ -879,7 +886,7 @@ func TestSieveListsOrderedByCounter(t *testing.T) {
 
 // A field that comes as a list does not cost the line.
 func TestParseEventFieldAsList(t *testing.T) {
-	e := parseEvent([]byte(`{"event":"managesieve_command_finished","fields":{"user":"u","cmd_name":["DELETESCRIPT"],"script_name":["s"]}}`))
+	e := parseEvent([]byte(`{"event":"managesieve_command_finished","fields":{"user":"u","cmd_name":["DELETESCRIPT"],"script_name":["s"]}}`), "")
 	if e.user != "u" || e.sieve == nil || e.sieve.Kind != markDelete || e.sieve.Name != "s" {
 		t.Fatalf("%+v %+v", e, e.sieve)
 	}

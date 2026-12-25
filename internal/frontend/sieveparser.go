@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"bufio"
 	"math"
 	"strings"
 	"unicode/utf8"
@@ -179,11 +180,12 @@ func (p *sieveParser) readLiteralData(d []byte, stream bool) bool {
 	if uint64(len(d)) < p.literal {
 		return false
 	}
-	if !utf8.Valid(d[:p.literal]) {
+	lit := d[:p.literal]
+	if !utf8.Valid(lit) {
 		return p.fail("Invalid UTF-8 character in literal string.")
 	}
-	p.save(arg{kind: argString, s: string(d[:p.literal])})
-	p.curPos = int(p.literal)
+	p.save(arg{kind: argString, s: string(lit)})
+	p.curPos = len(lit)
 	return true
 }
 
@@ -278,6 +280,21 @@ func (p *sieveParser) readArgs(count int, stream bool) ([]arg, bool) {
 		return out, true
 	}
 	return nil, false
+}
+
+// sieveFinishLine is managesieve_parser_finish_line on s alone, with no line end after
+// it: the arguments read before an error or the end of s, and an atom that the end of s
+// cuts off.
+func sieveFinishLine(s string) []arg {
+	r := bufio.NewReaderSize(strings.NewReader(s), len(s)+16)
+	if _, err := r.Peek(len(s)); err != nil {
+		return nil
+	}
+	p := &sieveParser{in: input{r}}
+	if _, done := p.readArgs(0, false); !done && p.curType == pAtom {
+		p.save(arg{kind: argAtom, s: string(p.in.data())})
+	}
+	return p.args
 }
 
 func (p *sieveParser) read(count int, stream bool) ([]arg, error) {

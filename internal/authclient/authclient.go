@@ -3,11 +3,13 @@ package authclient
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ const (
 	// AUTH_CLIENT_MAX_LINE_LENGTH: the auth server closes the whole connection on a
 	// line that does not fit in its 16384 byte input buffer with its LF.
 	maxSendLine = 16384
+	replyCont   = "CONT"
 )
 
 var (
@@ -35,12 +38,7 @@ type Mech struct {
 }
 
 func (m Mech) Has(flag string) bool {
-	for _, f := range m.Flags {
-		if f == flag {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(m.Flags, flag)
 }
 
 type Handshake struct {
@@ -105,7 +103,11 @@ type Client struct {
 
 // ErrBroken is a connection attempt that failed before any succeeded, which
 // auth_connect_notify reports to every client as "Auth process broken".
-var ErrBroken = errors.New("Auth process broken")
+var ErrBroken error = brokenError{}
+
+type brokenError struct{}
+
+func (brokenError) Error() string { return "Auth process broken" }
 
 // reconnectWait is AUTH_SERVER_RECONNECT_TIMEOUT_SECS.
 const reconnectWait = 5 * time.Second
@@ -150,7 +152,7 @@ func (c *Client) WaitConnected(ctx context.Context) error {
 			if wait = time.Until(c.lastDial.Add(reconnectWait)); wait <= 0 {
 				d = &dialResult{done: make(chan struct{})}
 				c.dialing = d
-				go c.dial(d)
+				go c.dial(context.WithoutCancel(ctx), d)
 			}
 		}
 		c.mu.Unlock()
@@ -192,14 +194,19 @@ type conn struct {
 	reader  *bufio.Reader
 	timeout func() time.Duration
 	hs      Handshake
+	// cpid is the client PID the connection sent in its handshake.
+	cpid uint32
 	// drain closes the connection once its last exchange ends, after Close.
 	drain   bool
 	wmu     sync.Mutex
 	mu      sync.Mutex
 	nextID  uint32
 	pending map[uint32]chan Reply
-	dead    chan struct{}
-	err     error
+	// kept are the requests auth keeps after their OK for a master REQUEST, each with
+	// the timer that forgets it when auth does.
+	kept map[uint32]*time.Timer
+	dead chan struct{}
+	err  error
 }
 
 // SetTimeout changes the limit on each reply for every later wait, on an open
@@ -256,7 +263,7 @@ func (c *Client) get(ctx context.Context) (*conn, error) {
 	if d == nil {
 		d = &dialResult{done: make(chan struct{})}
 		c.dialing = d
-		go c.dial(d)
+		go c.dial(context.WithoutCancel(ctx), d)
 	}
 	c.mu.Unlock()
 	select {
@@ -267,11 +274,11 @@ func (c *Client) get(ctx context.Context) (*conn, error) {
 	}
 }
 
-func (c *Client) dial(d *dialResult) {
+func (c *Client) dial(ctx context.Context, d *dialResult) {
 	c.mu.Lock()
 	c.lastDial = time.Now()
 	c.mu.Unlock()
-	cn, err := dial(context.Background(), c.Path, c.timeout)
+	cn, err := dial(ctx, c.Path, c.timeout)
 	c.mu.Lock()
 	c.dialing = nil
 	if err == nil {
@@ -290,7 +297,8 @@ func (c *Client) dial(d *dialResult) {
 }
 
 // Close stops new exchanges at once. An exchange in progress finishes on the
-// connection, which closes after the last one.
+// connection, which closes after the last one, and after the last request auth keeps
+// for a master REQUEST is done: auth drops those requests with the connection.
 func (c *Client) Close() {
 	c.mu.Lock()
 	c.closed = true
@@ -305,6 +313,19 @@ func (c *Client) Close() {
 	}
 }
 
+// newCPID gives each connection its own client PID. On a login socket auth closes a
+// connection whose PID another connection holds, so the next connection, with another
+// PID, is the retry.
+var newCPID = func() uint32 {
+	var b [4]byte
+	for {
+		_, _ = rand.Read(b[:])
+		if n := binary.LittleEndian.Uint32(b[:]); n != 0 {
+			return n
+		}
+	}
+}
+
 func dial(ctx context.Context, path string, timeout func() time.Duration) (*conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout())
 	defer cancel()
@@ -313,31 +334,38 @@ func dial(ctx context.Context, path string, timeout func() time.Duration) (*conn
 	if err != nil {
 		return nil, err
 	}
-	cn := &conn{nc: nc, timeout: timeout, pending: map[uint32]chan Reply{}, dead: make(chan struct{})}
+	cn := &conn{nc: nc, timeout: timeout, cpid: newCPID(), pending: map[uint32]chan Reply{}, kept: map[uint32]*time.Timer{},
+		dead: make(chan struct{})}
 	if dl, ok := ctx.Deadline(); ok {
-		nc.SetDeadline(dl)
+		if err = nc.SetDeadline(dl); err != nil {
+			_ = nc.Close()
+			return nil, err
+		}
 	}
 	fired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		nc.SetDeadline(time.Unix(1, 0))
+		_ = nc.SetDeadline(time.Unix(1, 0))
 		close(fired)
 	})
-	if _, err := fmt.Fprintf(nc, "VERSION\t%d\t%d\nCPID\t%d\n", majorVersion, minorVersion, os.Getpid()); err != nil {
+	if _, err = fmt.Fprintf(nc, "VERSION\t%d\t%d\nCPID\t%d\n", majorVersion, minorVersion, cn.cpid); err != nil {
 		stop()
-		nc.Close()
+		_ = nc.Close()
 		return nil, err
 	}
 	hs, err := readHandshake(bufio.NewReaderSize(nc, 4096), cn)
 	if err != nil {
 		stop()
-		nc.Close()
+		_ = nc.Close()
 		return nil, fmt.Errorf("auth handshake: %w", err)
 	}
 	cn.hs = hs
 	if !stop() {
 		<-fired
 	}
-	nc.SetDeadline(time.Time{})
+	if err = nc.SetDeadline(time.Time{}); err != nil {
+		_ = nc.Close()
+		return nil, err
+	}
 	return cn, nil
 }
 
@@ -419,7 +447,7 @@ func (cn *conn) readLoop() {
 			continue
 		}
 		switch f[0] {
-		case "OK", "FAIL", "CONT":
+		case "OK", "FAIL", replyCont:
 		default:
 			continue
 		}
@@ -429,7 +457,7 @@ func (cn *conn) readLoop() {
 		}
 		rep := Reply{Kind: f[0]}
 		rest := f[2:]
-		if f[0] == "CONT" && len(rest) > 0 {
+		if f[0] == replyCont && len(rest) > 0 {
 			rep.Data = rest[0]
 			rest = rest[1:]
 		}
@@ -437,10 +465,16 @@ func (cn *conn) readLoop() {
 			k, v, ok := strings.Cut(kv, "=")
 			rep.Fields = append(rep.Fields, Param{Key: Unescape(k), Value: Unescape(v), Flag: !ok})
 		}
+		id := uint32(id64)
 		cn.mu.Lock()
-		ch := cn.pending[uint32(id64)]
-		if ch != nil && f[0] != "CONT" {
-			delete(cn.pending, uint32(id64))
+		ch := cn.pending[id]
+		if ch != nil && f[0] != replyCont {
+			delete(cn.pending, id)
+		}
+		// auth_request_handler_reply_success_finish keeps a request after its OK
+		// unless the reply has nologin or proxy.
+		if ch != nil && f[0] == "OK" && !rep.Has("nologin") && !rep.Has("proxy") {
+			cn.kept[id] = time.AfterFunc(keptFor, func() { cn.release(id) })
 		}
 		cn.mu.Unlock()
 		if ch != nil {
@@ -463,15 +497,21 @@ func (cn *conn) close(err error) {
 	}
 	cn.err = err
 	close(cn.dead)
-	cn.nc.Close()
+	_ = cn.nc.Close()
 	cn.pending = map[uint32]chan Reply{}
+	for _, t := range cn.kept {
+		t.Stop()
+	}
+	cn.kept = map[uint32]*time.Timer{}
 }
 
 func (cn *conn) send(line string) error {
 	cn.wmu.Lock()
 	defer cn.wmu.Unlock()
-	cn.nc.SetWriteDeadline(time.Now().Add(cn.timeout()))
-	_, err := io.WriteString(cn.nc, line+"\n")
+	err := cn.nc.SetWriteDeadline(time.Now().Add(cn.timeout()))
+	if err == nil {
+		_, err = io.WriteString(cn.nc, line+"\n")
+	}
 	if err != nil {
 		cn.close(err)
 	}
@@ -519,7 +559,7 @@ func (c *Client) Start(ctx context.Context, mech string, params []Param, resp *s
 		req.forget()
 		return nil, Reply{}, ErrTooLong
 	}
-	if err := cn.send(sb.String()); err != nil {
+	if err = cn.send(sb.String()); err != nil {
 		req.forget()
 		return nil, Reply{}, err
 	}
@@ -553,6 +593,40 @@ func (r *Request) Cancel() {
 	}
 	r.forget()
 	_ = r.cn.send(fmt.Sprintf("CANCEL\t%d", r.id))
+	r.cn.release(r.id)
+}
+
+// Login names the request for a master REQUEST: the client PID its connection sent,
+// its ID, and the connection's COOKIE and SPID.
+func (r *Request) Login() (cpid, id uint32, cookie, spid string) {
+	return r.cn.cpid, r.id, r.cn.hs.Cookie, r.cn.hs.SPID
+}
+
+// Drop is auth_client_send_cancel after an OK: auth forgets a finished request it
+// keeps for a master REQUEST.
+func (r *Request) Drop() {
+	_ = r.cn.send(fmt.Sprintf("CANCEL\t%d", r.id))
+	r.cn.release(r.id)
+}
+
+// Done says that a master REQUEST for the request got its reply, after which auth
+// keeps nothing for it.
+func (r *Request) Done() { r.cn.release(r.id) }
+
+// keptFor is MASTER_AUTH_SERVER_TIMEOUT_SECS, after which auth drops a request it kept
+// for a master REQUEST that never came.
+var keptFor = 150 * time.Second
+
+// release forgets a request auth kept after its OK, and closes a connection that Close
+// left for it.
+func (cn *conn) release(id uint32) {
+	cn.mu.Lock()
+	if t := cn.kept[id]; t != nil {
+		t.Stop()
+		delete(cn.kept, id)
+	}
+	cn.mu.Unlock()
+	cn.drained()
 }
 
 func (r *Request) forget() {
@@ -563,10 +637,11 @@ func (r *Request) forget() {
 	r.cn.drained()
 }
 
-// drained closes a connection that Close left for its last exchange.
+// drained closes a connection that Close left for its last exchange and the requests
+// auth keeps.
 func (cn *conn) drained() {
 	cn.mu.Lock()
-	done := cn.drain && len(cn.pending) == 0
+	done := cn.drain && len(cn.pending) == 0 && len(cn.kept) == 0
 	cn.mu.Unlock()
 	if done {
 		cn.close(ErrClosed)
@@ -578,14 +653,14 @@ func (r *Request) wait(ctx context.Context) (Reply, error) {
 	defer t.Stop()
 	select {
 	case rep := <-r.ch:
-		if rep.Kind != "CONT" {
+		if rep.Kind != replyCont {
 			r.done = true
 		}
 		return rep, nil
 	case <-r.cn.dead:
 		select {
 		case rep := <-r.ch:
-			if rep.Kind != "CONT" {
+			if rep.Kind != replyCont {
 				r.done = true
 				return rep, nil
 			}

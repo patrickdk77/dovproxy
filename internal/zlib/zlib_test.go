@@ -3,20 +3,40 @@ package zlib
 import (
 	"bytes"
 	"compress/flate"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
-	"math/rand/v2"
+	"math"
+	"math/big"
 	"strings"
 	"testing"
 )
 
+func le16(n int) []byte {
+	if n < 0 || n > math.MaxUint16 {
+		panic(fmt.Sprintf("%d does not fit in 16 bits", n))
+	}
+	return binary.LittleEndian.AppendUint16(nil, uint16(n))
+}
+
+func randN(t *testing.T, n int) int {
+	t.Helper()
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(v.Int64())
+}
+
 // zlib inflates what compress/flate writes at every level, given in pieces of any size,
 // and reports a boundary where a sync flush ended the input.
 func TestInflate(t *testing.T) {
-	rng := rand.New(rand.NewPCG(1, 2))
 	text := []byte(strings.Repeat("* 1 FETCH (UID 7 FLAGS (\\Seen) BODY[] {12}\r\nhello world!)\r\n", 400))
 	noise := make([]byte, 50000)
-	for i := range noise {
-		noise[i] = byte(rng.IntN(256))
+	if _, err := rand.Read(noise); err != nil {
+		t.Fatal(err)
 	}
 	for _, level := range []int{flate.NoCompression, flate.BestSpeed, flate.DefaultCompression, flate.BestCompression, flate.HuffmanOnly} {
 		var comp bytes.Buffer
@@ -28,15 +48,21 @@ func TestInflate(t *testing.T) {
 			if i%3 == 1 {
 				src = noise
 			}
-			chunk := src[:1+rng.IntN(len(src)-1)]
-			zw.Write(chunk)
+			chunk := src[:1+randN(t, len(src)-1)]
+			if _, err := zw.Write(chunk); err != nil {
+				t.Fatal(err)
+			}
 			plain = append(plain, chunk...)
 			if i%2 == 0 {
-				zw.Flush()
+				if err := zw.Flush(); err != nil {
+					t.Fatal(err)
+				}
 				flushes = append(flushes, comp.Len())
 			}
 		}
-		zw.Flush()
+		if err := zw.Flush(); err != nil {
+			t.Fatal(err)
+		}
 		flushes = append(flushes, comp.Len())
 		data := comp.Bytes()
 		z, err := NewInflater()
@@ -45,7 +71,7 @@ func TestInflate(t *testing.T) {
 		}
 		var got []byte
 		for pos := 0; pos < len(data); {
-			end := min(len(data), pos+1+rng.IntN(3000))
+			end := min(len(data), pos+1+randN(t, 3000))
 			for _, f := range flushes {
 				if f > pos && f < end {
 					end = f
@@ -77,8 +103,12 @@ func TestInflateNoBoundary(t *testing.T) {
 	var comp bytes.Buffer
 	zw, _ := flate.NewWriter(&comp, flate.DefaultCompression)
 	text := strings.Repeat("a line of text\r\n", 20000)
-	io.WriteString(zw, text)
-	zw.Flush()
+	if _, err := io.WriteString(zw, text); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	data := comp.Bytes()
 	z, err := NewInflater()
 	if err != nil {
@@ -111,8 +141,12 @@ func TestInflateNoBoundary(t *testing.T) {
 func TestInflateFinalBlock(t *testing.T) {
 	var comp bytes.Buffer
 	zw, _ := flate.NewWriter(&comp, flate.BestSpeed)
-	io.WriteString(zw, "* BYE\r\n")
-	zw.Close()
+	if _, err := io.WriteString(zw, "* BYE\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
 	z, err := NewInflater()
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +154,7 @@ func TestInflateFinalBlock(t *testing.T) {
 	defer z.Close()
 	var got []byte
 	at, err := z.Write(comp.Bytes(), func(p []byte) { got = append(got, p...) })
-	if at || err != ErrEnd || string(got) != "* BYE\r\n" {
+	if at || !errors.Is(err, ErrEnd) || string(got) != "* BYE\r\n" {
 		t.Errorf("%v %v %q", at, err, got)
 	}
 }
@@ -136,7 +170,9 @@ func TestStoredBlock(t *testing.T) {
 			t.Fatal(err)
 		}
 		n := len(line)
-		want := append([]byte{0, byte(n), byte(n >> 8), ^byte(n), ^byte(n >> 8)}, line...)
+		want := append([]byte{0}, le16(n)...)
+		want = append(want, le16(n^math.MaxUint16)...)
+		want = append(want, line...)
 		if !bytes.Equal(got, want) {
 			t.Errorf("%d bytes: got % x..., want % x...", n, got[:min(len(got), 8)], want[:8])
 		}

@@ -67,13 +67,13 @@ func buildWith(t *testing.T, p *pki, mutate func(*doveconf.Settings)) *Built {
 func handshake(t *testing.T, b *Built, chain []*x509.Certificate, key any) error {
 	t.Helper()
 	cs, ss := tcpPair(t)
-	defer cs.Close()
-	defer ss.Close()
+	defer func() { _ = cs.Close() }()
+	defer func() { _ = ss.Close() }()
 	errc := make(chan error, 1)
 	go func() {
 		srv := tls.Server(ss, serverConfig(b))
-		errc <- srv.Handshake()
-		srv.Close()
+		errc <- srv.HandshakeContext(t.Context())
+		_ = srv.Close()
 	}()
 	var certs []tls.Certificate
 	if chain != nil {
@@ -83,8 +83,8 @@ func handshake(t *testing.T, b *Built, chain []*x509.Certificate, key any) error
 		}
 		certs = append(certs, c)
 	}
-	cl := tls.Client(cs, &tls.Config{InsecureSkipVerify: true, Certificates: certs, MaxVersion: tls.VersionTLS12})
-	cerr := cl.Handshake()
+	cl := tls.Client(cs, &tls.Config{InsecureSkipVerify: true, Certificates: certs, MaxVersion: tls.VersionTLS12}) // #nosec G402 -- test client; the test is about how the server verifies its chain
+	cerr := cl.HandshakeContext(t.Context())
 	serr := <-errc
 	if serr != nil {
 		return serr
@@ -158,14 +158,20 @@ func TestAltCertificate(t *testing.T) {
 		cn    string
 	}{{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, "lab.test"}, {tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, "rsa"}} {
 		cs, ss := net.Pipe()
-		go func() { s := probedServer(b, ss); s.Handshake(); s.Close() }()
-		cl := tls.Client(cs, &tls.Config{InsecureSkipVerify: true, ServerName: "other.test", CipherSuites: []uint16{c.suite}, MaxVersion: tls.VersionTLS12})
-		if err := cl.Handshake(); err != nil {
+		go func() {
+			s := probedServer(b, ss)
+			if err := s.HandshakeContext(t.Context()); err != nil {
+				t.Error(err)
+			}
+			_ = s.Close()
+		}()
+		cl := tls.Client(cs, &tls.Config{InsecureSkipVerify: true, ServerName: "other.test", CipherSuites: []uint16{c.suite}, MaxVersion: tls.VersionTLS12}) // #nosec G402 -- test client; the test checks which certificate the server picks
+		if err := cl.HandshakeContext(t.Context()); err != nil {
 			t.Errorf("TLS 1.2 client with only %s: %v", tls.CipherSuiteName(c.suite), err)
 		} else if cn := cl.ConnectionState().PeerCertificates[0].Subject.CommonName; cn != c.cn {
 			t.Errorf("TLS 1.2 client with only %s: got %s, want %s", tls.CipherSuiteName(c.suite), cn, c.cn)
 		}
-		cs.Close()
+		_ = cs.Close()
 	}
 	for _, c := range []struct {
 		schemes []tls.SignatureScheme

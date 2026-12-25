@@ -15,34 +15,36 @@ import (
 // backend that answers IDLE.
 func parkedConn(t *testing.T, s *Server) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
+		c, aerr := ln.Accept()
+		if aerr != nil {
 			return
 		}
-		t.Cleanup(func() { c.Close() })
+		t.Cleanup(func() { _ = c.Close() })
 		r := bufio.NewReader(c)
 		for {
-			l, err := r.ReadString('\n')
-			if err != nil {
+			l, rerr := r.ReadString('\n')
+			if rerr != nil {
 				return
 			}
 			if tag, rest, _ := strings.Cut(l, " "); strings.HasPrefix(rest, "IDLE") {
-				io.WriteString(c, "+ idling\r\n")
+				if _, werr := io.WriteString(c, "+ idling\r\n"); werr != nil {
+					return
+				}
 				_ = tag
 			}
 		}
 	}()
-	nc, err := net.Dial("tcp", ln.Addr().String())
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { nc.Close() })
+	t.Cleanup(func() { _ = nc.Close() })
 	b, epoch, err := s.router.RouteEpoch("alice@example.com")
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +98,7 @@ func TestRoutingLoadSparesNewGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	nc, sc := net.Pipe()
-	t.Cleanup(func() { nc.Close(); sc.Close() })
+	t.Cleanup(func() { _ = nc.Close(); _ = sc.Close() })
 	go func() {
 		r := bufio.NewReader(sc)
 		for {
@@ -105,7 +107,9 @@ func TestRoutingLoadSparesNewGeneration(t *testing.T) {
 				return
 			}
 			if strings.HasSuffix(l, " IDLE\r\n") {
-				io.WriteString(sc, "+ idling\r\n")
+				if _, err := io.WriteString(sc, "+ idling\r\n"); err != nil {
+					return
+				}
 			}
 		}
 	}()

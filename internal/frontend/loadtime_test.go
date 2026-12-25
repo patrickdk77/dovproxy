@@ -47,7 +47,7 @@ func TestTLSAtLoad(t *testing.T) {
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
 	}
-	st := &doveconf.Settings{SSL: "yes", CipherList: "HIGH:%{dovecot:version}", CertUsernameField: "%{system:os}",
+	st := &doveconf.Settings{SSL: "yes", CipherList: "HIGH:%{dovecot:version}", CertUsernameField: "%{system:os}", // #nosec G101 -- the KeyPassword fields hold test variables, not a credential
 		CryptoDevice: "%{nosuch | default('d')}", KeyPassword: "%{dovecot:name}-%{dovecot:version}", ClientKeyPassword: "%{dovecot:support-email}"}
 	out, expErr, err := TLSAtLoad(st)
 	if err != nil || expErr != nil {
@@ -58,7 +58,7 @@ func TestTLSAtLoad(t *testing.T) {
 		t.Errorf("expanded %+v", out)
 	}
 	plain := &doveconf.Settings{SSL: "yes", CipherList: "HIGH"}
-	if out, _, err := TLSAtLoad(plain); out != plain || err != nil {
+	if out, _, err = TLSAtLoad(plain); out != plain || err != nil {
 		t.Errorf("settings without variables: %p %v", out, err)
 	}
 	_, expErr, err = TLSAtLoad(&doveconf.Settings{SSL: "yes", CurveList: "%{system:nosuch}"})
@@ -77,7 +77,9 @@ func TestSSLExpandErrorAtAlloc(t *testing.T) {
 		}
 	})
 	c := h.dial()
-	c.c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := c.c.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if l, err := c.r.ReadString('\n'); err != io.EOF {
 		t.Errorf("greeting %q, %v; want a close", l, err)
 	}
@@ -113,13 +115,17 @@ func TestInitSettingsSeeAllocState(t *testing.T) {
 
 	p := newListenerHarness(t, Listener{Proto: "imap", Name: "imap_haproxy", HAProxy: true}, labUsers, both, trustLoopback)
 	c = p.dial()
-	c.c.Write(proxyV2With(tlv(0x02, []byte("plus.test"))))
+	if _, err := c.c.Write(proxyV2With(tlv(0x02, []byte("plus.test")))); err != nil {
+		t.Fatal(err)
+	}
 	if l := c.line(); !strings.HasSuffix(l, "] G[][]") {
 		t.Errorf("greeting behind an authority TLV %q", l)
 	}
 	transcript(t, c, [][2]string{{"a ID NIL\r\n", "* ID (\"name\" \"[secured] [plus.test] []\")\na OK ID completed."}})
 	c = p.dial()
-	c.c.Write(proxyV2With(sslTLV(1, 0)))
+	if _, err := c.c.Write(proxyV2With(sslTLV(1, 0))); err != nil {
+		t.Fatal(err)
+	}
 	c.line()
 	transcript(t, c, [][2]string{{"a ID NIL\r\n", "* ID (\"name\" \"[TLS] [] [(proxied)]\")\na OK ID completed."}})
 
@@ -172,15 +178,17 @@ func TestRefusedVariables(t *testing.T) {
 func TestNoSNIEmptiesEventLocalName(t *testing.T) {
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imap_haproxy", HAProxy: true}, labUsers, trustLoopback, withTLS(t), idSend("[%{event:local_name}]"))
 	c := h.dial()
-	c.c.Write(proxyV2With(tlv(0x02, []byte("plus.test"))))
+	if _, err := c.c.Write(proxyV2With(tlv(0x02, []byte("plus.test")))); err != nil {
+		t.Fatal(err)
+	}
 	c.line()
 	transcript(t, c, [][2]string{{"a ID NIL\r\n", "* ID (\"name\" \"[plus.test]\")\na OK ID completed."}})
 	c.send("s STARTTLS\r\n")
 	if l := c.line(); l != "s OK Begin TLS negotiation now." {
 		t.Fatalf("STARTTLS: %q", l)
 	}
-	tc := tls.Client(c.c, &tls.Config{InsecureSkipVerify: true})
-	if err := tc.Handshake(); err != nil {
+	tc := tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI})
+	if err := tc.HandshakeContext(t.Context()); err != nil {
 		t.Fatalf("handshake without SNI: %v", err)
 	}
 	c.c, c.r = tc, bufio.NewReader(tc)
@@ -258,7 +266,9 @@ func TestPreLoginTimerAfterProxyHeader(t *testing.T) {
 		cfg.PreLoginTimeout = 2 * time.Second
 	})
 	c := h.dial()
-	c.c.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := c.c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(1200 * time.Millisecond)
 	sent := time.Now()
 	c.send("PROXY TCP4 203.0.113.7 127.0.0.1 4100 110\r\n")
@@ -308,11 +318,11 @@ func TestLongClientCertificateList(t *testing.T) {
 				chain = append(chain, filler)
 			}
 			c := h.dial()
-			tc := tls.Client(c.c, &tls.Config{InsecureSkipVerify: true, MinVersion: v, MaxVersion: v,
+			tc := tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI, MinVersion: v, MaxVersion: v,
 				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 					return &tls.Certificate{Certificate: chain, PrivateKey: crt.PrivateKey}, nil
 				}})
-			err := tc.Handshake()
+			err := tc.HandshakeContext(t.Context())
 			if err == nil {
 				_, err = bufio.NewReader(tc).ReadString('\n')
 			}

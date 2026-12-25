@@ -15,8 +15,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/procfs"
 	"golang.org/x/sys/unix"
 )
+
+const boolYes = "yes"
 
 // fileRec is one event file in the state database: its name, its identity and the
 // offset up to which its lines are applied. Birth is the file's birth time in
@@ -56,22 +59,25 @@ type chunk struct {
 }
 
 // evLine is one event: its user, and the Sieve change it made, if any, with no
-// side or number yet. doveadm is set for a doveadm Sieve command, and missing
-// names the fields a ManageSieve event lacks for its command. start is the
-// event's start_time, zero when it has none. ignore is set for a doveadm Sieve
-// command that changes no script, which queues nothing.
+// side or number yet. doveadm is set for a doveadm Sieve command, and own when
+// that command's event carries replicate.doveadm.own_field with the value yes.
+// missing names the fields a ManageSieve event lacks for its command. start is
+// the event's start_time, zero when it has none. ignore is set for a doveadm
+// Sieve command that changes no script, which queues nothing.
 type evLine struct {
 	user    string
 	sieve   *sieveMark
 	doveadm bool
+	own     bool
 	missing []string
 	start   time.Time
 	ignore  bool
 }
 
-// readLines reads complete lines from f at off. A line longer than readChunk is
-// skipped whole. It returns the offset after the last complete line.
-func readLines(f *os.File, off int64) (chunk, error) {
+// readLines reads complete lines from f at off, with own the event field that
+// marks the replicator's own doveadm commands, if any. A line longer than
+// readChunk is skipped whole. It returns the offset after the last complete line.
+func readLines(f *os.File, off int64, own string) (chunk, error) {
 	c := chunk{end: off}
 	buf := make([]byte, readChunk)
 	n, err := f.ReadAt(buf, off)
@@ -103,7 +109,7 @@ func readLines(f *os.File, off int64) (chunk, error) {
 		}
 	}
 	for line := range bytes.SplitSeq(buf[:last], []byte{'\n'}) {
-		if e := parseEvent(line); e.user != "" {
+		if e := parseEvent(line, own); e.user != "" {
 			c.events = append(c.events, e)
 		} else {
 			c.skipped++
@@ -121,8 +127,9 @@ func readLines(f *os.File, off int64) (chunk, error) {
 // deactivates names no script. A ManageSieve event that does not name one of the
 // four commands that change scripts with that command's name fields gives a mark
 // that allows nothing. doveadm names only the command; one that changes no
-// script gives no mark and queues nothing.
-func parseEvent(line []byte) evLine {
+// script gives no mark and queues nothing. With own set, a doveadm Sieve command
+// whose event has the field own with the value yes is the replicator's own.
+func parseEvent(line []byte, own string) evLine {
 	var ev struct {
 		Event     string          `json:"event"`
 		StartTime json.RawMessage `json:"start_time"`
@@ -192,11 +199,11 @@ func parseEvent(line []byte) evLine {
 			switch cmd {
 			case "put":
 				m.Kind = markPut
-			case "delete":
+			case opDelete:
 				m.Kind = markDelete
-			case "rename":
+			case opRename:
 				m.Kind = markRename
-			case "activate", "deactivate":
+			case opActivate, opDeactivate:
 				m.Kind = markActivate
 			default:
 				unknown = true
@@ -205,6 +212,14 @@ func parseEvent(line []byte) evLine {
 			e.sieve, e.doveadm = m, true
 		}
 		e.ignore = unknown && e.sieve == nil && !other
+		if e.doveadm && own != "" {
+			var all struct {
+				Fields map[string]json.RawMessage `json:"fields"`
+			}
+			if json.Unmarshal(line, &all) == nil {
+				e.own = fieldStrings(all.Fields[own])[0] == boolYes
+			}
+		}
 	}
 	return e
 }
@@ -217,7 +232,7 @@ func fieldStrings(raw json.RawMessage) []string {
 		return list
 	}
 	var one string
-	json.Unmarshal(raw, &one)
+	_ = json.Unmarshal(raw, &one)
 	return []string{one}
 }
 
@@ -236,7 +251,7 @@ func pathBirth(path string) int64 { return birthOf(unix.AT_FDCWD, path, 0) }
 func openBirth(f *os.File) int64 {
 	var b int64
 	if c, err := f.SyscallConn(); err == nil {
-		c.Control(func(fd uintptr) { b = birthOf(int(fd), "", unix.AT_EMPTY_PATH) })
+		_ = c.Control(func(fd uintptr) { b = birthOf(int(fd), "", unix.AT_EMPTY_PATH) })
 	}
 	return b
 }
@@ -247,7 +262,7 @@ func sameBirth(a, b int64) bool { return a == 0 || b == 0 || a == b }
 
 func fileID(fi fs.FileInfo) (dev, ino uint64) {
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return uint64(st.Dev), st.Ino
+		return st.Dev, st.Ino
 	}
 	return 0, 0
 }
@@ -268,7 +283,10 @@ func rotatedSeq(base, name string) int {
 // openEvents matches the saved records to the files on disk by device and inode,
 // so a rename the database never saw still resumes at the saved offset. A rotated
 // file with no record is read from the start, and so is a new file at base.
-func openEvents(base string, recs []fileRec) (files []*evFile, seq int, notes []string, err error) {
+func openEvents(base string, recs []fileRec) ([]*evFile, int, []string, error) {
+	var files []*evFile
+	var seq int
+	var notes []string
 	type onDisk struct {
 		name  string
 		size  int64
@@ -399,7 +417,7 @@ func openEvents(base string, recs []fileRec) (files []*evFile, seq int, notes []
 				}
 			}
 			if err != nil {
-				f.Close()
+				_ = f.Close()
 			}
 		}
 		if err != nil {
@@ -414,7 +432,7 @@ func openEvents(base string, recs []fileRec) (files []*evFile, seq int, notes []
 func closeAll(files []*evFile) {
 	for _, ef := range files {
 		if ef.f != nil {
-			ef.f.Close()
+			_ = ef.f.Close()
 		}
 	}
 }
@@ -423,7 +441,7 @@ func closeAll(files []*evFile) {
 // holds is a process in procDir, so the process table the open-file check reads
 // is Dovecot's.
 func masterRunning(procDir, baseDir string) error {
-	data, err := os.ReadFile(filepath.Join(baseDir, "master.pid"))
+	data, err := os.ReadFile(filepath.Clean(filepath.Join(baseDir, "master.pid")))
 	if err != nil {
 		return fmt.Errorf("the Dovecot master's PID: %w", err)
 	}
@@ -431,12 +449,22 @@ func masterRunning(procDir, baseDir string) error {
 	if err != nil || pid <= 0 {
 		return fmt.Errorf("%s holds no PID", filepath.Join(baseDir, "master.pid"))
 	}
-	comm, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "comm"))
+	comm, err := func() (string, error) {
+		pfs, perr := procfs.NewFS(procDir)
+		if perr != nil {
+			return "", perr
+		}
+		p, perr := pfs.Proc(pid)
+		if perr != nil {
+			return "", perr
+		}
+		return p.Comm()
+	}()
 	if err != nil {
 		return fmt.Errorf("the Dovecot master, PID %d, is not in %s: %w", pid, procDir, err)
 	}
-	if c := strings.TrimSpace(string(comm)); c != "dovecot" {
-		return fmt.Errorf("PID %d in %s is %q, not the Dovecot master", pid, procDir, c)
+	if comm != "dovecot" {
+		return fmt.Errorf("PID %d in %s is %q, not the Dovecot master", pid, procDir, comm)
 	}
 	return nil
 }
@@ -446,18 +474,22 @@ func masterRunning(procDir, baseDir string) error {
 // holding it, and the error names that process.
 func heldOpen(procDir, name string, dev, ino uint64) (bool, error) {
 	self := os.Getpid()
-	ents, err := os.ReadDir(procDir)
+	pfs, err := procfs.NewFS(procDir)
+	if err != nil {
+		return true, err
+	}
+	procs, err := pfs.AllProcs()
 	if err != nil {
 		return true, err
 	}
 	base := filepath.Base(strings.TrimSuffix(name, " (deleted)"))
-	for _, e := range ents {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid == self {
+	for _, proc := range procs {
+		pid := proc.PID
+		if pid == self {
 			continue
 		}
-		dir := filepath.Join(procDir, e.Name(), "fd")
-		fds, err := os.ReadDir(dir)
+		dir := filepath.Join(procDir, strconv.Itoa(pid), "fd")
+		fds, err := proc.FileDescriptors()
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 				continue
@@ -465,7 +497,7 @@ func heldOpen(procDir, name string, dev, ino uint64) (bool, error) {
 			return true, fmt.Errorf("pid %d: %w", pid, err)
 		}
 		for _, fd := range fds {
-			p := filepath.Join(dir, fd.Name())
+			p := filepath.Join(dir, strconv.FormatUint(uint64(fd), 10))
 			target, err := os.Readlink(p)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {

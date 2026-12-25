@@ -3,11 +3,16 @@ package doveconf
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
 )
+
+type dovecotError string
+
+func (e dovecotError) Error() string { return string(e) }
 
 // listLevel is one filter level's value of a list setting, as doveconf -n prints it.
 type listLevel struct {
@@ -28,7 +33,7 @@ func levelOf(b *Block, key string) (*listLevel, error) {
 			if kv.Heredoc {
 				e, err := parseBoollistString(kv.Raw)
 				if err != nil {
-					return nil, fmt.Errorf("%s: %v", key, err)
+					return nil, fmt.Errorf("%s: %w", key, err)
 				}
 				elems = e
 			} else {
@@ -39,7 +44,7 @@ func levelOf(b *Block, key string) (*listLevel, error) {
 					if strings.HasPrefix(field, `"`) {
 						uq, err := unquote(field)
 						if err != nil {
-							return nil, fmt.Errorf("%s: %v", key, err)
+							return nil, fmt.Errorf("%s: %w", key, err)
 						}
 						field = uq
 					}
@@ -57,7 +62,7 @@ func levelOf(b *Block, key string) (*listLevel, error) {
 		for _, kv := range c.Settings {
 			on, err := ParseBool(kv.Value)
 			if err != nil {
-				return nil, fmt.Errorf("%s/%s: %v", key, kv.Key, err)
+				return nil, fmt.Errorf("%s/%s: %w", key, kv.Key, err)
 			}
 			lv.entries = append(lv.entries, listEntry{kv.Key, on})
 		}
@@ -114,7 +119,6 @@ func (l *boollist) apply(lv *listLevel) {
 	}
 }
 
-// parseBoollistString follows settings_parse_boollist_string.
 // printedFields splits a one-line value at single spaces outside quotes. An empty
 // value has no fields.
 func printedFields(v string) []string {
@@ -141,6 +145,7 @@ func printedFields(v string) []string {
 	return append(out, v[start:])
 }
 
+// parseBoollistString follows settings_parse_boollist_string.
 func parseBoollistString(v string) ([]string, error) {
 	var out []string
 	var elem strings.Builder
@@ -148,14 +153,15 @@ func parseBoollistString(v string) ([]string, error) {
 	for i := 0; i < len(v); i++ {
 		switch c := v[i]; c {
 		case '"':
-			if !quoted {
+			switch {
+			case !quoted:
 				if elem.Len() != 0 {
 					return nil, errors.New("'\"' in the middle of a string")
 				}
 				quoted = true
-			} else if endQuote {
-				return nil, errors.New("Expected ',' or ' ' after '\"'")
-			} else {
+			case endQuote:
+				return nil, dovecotError("Expected ',' or ' ' after '\"'")
+			default:
 				endQuote = true
 			}
 		case ' ', ',':
@@ -172,18 +178,18 @@ func parseBoollistString(v string) ([]string, error) {
 			if c == '\\' && quoted {
 				i++
 				if i == len(v) {
-					return nil, errors.New("Value ends with '\\'")
+					return nil, dovecotError("Value ends with '\\'")
 				}
 				c = v[i]
 			}
 			if endQuote {
-				return nil, errors.New("Expected ',' or ' ' after '\"'")
+				return nil, dovecotError("Expected ',' or ' ' after '\"'")
 			}
 			elem.WriteByte(c)
 		}
 	}
 	if quoted && !endQuote {
-		return nil, errors.New("Missing ending '\"'")
+		return nil, dovecotError("Missing ending '\"'")
 	}
 	if quoted || elem.Len() > 0 {
 		out = append(out, sectionUnescape(elem.String()))
@@ -233,19 +239,19 @@ type filterCtx struct {
 // matches follows config_filter_match: "protocol !p" is any protocol but p.
 func (f filterCtx) matches(b *Block) bool {
 	switch b.Type {
-	case "protocol":
+	case blockProtocol:
 		if p, ok := strings.CutPrefix(b.Name, "!"); ok {
 			return f.proto != p
 		}
 		return f.proto == b.Name
-	case "local", "remote":
+	case blockLocal, blockRemote:
 		ip := f.local
-		if b.Type == "remote" {
+		if b.Type == blockRemote {
 			ip = f.remote
 		}
 		pfx, ok := ParseNetRange(b.Name)
 		return ok && pfx.Contains(ip)
-	case "local_name":
+	case blockLocalName:
 		return f.name != "" && dnsMatchWildcard(f.name, b.Name)
 	}
 	return false
@@ -305,8 +311,8 @@ func mergedList(dump, defaults *Block, f filterCtx, key string) ([]string, error
 func imapCapability(dump, defaults *Block, f filterCtx, literalMinus bool) ([]string, error) {
 	var l boollist
 	svcLevel := func(root *Block) error {
-		if svc := root.Child("service", "imap-login"); svc != nil {
-			lv, err := levelOf(svc, "imap_capability")
+		if svc := root.Child(blockService, "imap-login"); svc != nil {
+			lv, err := levelOf(svc, keyIMAPCapability)
 			if err != nil {
 				return err
 			}
@@ -318,7 +324,7 @@ func imapCapability(dump, defaults *Block, f filterCtx, literalMinus bool) ([]st
 		return nil, err
 	}
 	for _, b := range f.levels(dump) {
-		lv, err := levelOf(b, "imap_capability")
+		lv, err := levelOf(b, keyIMAPCapability)
 		if err != nil {
 			return nil, err
 		}
@@ -330,7 +336,7 @@ func imapCapability(dump, defaults *Block, f filterCtx, literalMinus bool) ([]st
 		l.remove("LITERAL-")
 	}
 	l.remove("IMAP4rev2")
-	lv, err := levelOf(dump, "imap_capability")
+	lv, err := levelOf(dump, keyIMAPCapability)
 	if err != nil {
 		return nil, err
 	}
@@ -381,7 +387,7 @@ func ParseBool(v string) (bool, error) {
 	case "no":
 		return false, nil
 	}
-	return false, fmt.Errorf("Invalid boolean value: %s (use yes or no)", v)
+	return false, dovecotError(fmt.Sprintf("Invalid boolean value: %s (use yes or no)", v))
 }
 
 // ASCIILower lowercases A to Z only, as musl's tolower does for strcasecmp.
@@ -417,18 +423,51 @@ func unitPrefix(unit, word string) bool {
 // ParseDuration follows the SET_TIME parser: "unlimited" and "infinite" are
 // SET_TIME_INFINITE, UINT_MAX seconds, and anything else goes to str_parse_get_interval_full.
 func ParseDuration(v string) (time.Duration, error) {
-	if v == "unlimited" || v == "infinite" {
+	if v == valUnlimited || v == valInfinite {
 		return time.Duration(^uint32(0)) * time.Second, nil
 	}
+	return ParseInterval(v)
+}
+
+// ParseInterval follows str_parse_get_interval.
+func ParseInterval(v string) (time.Duration, error) {
+	n, err := parseInterval(v, false)
+	if err != nil {
+		return 0, err
+	}
+	if n > math.MaxUint32 {
+		return 0, dovecotError(fmt.Sprintf("Time interval is too large: %s", v))
+	}
+	return time.Duration(n) * time.Second, nil
+}
+
+// ParseIntervalMsecs follows str_parse_get_interval_msecs.
+func ParseIntervalMsecs(v string) (time.Duration, error) {
+	n, err := parseInterval(v, true)
+	if err != nil {
+		return 0, err
+	}
+	if n > math.MaxUint32 {
+		return 0, dovecotError(fmt.Sprintf("Time interval is too large: %s", v))
+	}
+	return time.Duration(n) * time.Millisecond, nil
+}
+
+// parseInterval follows str_parse_get_interval_full: the interval in seconds, or in
+// milliseconds with msecs.
+func parseInterval(v string, msecs bool) (uint64, error) {
 	num, p, ok := parseUintPrefix(v)
 	if !ok {
-		return 0, fmt.Errorf("Invalid time interval: %s", v)
+		return 0, dovecotError(fmt.Sprintf("Invalid time interval: %s", v))
 	}
 	p = strings.TrimLeft(p, " ")
 	if p == "" && num != 0 {
-		return 0, fmt.Errorf("Time interval '%s' is missing units (add e.g. 's' for seconds)", v)
+		return 0, dovecotError(fmt.Sprintf("Time interval '%s' is missing units (add e.g. 's' for seconds)", v))
 	}
 	mult := uint64(1)
+	if msecs {
+		mult = 1000
+	}
 	if p != "" {
 		switch p[0] | 0x20 {
 		case 's':
@@ -436,49 +475,51 @@ func ParseDuration(v string) (time.Duration, error) {
 				p = ""
 			}
 		case 'm':
-			mult = 60
+			mult *= 60
 			switch {
 			case unitPrefix(p, "mins") || unitPrefix(p, "minutes"):
 				p = ""
 			case unitPrefix(p, "msecs") || unitPrefix(p, "mseconds") || unitPrefix(p, "millisecs") || unitPrefix(p, "milliseconds"):
-				if num%1000 != 0 {
-					return 0, fmt.Errorf("Milliseconds not supported for this setting: %s", v)
+				if !msecs && num%1000 != 0 {
+					return 0, dovecotError(fmt.Sprintf("Milliseconds not supported for this setting: %s", v))
 				}
-				num /= 1000
+				if !msecs {
+					num /= 1000
+				}
 				mult = 1
 				p = ""
 			}
 		case 'h':
-			mult = 60 * 60
+			mult *= 60 * 60
 			if unitPrefix(p, "hours") {
 				p = ""
 			}
 		case 'd':
-			mult = 60 * 60 * 24
+			mult *= 60 * 60 * 24
 			if unitPrefix(p, "days") {
 				p = ""
 			}
 		case 'w':
-			mult = 60 * 60 * 24 * 7
+			mult *= 60 * 60 * 24 * 7
 			if unitPrefix(p, "weeks") {
 				p = ""
 			}
 		}
 	}
 	if p != "" {
-		return 0, fmt.Errorf("Invalid time interval: %s", v)
+		return 0, dovecotError(fmt.Sprintf("Invalid time interval: %s", v))
 	}
 	if num > uint64(^uint32(0))/mult {
-		return 0, fmt.Errorf("Time interval is too large: %s", v)
+		return 0, dovecotError(fmt.Sprintf("Time interval is too large: %s", v))
 	}
-	return time.Duration(num*mult) * time.Second, nil
+	return num * mult, nil
 }
 
 // parsePort follows the settings parser for an in_port_t value.
 func parsePort(v string) (int, error) {
 	n, rest, ok := parseUintPrefix(v)
 	if !ok || rest != "" || n > 65535 {
-		return 0, fmt.Errorf("Invalid port number %s", v)
+		return 0, dovecotError(fmt.Sprintf("Invalid port number %s", v))
 	}
 	return int(n), nil
 }

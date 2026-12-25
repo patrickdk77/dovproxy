@@ -5,15 +5,20 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"dovproxy/internal/cluster"
 	"dovproxy/internal/config"
+	"dovproxy/internal/doveadm"
 	"dovproxy/internal/doveconf"
+	"dovproxy/internal/jobs"
 	"dovproxy/internal/ossl"
 	"dovproxy/internal/replicate"
 	"dovproxy/internal/route"
@@ -26,9 +31,14 @@ commands:
   proxy      run the proxy
   config     load dovproxy.yaml and doveconf, print what the proxy would use
   replicate  keep this storage server's mail in sync with its mirror
+  fence      fence the Dovecot backend next to it for the proxies' cluster
+  ctl        talk to a proxy's admin API; "dovproxy ctl -h" lists its commands
 `
 
 func main() {
+	if filepath.Base(os.Args[0]) == "dovproxyctl" {
+		os.Exit(runCtl(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) < 2 {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -40,6 +50,10 @@ func main() {
 		os.Exit(runConfig(os.Args[2:]))
 	case "replicate":
 		os.Exit(runReplicate(os.Args[2:]))
+	case "fence":
+		os.Exit(runFence(os.Args[2:]))
+	case "ctl":
+		os.Exit(runCtl(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -55,7 +69,9 @@ func runProxy(args []string) int {
 	fs := flag.NewFlagSet("proxy", flag.ExitOnError)
 	path := fs.String("config", "/etc/dovproxy/dovproxy.yaml", "path to dovproxy.yaml")
 	debug := fs.Bool("debug", false, "log at debug level")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 	level := slog.LevelInfo
 	if *debug {
 		level = slog.LevelDebug
@@ -99,15 +115,22 @@ func runConfig(args []string) int {
 	fs := flag.NewFlagSet("config", flag.ExitOnError)
 	path := fs.String("config", "/etc/dovproxy/dovproxy.yaml", "path to dovproxy.yaml")
 	record := fs.String("record", "", "write every doveconf output to this fixture file")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 	cfg, err := config.Load(*path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "dovproxy:", err)
 		return 1
 	}
-	users, err := route.LoadFile(cfg.Routing.File)
+	var users map[string]string
+	if cfg.ClusterSet {
+		_, err = cluster.LoadTLS(&cfg.Cluster)
+	} else if users, err = route.LoadFile(cfg.Routing.File); err != nil {
+		err = fmt.Errorf("routing file: %w", err)
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "dovproxy:", fmt.Errorf("routing file: %w", err))
+		fmt.Fprintln(os.Stderr, "dovproxy:", err)
 		return 1
 	}
 	var rec *doveconf.RecordRunner
@@ -126,13 +149,7 @@ func runConfig(args []string) int {
 		snap, _, _, err = server.LoadDovecot(context.Background(), cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)), wrap)
 	}
 	if err == nil {
-		var backends []route.Backend
-		for _, b := range cfg.Backend.Static {
-			backends = append(backends, route.Backend{ID: b.ID, Address: b.Address})
-		}
-		if err = route.CheckDefault(users, backends); err != nil {
-			err = fmt.Errorf("routing file: %w", err)
-		}
+		err = checkLoad(cfg, snap, users)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "dovproxy:", err)
@@ -143,23 +160,36 @@ func runConfig(args []string) int {
 	for _, ln := range snap.Listeners {
 		fmt.Printf("listener %s/%s port=%d ssl=%v haproxy=%v listen=%v\n", ln.Protocol, ln.Name, ln.Port, ln.SSL, ln.HAProxy, ln.Listen)
 	}
+	if snap.Doveadm != nil && cfg.Doveadm.Proxy {
+		for _, ln := range snap.Doveadm.Listeners {
+			fmt.Printf("doveadm listener %s port=%d ssl=%v haproxy=%v http=%v listen=%v\n", ln.Name, ln.Port, ln.SSL, ln.HAProxy, ln.HTTP, ln.Listen)
+		}
+	}
 	fmt.Printf("distinct settings contexts: %d\n", len(snap.AllSettings()))
 	for _, w := range snap.Warnings {
 		fmt.Println("warning:", w)
 	}
 	if *record != "" {
 		f, err := os.Create(*record)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "dovproxy:", err)
-			return 1
+		if err == nil {
+			err = writeFixture(rec, f)
 		}
-		defer f.Close()
-		if err := rec.WriteFixture(f); err != nil {
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "dovproxy:", err)
 			return 1
 		}
 	}
 	return 0
+}
+
+// writeFixture writes rec's fixture to f and closes f. The fixture is whole only
+// when the Close succeeds too.
+func writeFixture(rec *doveconf.RecordRunner, f io.WriteCloser) error {
+	if err := rec.WriteFixture(f); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // listenerTLS is replicate.VerifyListenerCert: OpenSSL's client, set up as
@@ -177,7 +207,9 @@ func runReplicate(args []string) int {
 	fs := flag.NewFlagSet("replicate", flag.ExitOnError)
 	path := fs.String("config", "/etc/dovproxy/dovproxy.yaml", "path to dovproxy.yaml")
 	debug := fs.Bool("debug", false, "log at debug level")
-	fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 	level := slog.LevelInfo
 	if *debug {
 		level = slog.LevelDebug
@@ -187,9 +219,13 @@ func runReplicate(args []string) int {
 	// database's lock; a SIGHUP before the replicator exists has nothing to
 	// reload.
 	var rep atomic.Pointer[replicate.Replicator]
+	var reports atomic.Pointer[tlsReloader]
 	ctx, stop := replicateSignals(func() {
 		if r := rep.Load(); r != nil {
 			r.Reload()
+		}
+		if tr := reports.Load(); tr != nil {
+			tr.reload("SIGHUP")
 		}
 	})
 	defer stop()
@@ -200,7 +236,7 @@ func runReplicate(args []string) int {
 	}
 	if scheme, _ := cfg.Replicate.Peer.DoveadmDest(); scheme == "tcps" {
 		log.Info("OpenSSL", "version", ossl.Version())
-		if err := ossl.Check(); err != nil {
+		if err = ossl.Check(); err != nil {
 			log.Error("startup failed", "err", err)
 			return 1
 		}
@@ -211,6 +247,12 @@ func runReplicate(args []string) int {
 		return 1
 	}
 	rep.Store(r)
+	tr, err := startReplicaReports(ctx, cfg, log)
+	if err != nil {
+		log.Error("startup failed", "err", err)
+		return 1
+	}
+	reports.Store(tr)
 	if err := r.Run(ctx); err != nil {
 		log.Error("replicator failed", "err", err)
 		return 1
@@ -237,4 +279,21 @@ func replicateSignals(reload func()) (context.Context, func()) {
 		signal.Stop(sigs)
 		cancel()
 	}
+}
+
+// checkLoad makes the checks of a load that need dovproxy.yaml and doveconf together, as
+// the server makes them: the routing file's default, the doveadm settings and the jobs.
+func checkLoad(cfg *config.Config, snap *doveconf.Snapshot, users map[string]string) error {
+	backends := make([]route.Backend, 0, len(cfg.Backend.Static))
+	for _, b := range cfg.Backend.Static {
+		backends = append(backends, route.Backend{ID: b.ID, Address: b.Address})
+	}
+	if err := route.CheckDefault(users, backends); err != nil {
+		return fmt.Errorf("routing file: %w", err)
+	}
+	if err := server.CheckDoveadm(cfg, snap); err != nil {
+		return err
+	}
+	_, err := jobs.FromConfig(&cfg.Jobs, doveadm.NewCommands(cfg.Doveadm.ExtraMailCommands))
+	return err
 }

@@ -49,14 +49,16 @@ func TestSNIExpandsBeforeNoCert(t *testing.T) {
 		noKeyForName(t, name)(d, cfg)
 		cfg.Snap.Settings("imap", netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.1"), name).LoginGreeting = "%{nosuch}"
 	})
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	tc := tls.Client(nc, &tls.Config{ServerName: name, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
-	if err := tc.Handshake(); err == nil || !strings.Contains(err.Error(), "internal error") {
+	defer func() { _ = nc.Close() }()
+	if err := nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	tc := tls.Client(nc, &tls.Config{ServerName: name, RootCAs: testRoots(), MinVersion: tls.VersionTLS12})
+	if err := tc.HandshakeContext(t.Context()); err == nil || !strings.Contains(err.Error(), "internal error") {
 		t.Errorf("handshake: %v, want internal_error (80)", err)
 	}
 }

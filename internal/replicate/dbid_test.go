@@ -30,15 +30,15 @@ func TestStateDatabaseIdentity(t *testing.T) {
 	id := s.id
 	t0 := time.Unix(1000, 0).UTC()
 	m := []sieveMark{{Side: "a", Kind: markDelete, Name: "x", DB: id, Seq: 1}}
-	if err := s.commit(&batch{local: map[string]*storedEntry{"u": {Queued: t0, SieveBy: m}}, peer: map[string]*storedEntry{"p": {Queued: t0, SieveBy: m}}}); err != nil {
+	if err = s.commit(&batch{local: map[string]*storedEntry{"u": {Queued: t0, SieveBy: m}}, peer: map[string]*storedEntry{"p": {Queued: t0, SieveBy: m}}}); err != nil {
 		t.Fatal(err)
 	}
-	s.close()
+	mustCloseStore(t, s)
 	marks := func(s *store) int {
 		t.Helper()
-		l, err := s.load()
-		if err != nil {
-			t.Fatal(err)
+		l, lerr := s.load()
+		if lerr != nil {
+			t.Fatal(lerr)
 		}
 		return len(l.local["u"].SieveBy) + len(l.peer["p"].SieveBy)
 	}
@@ -48,21 +48,13 @@ func TestStateDatabaseIdentity(t *testing.T) {
 	if s.newID || s.id != id || marks(s) != 2 {
 		t.Fatalf("reopened: new %v id %q (was %q), %d marks", s.newID, s.id, id, marks(s))
 	}
-	s.close()
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path+".copy", data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path+".copy", path); err != nil {
-		t.Fatal(err)
-	}
+	mustCloseStore(t, s)
+	copyFile(t, path, path+".copy")
+	mustRename(t, path+".copy", path)
 	if s, err = openStore(dir); err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	defer func() { _ = s.close() }()
 	if !s.newID || s.id == id || s.dropped != 2 || marks(s) != 0 {
 		t.Fatalf("a copy: new %v id %q (was %q), dropped %d, %d marks left", s.newID, s.id, id, s.dropped, marks(s))
 	}
@@ -125,7 +117,7 @@ func TestOldDatabaseMarksNeverPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldB := sb.id
-	sb.close()
+	mustCloseStore(t, sb)
 	sa, err := openStore(a.cfg.StateDir)
 	if err != nil {
 		t.Fatal(err)
@@ -133,8 +125,8 @@ func TestOldDatabaseMarksNeverPlan(t *testing.T) {
 	if err := sa.commit(&batch{local: map[string]*storedEntry{"u": {Queued: time.Now(), SieveBy: []sieveMark{{Side: "b", Kind: markDelete, Name: "y", DB: oldB, Seq: 9}}}}}); err != nil {
 		t.Fatal(err)
 	}
-	sa.close()
-	os.RemoveAll(b.cfg.StateDir)
+	mustCloseStore(t, sa)
+	mustRemoveAll(t, b.cfg.StateDir)
 	w.mu.Lock()
 	delete(w.scripts[key("b", "u")], "y")
 	w.mu.Unlock()
@@ -220,11 +212,11 @@ func TestSameChangeAgainSurvivesFinish(t *testing.T) {
 func TestClearSurvivesLinkLoss(t *testing.T) {
 	a, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	ra, rb := a.build(), b.build()
-	srv, err := rb.listen()
+	srv, err := rb.listen(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	ctx := context.Background()
 	ra.hello(ctx)
 	if !ra.linkUp {
@@ -291,11 +283,11 @@ func peerMarks(p *peerEntry) []sieveMark {
 func TestClearCrossingHelloGoesAgain(t *testing.T) {
 	a, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	ra, rb := a.build(), b.build()
-	srv, err := rb.listen()
+	srv, err := rb.listen(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	ctx := context.Background()
 	ra.hello(ctx)
 	m := sieveMark{Side: "a", Kind: markDelete, Name: "z", DB: ra.dbID, Seq: 7}
@@ -380,8 +372,12 @@ func (s *side) managesieveNoCmd(user string) {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	fmt.Fprintf(f, `{"event":"managesieve_command_finished","fields":{"user":%q}}`+"\n", user)
-	f.Close()
+	if _, err = fmt.Fprintf(f, `{"event":"managesieve_command_finished","fields":{"user":%q}}`+"\n", user); err != nil {
+		s.t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		s.t.Fatal(err)
+	}
 }
 
 // A ManageSieve event without cmd_name allows no delete,

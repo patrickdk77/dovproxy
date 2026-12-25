@@ -12,7 +12,7 @@ func TestAuthClientKeptWhenOnlyTimeoutChanges(t *testing.T) {
 	e := newTestServer(t)
 	before := e.s.currentAuth()
 	data, _ := os.ReadFile(e.s.ConfigPath)
-	os.WriteFile(e.s.ConfigPath, []byte(strings.Replace(string(data), "dovecot:\n", "dovecot:\n  auth:\n    timeout: 7s\n", 1)), 0o644)
+	mustWriteFile(t, e.s.ConfigPath, []byte(strings.Replace(string(data), "dovecot:\n", "dovecot:\n  auth:\n    timeout: 7s\n", 1)), 0o600)
 	if err := e.s.Reload("test"); err != nil {
 		t.Fatal(err)
 	}
@@ -20,7 +20,7 @@ func TestAuthClientKeptWhenOnlyTimeoutChanges(t *testing.T) {
 		t.Error("a timeout change replaced the auth client")
 	}
 	data, _ = os.ReadFile(e.s.ConfigPath)
-	os.WriteFile(e.s.ConfigPath, []byte(strings.Replace(string(data), "    timeout: 7s\n", "    timeout: 7s\n    client_socket: /nonexistent/auth\n", 1)), 0o644)
+	mustWriteFile(t, e.s.ConfigPath, []byte(strings.Replace(string(data), "    timeout: 7s\n", "    timeout: 7s\n    client_socket: /nonexistent/auth\n", 1)), 0o600)
 	if err := e.s.Reload("test"); err != nil {
 		t.Fatal(err)
 	}

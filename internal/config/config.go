@@ -14,13 +14,29 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+const (
+	keepaliveIdleKey     = "backend.keepalive.idle"
+	keepaliveIntervalKey = "backend.keepalive.interval"
+)
+
 type Config struct {
-	Dovecot Dovecot `yaml:"dovecot"`
-	Backend Backend `yaml:"backend"`
-	Routing Routing `yaml:"routing"`
-	Drain   Drain   `yaml:"drain"`
-	Cache   Cache   `yaml:"cache"`
-	Admin   Admin   `yaml:"admin"`
+	Dovecot  Dovecot  `yaml:"dovecot"`
+	Backend  Backend  `yaml:"backend"`
+	Routing  Routing  `yaml:"routing"`
+	Drain    Drain    `yaml:"drain"`
+	Cache    Cache    `yaml:"cache"`
+	Admin    Admin    `yaml:"admin"`
+	Cluster  Cluster  `yaml:"cluster"`
+	Moves    Moves    `yaml:"moves"`
+	Failover Failover `yaml:"failover"`
+	// Fence is read by "dovproxy fence" only; see LoadFence.
+	Fence Fence `yaml:"fence"`
+	// Submission is nil when dovproxy.yaml has no submission block.
+	Submission *Submission `yaml:"submission"`
+	// ClusterSet is whether the document has a cluster block.
+	ClusterSet bool    `yaml:"-"`
+	Doveadm    Doveadm `yaml:"doveadm"`
+	Jobs       Jobs    `yaml:"jobs"`
 	// Replicate is read by "dovproxy replicate" only; see LoadReplicate.
 	Replicate Replicate `yaml:"replicate"`
 }
@@ -34,11 +50,13 @@ type Dovecot struct {
 type DovecotAuth struct {
 	ClientSocket string        `yaml:"client_socket"`
 	UserdbSocket string        `yaml:"userdb_socket"`
+	MasterSocket string        `yaml:"master_socket"`
 	Timeout      time.Duration `yaml:"timeout"`
 }
 
 type Backend struct {
 	Static    []StaticBackend `yaml:"static"`
+	DNS       BackendDNSList  `yaml:"dns"`
 	Master    Master          `yaml:"master"`
 	Probe     Probe           `yaml:"probe"`
 	Timeout   BackendTimeout  `yaml:"timeout"`
@@ -46,8 +64,10 @@ type Backend struct {
 }
 
 type StaticBackend struct {
-	ID      string `yaml:"id"`
-	Address string `yaml:"address"`
+	ID        string   `yaml:"id"`
+	Address   string   `yaml:"address"`
+	Group     string   `yaml:"group"`
+	WeightSet *float64 `yaml:"weight"`
 }
 
 type Master struct {
@@ -56,7 +76,8 @@ type Master struct {
 }
 
 type Probe struct {
-	Interval time.Duration `yaml:"interval"`
+	Interval   time.Duration `yaml:"interval"`
+	FailRounds int           `yaml:"fail_rounds"`
 }
 
 type BackendTimeout struct {
@@ -81,7 +102,8 @@ type Drain struct {
 }
 
 type Admin struct {
-	Listen string `yaml:"listen"`
+	Listen    string `yaml:"listen"`
+	TokenFile string `yaml:"token_file"`
 }
 
 // Cache is the auth and session caches, for clients in Sources.
@@ -119,11 +141,12 @@ func Defaults() Config {
 			Auth: DovecotAuth{
 				ClientSocket: "/run/dovecot-auth/auth-client",
 				UserdbSocket: "/run/dovecot-auth/auth-userdb",
+				MasterSocket: "/run/dovecot-auth/auth-master",
 				Timeout:      30 * time.Second,
 			},
 		},
 		Backend: Backend{
-			Probe:     Probe{Interval: 2 * time.Second},
+			Probe:     Probe{Interval: 2 * time.Second, FailRounds: 3},
 			Timeout:   BackendTimeout{Connect: 5 * time.Second, Login: 15 * time.Second},
 			Keepalive: Keepalive{Idle: 30 * time.Second, Interval: 10 * time.Second, Count: 3, UserTimeout: 60 * time.Second},
 		},
@@ -133,12 +156,16 @@ func Defaults() Config {
 			Session: CacheSession{TTL: 5 * time.Minute, MaxIdlePerUser: 4, MaxIdle: 1000, CheckoutTimeout: 2 * time.Second,
 				Probe: CacheProbe{Interval: 60 * time.Second, Timeout: 5 * time.Second}},
 		},
-		Admin: Admin{Listen: ":8080"},
+		Admin:    Admin{Listen: ":8080"},
+		Cluster:  clusterDefaults(),
+		Moves:    movesDefaults(),
+		Failover: Failover{Confirm: ConfirmManual},
+		Fence:    fenceDefaults(),
 	}
 }
 
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +187,7 @@ func Parse(data []byte) (*Config, error) {
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errors.New("more than one YAML document")
 	}
+	c.ClusterSet = hasCluster(data)
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
@@ -178,9 +206,7 @@ func (c *Config) validate() error {
 	if c.Dovecot.Auth.ClientSocket == "" {
 		add("dovecot.auth.client_socket is empty")
 	}
-	if len(c.Backend.Static) == 0 {
-		add("backend.static lists no backends")
-	}
+	c.validateBackendSources(add)
 	seen := map[string]bool{}
 	for i, b := range c.Backend.Static {
 		if b.ID == "" {
@@ -204,9 +230,10 @@ func (c *Config) validate() error {
 	if c.Backend.Master.PasswordFile == "" {
 		add("backend.master.password_file is empty")
 	}
-	if c.Routing.File == "" {
-		add("routing.file is empty")
-	}
+	c.validateCluster(add)
+	c.validateMoves(add)
+	c.validateJobs(add)
+	c.validateDoveadm(add)
 	if c.Admin.Listen == "" {
 		add("admin.listen is empty")
 	}
@@ -215,11 +242,11 @@ func (c *Config) validate() error {
 		"backend.probe.interval":         c.Backend.Probe.Interval,
 		"backend.timeout.connect":        c.Backend.Timeout.Connect,
 		"backend.timeout.login":          c.Backend.Timeout.Login,
-		"backend.keepalive.idle":         c.Backend.Keepalive.Idle,
-		"backend.keepalive.interval":     c.Backend.Keepalive.Interval,
+		keepaliveIdleKey:                 c.Backend.Keepalive.Idle,
+		keepaliveIntervalKey:             c.Backend.Keepalive.Interval,
 		"backend.keepalive.user_timeout": c.Backend.Keepalive.UserTimeout,
 	}
-	for _, k := range []string{"dovecot.auth.timeout", "backend.probe.interval", "backend.timeout.connect", "backend.timeout.login", "backend.keepalive.idle", "backend.keepalive.interval", "backend.keepalive.user_timeout"} {
+	for _, k := range []string{"dovecot.auth.timeout", "backend.probe.interval", "backend.timeout.connect", "backend.timeout.login", keepaliveIdleKey, keepaliveIntervalKey, "backend.keepalive.user_timeout"} {
 		if pos[k] <= 0 {
 			add("%s must be greater than zero", k)
 		}
@@ -230,7 +257,7 @@ func (c *Config) validate() error {
 	// The kernel refuses TCP_KEEPIDLE and TCP_KEEPINTVL above MAX_TCP_KEEPIDLE and
 	// MAX_TCP_KEEPINTVL, 32767 seconds, which Go rounds up to, and TCP_KEEPCNT above
 	// MAX_TCP_KEEPCNT; TCP_USER_TIMEOUT is an int of milliseconds.
-	for _, k := range []string{"backend.keepalive.idle", "backend.keepalive.interval"} {
+	for _, k := range []string{keepaliveIdleKey, keepaliveIntervalKey} {
 		if (pos[k]+time.Second-1)/time.Second > 32767 {
 			add("%s must be at most 32767s, the kernel's limit", k)
 		}
@@ -268,6 +295,7 @@ func (c *Config) validate() error {
 			add("%s must be greater than zero", kv.k)
 		}
 	}
+	c.validateSubmission(add)
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
 	}
@@ -295,7 +323,7 @@ func ParseSource(s string) (netip.Prefix, error) {
 }
 
 func ReadSecret(path string) (string, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 	if err != nil {
 		return "", err
 	}

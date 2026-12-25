@@ -1,6 +1,7 @@
 package replicate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -121,16 +122,20 @@ func newMetrics(r *Replicator) *metrics {
 			return 1
 		}),
 		gauge("syncs_running", "Syncs running now.", "", func() float64 { return float64(r.running) }),
+		gauge("sieve_replays_waiting", "Users whose last Sieve replay here failed because their userdb lookup lacked event_<replicate.doveadm.own_field>. A user leaves at a lookup that has the field or does not find the user, or at a sync of the user here that does not fail.", "",
+			func() float64 { return float64(len(r.ownMissing)) }),
+		gauge("users_refused", "Users refused since this process started: their names hold * or ?, which doveadm takes for a pattern, so their mail and Sieve scripts are not replicated.", "",
+			func() float64 { return float64(len(r.refused)) }),
 		gauge("rotated_files", "Rotated event files still being read.", "", func() float64 { return float64(len(r.files) - 1) }),
 	)
 	return m
 }
 
-func (r *Replicator) serveMetrics() (*http.Server, error) {
+func (r *Replicator) serveMetrics(ctx context.Context) (*http.Server, error) {
 	if r.cfg.Metrics.Listen == "" {
 		return nil, nil
 	}
-	ln, err := net.Listen("tcp", r.cfg.Metrics.Listen)
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", r.cfg.Metrics.Listen)
 	if err != nil {
 		return nil, fmt.Errorf("replicate.metrics.listen: %w", err)
 	}

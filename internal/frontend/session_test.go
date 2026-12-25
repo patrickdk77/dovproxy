@@ -87,11 +87,11 @@ const fakeHandshake = "VERSION\t1\t4\nMECH\tPLAIN\tplaintext\nMECH\tLOGIN\tplain
 
 func fakeAuth(t *testing.T, rec *recorder) string {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go serveFakeAuth(ln, rec)
 	return path
 }
@@ -101,7 +101,7 @@ func (r *recorder) closeAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, c := range r.open {
-		c.Close()
+		_ = c.Close()
 	}
 	r.open = nil
 }
@@ -111,6 +111,9 @@ func serveFakeAuth(ln net.Listener, rec *recorder) {
 		// A password "fail:<fields>" fails with those fields, '|' standing for a tab.
 		if _, pass, ok := strings.Cut(strings.TrimPrefix(unb64(resp), "\x00"), "\x00"); ok && strings.HasPrefix(pass, "fail:") {
 			return "FAIL\t" + id + "\t" + strings.ReplaceAll(strings.TrimPrefix(pass, "fail:"), "|", "\t") + "\n"
+		} else if ok && strings.HasPrefix(pass, "ok:") {
+			// A password "ok:<fields>" logs in with those fields.
+			return "OK\t" + id + "\t" + strings.ReplaceAll(strings.TrimPrefix(pass, "ok:"), "|", "\t") + "\n"
 		}
 		switch unb64(resp) {
 		case "\x00alice@example.com\x00lab-alice-pass":
@@ -142,11 +145,20 @@ func serveFakeAuth(ln net.Listener, rec *recorder) {
 			rec.open = append(rec.open, c)
 			rec.mu.Unlock()
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				// Like Dovecot's auth server, close the connection on a line that does
 				// not fit in AUTH_CLIENT_MAX_LINE_LENGTH with its LF.
 				r := bufio.NewReaderSize(c, 16384)
-				c.Write([]byte(fakeHandshake))
+				write := func(s string) bool {
+					if _, err := io.WriteString(c, s); err != nil {
+						rec.add("CLOSED: " + err.Error())
+						return false
+					}
+					return true
+				}
+				if !write(fakeHandshake) {
+					return
+				}
 				for {
 					b, err := r.ReadSlice('\n')
 					if err != nil {
@@ -166,17 +178,25 @@ func serveFakeAuth(ln net.Listener, rec *recorder) {
 							}
 						}
 						if !hasResp {
-							c.Write([]byte("CONT\t" + f[1] + "\t\n"))
+							if !write("CONT\t" + f[1] + "\t\n") {
+								return
+							}
 							continue
 						}
 						// The auth server's base64_decode skips whitespace.
 						if _, err := base64.StdEncoding.DecodeString(dovecotB64Strip(resp)); err != nil {
-							c.Write([]byte("FAIL\t" + f[1] + "\tcode=invalid_base64\treason=Invalid base64 data in initial response\n"))
+							if !write("FAIL\t" + f[1] + "\tcode=invalid_base64\treason=Invalid base64 data in initial response\n") {
+								return
+							}
 							continue
 						}
-						c.Write([]byte(verdict(f[1], dovecotB64Strip(resp))))
+						if !write(verdict(f[1], dovecotB64Strip(resp))) {
+							return
+						}
 					case "CONT":
-						c.Write([]byte(verdict(f[1], f[2])))
+						if !write(verdict(f[1], f[2])) {
+							return
+						}
 					}
 				}
 			}()
@@ -186,8 +206,10 @@ func serveFakeAuth(ln net.Listener, rec *recorder) {
 
 // tryLine reads a line within d.
 func (c *client) tryLine(d time.Duration) (string, error) {
-	c.c.SetReadDeadline(time.Now().Add(d))
-	defer c.c.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := c.c.SetReadDeadline(time.Now().Add(d)); err != nil {
+		return "", err
+	}
+	defer func() { _ = c.c.SetDeadline(time.Now().Add(10 * time.Second)) }()
 	l, err := c.r.ReadString('\n')
 	return strings.TrimRight(l, "\r\n"), err
 }
@@ -202,12 +224,12 @@ func waitUntil(t *testing.T, cond func() bool) {
 }
 
 func fakeBackend(t *testing.T, proto string, rec *recorder) int {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	stuck := make(chan struct{})
-	t.Cleanup(func() { ln.Close(); close(stuck) })
+	t.Cleanup(func() { _ = ln.Close(); close(stuck) })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -218,9 +240,14 @@ func fakeBackend(t *testing.T, proto string, rec *recorder) int {
 			rec.conns++
 			rec.mu.Unlock()
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
-				send := func(s string) { io.WriteString(c, s+"\r\n") }
+				raw := func(s string) {
+					if _, err := io.WriteString(c, s); err != nil {
+						_ = c.Close()
+					}
+				}
+				send := func(s string) { raw(s + "\r\n") }
 				switch proto {
 				case "imap":
 					send("* OK [CAPABILITY IMAP4rev1 SASL-IR ID] backend ready")
@@ -228,9 +255,11 @@ func fakeBackend(t *testing.T, proto string, rec *recorder) int {
 					send("+OK [XCLIENT] backend ready")
 				case "sieve":
 					send(`"IMPLEMENTATION" "fake"`)
+					send(`"SASL" "PLAIN"`)
 					send(`"XCLIENT"`)
 					send(`OK "backend ready"`)
 				}
+				capSeen := false
 				for {
 					l, err := r.ReadString('\n')
 					if err != nil {
@@ -239,6 +268,15 @@ func fakeBackend(t *testing.T, proto string, rec *recorder) int {
 					l = strings.TrimRight(l, "\r\n")
 					rec.add(l)
 					switch {
+					case l == "P3 CAPABILITY":
+						// Like a Dovecot backend's imap-login, which then sends the
+						// capabilities untagged after the login.
+						capSeen = true
+						send("* CAPABILITY IMAP4rev1 SASL-IR ID")
+						send("P3 OK Pre-login capabilities listed, post-login capabilities have more.")
+					case strings.HasPrefix(l, "P2 AUTHENTICATE PLAIN ") && capSeen && !strings.HasPrefix(unb64(l[22:]), "limit@"):
+						send("* CAPABILITY IMAP4rev1 BACKEND-CAP")
+						send("P2 OK Logged in")
 					case strings.HasPrefix(l, "P1 ID "):
 						send("* ID NIL")
 						send("P1 OK Trusted ID completed.")
@@ -261,11 +299,11 @@ func fakeBackend(t *testing.T, proto string, rec *recorder) int {
 					case strings.HasPrefix(l, `AUTHENTICATE "PLAIN" `):
 						send(`OK "Logged in."`)
 					case strings.HasSuffix(l, " FETCHPARTIAL"):
-						io.WriteString(c, "* 1 FETCH (BODY[] {10}\r\n01234")
+						raw("* 1 FETCH (BODY[] {10}\r\n01234")
 					case strings.HasSuffix(l, " FETCHSLOW"):
-						io.WriteString(c, "* 1 FETCH (BODY[] {10}\r\n01234")
+						raw("* 1 FETCH (BODY[] {10}\r\n01234")
 						time.Sleep(500 * time.Millisecond)
-						io.WriteString(c, "56789)\r\nb OK Fetch completed.\r\n")
+						raw("56789)\r\nb OK Fetch completed.\r\n")
 					case strings.HasSuffix(l, " STUCK"):
 						<-stuck
 						return
@@ -279,25 +317,31 @@ func fakeBackend(t *testing.T, proto string, rec *recorder) int {
 						zw, _ := flate.NewWriter(&zb, flate.DefaultCompression)
 						zr := bufio.NewReader(flate.NewReader(r))
 						for {
-							l, err := zr.ReadString('\n')
+							zl, err := zr.ReadString('\n')
 							if err != nil {
 								return
 							}
-							l = strings.TrimRight(l, "\r\n")
-							rec.add(l)
-							if strings.HasSuffix(l, " PARTIAL") {
-								io.WriteString(zw, "* 1 FETCH (BODY[] {10}\r\n01234")
-							} else {
-								io.WriteString(zw, "ECHO "+l+"\r\n")
+							zl = strings.TrimRight(zl, "\r\n")
+							rec.add(zl)
+							reply := "ECHO " + zl + "\r\n"
+							if strings.HasSuffix(zl, " PARTIAL") {
+								reply = "* 1 FETCH (BODY[] {10}\r\n01234"
 							}
-							zw.Flush()
+							if _, err := io.WriteString(zw, reply); err != nil {
+								return
+							}
+							if err := zw.Flush(); err != nil {
+								return
+							}
 							out := zb.Bytes()
-							if strings.HasSuffix(l, " NOSYNC") {
+							if strings.HasSuffix(zl, " NOSYNC") {
 								// The whole line, but not the empty stored block
 								// that ends the sync flush.
 								out = out[:len(out)-4]
 							}
-							c.Write(out)
+							if _, err := c.Write(out); err != nil {
+								return
+							}
 							zb.Reset()
 						}
 					case strings.HasSuffix(l, " FLOOD"):
@@ -308,9 +352,9 @@ func fakeBackend(t *testing.T, proto string, rec *recorder) int {
 							}
 						}
 					case l == "RETR 1":
-						io.WriteString(c, "+OK 14 octets\r\nline 1\r\n")
+						raw("+OK 14 octets\r\nline 1\r\n")
 						time.Sleep(500 * time.Millisecond)
-						io.WriteString(c, "line 2\r\n.\r\n")
+						raw("line 2\r\n.\r\n")
 					default:
 						send("ECHO " + l)
 					}
@@ -328,6 +372,15 @@ type harness struct {
 	addr     string
 	sessions chan *Session
 	ended    chan *Session
+	deps     atomic.Pointer[Deps]
+}
+
+// reload serves the connections after it with a copy of the Deps that change edits, as
+// a reload builds new Deps around the same caches.
+func (h *harness) reload(change func(*Deps)) {
+	d := *h.deps.Load()
+	change(&d)
+	h.deps.Store(&d)
 }
 
 func newHarness(t *testing.T, proto string, users map[string]string, opts ...func(*Deps, *Config)) *harness {
@@ -350,7 +403,9 @@ func newListenerHarness(t *testing.T, ln Listener, users map[string]string, opts
 	var router route.Static
 	router.Set(users, []route.Backend{{ID: "b1", Address: "127.0.0.1"}})
 	pw := filepath.Join(t.TempDir(), "master")
-	os.WriteFile(pw, []byte("lab-master-secret\n"), 0o600)
+	if err = os.WriteFile(pw, []byte("lab-master-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	d := &Deps{
 		Auth:           &authclient.Client{Path: fakeAuth(t, h.auth), Timeout: 5 * time.Second},
 		Router:         &router,
@@ -367,18 +422,19 @@ func newListenerHarness(t *testing.T, ln Listener, users map[string]string, opts
 	for _, o := range opts {
 		o(d, cfg)
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	h.deps.Store(d)
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { l.Close() })
+	t.Cleanup(func() { _ = l.Close() })
 	go func() {
 		for {
 			c, err := l.Accept()
 			if err != nil {
 				return
 			}
-			go Serve(context.Background(), d, cfg, ln, c)
+			go Serve(context.Background(), h.deps.Load(), cfg, ln, c)
 		}
 	}()
 	h.addr = l.Addr().String()
@@ -386,7 +442,7 @@ func newListenerHarness(t *testing.T, ln Listener, users map[string]string, opts
 }
 
 func mustRead(t *testing.T, p string) []byte {
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Clean(p))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -410,12 +466,26 @@ func (h *harness) dialFrom(src string) *client {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	h.t.Cleanup(func() { c.Close() })
-	c.SetDeadline(time.Now().Add(10 * time.Second))
+	h.t.Cleanup(func() { _ = c.Close() })
+	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		h.t.Fatal(err)
+	}
 	return &client{t: h.t, c: c, r: bufio.NewReader(c)}
 }
 
-func (c *client) send(s string) { io.WriteString(c.c, s) }
+func (c *client) send(s string) {
+	c.t.Helper()
+	if _, err := io.WriteString(c.c, s); err != nil {
+		c.t.Errorf("send: %v", err)
+	}
+}
+
+func testClose(t testing.TB, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Error(err)
+	}
+}
 
 func (c *client) line() string {
 	c.t.Helper()
@@ -725,7 +795,9 @@ func waitSpliced(t *testing.T, s *Session) {
 
 func readRest(t *testing.T, c *client, within time.Duration) string {
 	t.Helper()
-	c.c.SetReadDeadline(time.Now().Add(within))
+	if err := c.c.SetReadDeadline(time.Now().Add(within)); err != nil {
+		t.Fatal(err)
+	}
 	b, err := io.ReadAll(c.r)
 	if err != nil {
 		t.Fatalf("connection not closed within %v: %v (read %q)", within, err, b)
@@ -820,7 +892,9 @@ func TestClientGoneClosesBackend(t *testing.T) {
 	waitSpliced(t, s)
 	c.send("b STUCK\r\n")
 	time.Sleep(100 * time.Millisecond)
-	c.c.Close()
+	if err := c.c.Close(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-h.ended:
 	case <-time.After(3 * time.Second):
@@ -857,7 +931,7 @@ func TestAuthDownHoldsClients(t *testing.T) {
 	up := func() {
 		mu.Lock()
 		defer mu.Unlock()
-		l, err := net.Listen("unix", path)
+		l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -867,7 +941,9 @@ func TestAuthDownHoldsClients(t *testing.T) {
 	down := func() {
 		mu.Lock()
 		defer mu.Unlock()
-		ln.Close()
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	up()
 	client := &authclient.Client{Path: path, Timeout: 2 * time.Second}
@@ -1022,16 +1098,21 @@ func TestSSLRequired(t *testing.T) {
 func withTLS(t *testing.T) func(*Deps, *Config) {
 	dir := t.TempDir()
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "lab.test"}, DNSNames: []string{"lab.test"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "lab.test"}, DNSNames: []string{"lab.test", "*.lab.test"},
+		IPAddresses: []net.IP{net.ParseIP(testNoSNI)}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	testTrust(t, der)
 	kder, _ := x509.MarshalECPrivateKey(key)
 	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
-	os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
-	os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), 0o600)
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return func(_ *Deps, cfg *Config) {
 		c := tlsconf.NewCache()
 		for _, st := range cfg.Snap.AllSettings() {
@@ -1077,8 +1158,8 @@ func TestPipelinedStartTLS(t *testing.T) {
 		ctl := h.dial()
 		greet(ctl)
 		pc := &prefixConn{Conn: ctl.c, r: ctl.r, first: []byte(c.cmd), skip: c.ok + "\r\n"}
-		tc := tls.Client(pc, &tls.Config{InsecureSkipVerify: true})
-		if err := tc.Handshake(); err != nil {
+		tc := tls.Client(pc, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI})
+		if err := tc.HandshakeContext(t.Context()); err != nil {
 			t.Errorf("%s: ClientHello pipelined behind the command: %v", c.proto, err)
 		}
 	}
@@ -1094,7 +1175,7 @@ type prefixConn struct {
 
 func (c *prefixConn) Write(b []byte) (int, error) {
 	if c.first != nil {
-		data := append(c.first, b...)
+		data := slices.Concat(c.first, b)
 		c.first = nil
 		_, err := c.Conn.Write(data)
 		return len(b), err
@@ -1305,8 +1386,9 @@ func TestCertificateWithoutUsername(t *testing.T) {
 	if rec.find("AUTH\t") != "" {
 		t.Error("auth was asked")
 	}
-	var keys []string
-	for _, p := range s.authParams() {
+	params := s.authParams()
+	keys := make([]string, 0, len(params))
+	for _, p := range params {
 		keys = append(keys, p.Key)
 	}
 	if !slices.Contains(keys, "valid-client-cert") || slices.Contains(keys, "cert_username") {
@@ -1368,11 +1450,11 @@ func TestPreLoginUsesCurrentAuth(t *testing.T) {
 // instead of a greeting.
 func TestAuthNeverAnsweringClosesClients(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	var dials atomic.Int32
 	go func() {
 		for {
@@ -1381,7 +1463,7 @@ func TestAuthNeverAnsweringClosesClients(t *testing.T) {
 				return
 			}
 			dials.Add(1)
-			c.Close()
+			_ = c.Close()
 		}
 	}()
 	h := newHarness(t, "imap", labUsers, func(d *Deps, _ *Config) { d.Auth = &authclient.Client{Path: path, Timeout: time.Second} })
@@ -1422,9 +1504,11 @@ func TestStalledPeerEndsSplice(t *testing.T) {
 		{"a client that stops reading", func(cl *client) { cl.send("b FLOOD\r\n") }},
 		{"a backend that stops reading, then the client goes", func(cl *client) {
 			cl.send("b STUCK\r\n")
-			go cl.c.Write(make([]byte, 32<<20))
+			go func() { _, _ = cl.c.Write(make([]byte, 32<<20)) }()
 			time.Sleep(300 * time.Millisecond)
-			cl.c.Close()
+			if err := cl.c.Close(); err != nil {
+				cl.t.Error(err)
+			}
 		}},
 	} {
 		h := newHarness(t, "imap", labUsers, short)
@@ -1450,7 +1534,7 @@ func TestPreLoginWriteStopsAtDeadline(t *testing.T) {
 	h := newHarness(t, "imap", labUsers, func(_ *Deps, cfg *Config) { cfg.PreLoginTimeout = time.Second })
 	cl := h.dial()
 	s := <-h.sessions
-	go cl.c.Write([]byte(strings.Repeat("a CAPABILITY\r\n", 200000)))
+	go func() { _, _ = cl.c.Write([]byte(strings.Repeat("a CAPABILITY\r\n", 200000))) }()
 	if !waitEnded(t, h, s, 5*time.Second) {
 		t.Error("a client that never reads kept the session past the 1s pre-login limit")
 	}

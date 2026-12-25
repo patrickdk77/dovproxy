@@ -27,9 +27,12 @@ import (
 	"dovproxy/internal/authclient"
 	"dovproxy/internal/backend"
 	"dovproxy/internal/cache"
+	"dovproxy/internal/cluster"
 	"dovproxy/internal/config"
+	"dovproxy/internal/doveadm"
 	"dovproxy/internal/doveconf"
 	"dovproxy/internal/frontend"
+	"dovproxy/internal/jobs"
 	"dovproxy/internal/metrics"
 	"dovproxy/internal/route"
 	"dovproxy/internal/tlsconf"
@@ -42,13 +45,19 @@ const (
 	watchInterval  = 2 * time.Second
 	authProbeCache = time.Second
 	authProbeLimit = 2 * time.Second
-	byeWait        = 5 * time.Second
 	maxRetryWait   = 60 * time.Second
 )
+
+var byeWait = 5 * time.Second
 
 type Server struct {
 	ConfigPath string
 	Log        *slog.Logger
+	// BackendAdmin runs doveadm kick and who on the backends for user moves and kicks,
+	// and Syncer copies a user's mail between backends for moves between storage
+	// pools. Each is the doveadm client when nil.
+	BackendAdmin cluster.BackendAdmin
+	Syncer       cluster.Syncer
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -83,6 +92,14 @@ type Server struct {
 	cycleMu    sync.Mutex
 	hupPending bool
 	hup        chan struct{}
+	// fulls counts the full reloads cycles ran. lastFull holds the watched files'
+	// fingerprints the newest one started from, lastErr its result and lastDump the
+	// start of its last doveconf -P -n run. dumpAt is that start while a load runs.
+	fulls    atomic.Uint64
+	lastFull string
+	lastErr  error
+	lastDump time.Time
+	dumpAt   atomic.Pointer[time.Time]
 
 	amu       sync.Mutex
 	authAt    time.Time
@@ -90,11 +107,25 @@ type Server struct {
 	adminSrv  *http.Server
 	readyOnce atomic.Bool
 
+	lmtp lmtpState
+
 	// The caches outlive reloads; a reload applies new settings to them.
-	stats     *cache.Stats
-	authCache *cache.AuthCache
-	pool      *cache.Pool
-	metrics   *metrics.Proxy
+	directHosts *frontend.DirectHosts
+	stats       *cache.Stats
+	authCache   *cache.AuthCache
+	pool        *cache.Pool
+	metrics     *metrics.Proxy
+	doveadm     *doveadm.Proxy
+
+	cluster   *cluster.Node
+	drainOnce sync.Once
+	jobs      *jobs.Scheduler
+	stopJobs  func()
+
+	// logins and doveadmInFlight count the logins and the doveadm commands in progress
+	// for each user, which a move's stop step waits for.
+	logins          route.InFlight
+	doveadmInFlight route.InFlight
 }
 
 type retry struct {
@@ -144,7 +175,6 @@ func (s *Server) Start(ctx context.Context) error {
 	s.bound = map[lnKey]*boundListener{}
 	s.sessions = map[*frontend.Session]struct{}{}
 	s.reach = map[string]reachState{}
-	s.heartbeat.Store(time.Now().UnixNano())
 	s.hup = make(chan struct{}, 1)
 	yamlFP := fileFP(s.ConfigPath)
 	cfg, err := config.Load(s.ConfigPath)
@@ -155,6 +185,7 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 	s.readyOnce.Store(true)
+	s.heartbeat.Store(time.Now().UnixNano())
 	if err := s.startAdmin(cfg.Admin.Listen); err != nil {
 		return err
 	}
@@ -175,15 +206,17 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	defer s.reloadMu.Unlock()
 	if s.pool == nil {
 		s.metrics = metrics.New()
+		s.directHosts = frontend.NewDirectHosts()
 		s.stats = &cache.Stats{}
 		s.authCache = cache.NewAuthCache(0)
 		s.authCache.Metrics = s.metrics
 		s.pool = cache.NewPool(cache.PoolConfig{}, s.Log, s.stats)
 		s.pool.Metrics = s.metrics
 		s.pool.Current = func(user string) (string, uint64, bool) {
-			b, e, err := s.router.RouteEpoch(user)
-			return b.ID, e, err == nil
+			b, e, rerr := s.localRouter().RouteEpoch(user)
+			return b.ID, e, rerr == nil
 		}
+		s.doveadm = &doveadm.Proxy{Log: s.Log, Metrics: metrics.NewDoveadm(s.metrics.Reg), Conns: s.metrics}
 		s.metrics.Reg.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: "dovproxy_auth_cache_entries",
 			Help: "Entries in the auth cache, expired ones included until a sweep."}, func() float64 { return float64(s.authCache.Len()) }),
 			readyCollector{s})
@@ -191,16 +224,17 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	start := time.Now()
 	runs := 0
 	defer func() { s.metrics.ConfigLoad(err == nil, runs, time.Since(start)) }()
-	fp := map[string]string{"yaml": yamlFP}
+	fp := map[string]string{"yaml": yamlFP, "cluster": clusterFP(cfg)}
 	users := s.users
 	if initial {
 		fp["routes"] = fileFP(cfg.Routing.File)
-		var err error
+	}
+	if initial && !cfg.ClusterSet {
 		if users, err = route.LoadFile(cfg.Routing.File); err != nil {
 			return fmt.Errorf("routing file: %w", err)
 		}
 	}
-	snap, fcfg, loaded, err := LoadDovecot(s.ctx, cfg, s.Log, nil)
+	snap, fcfg, loaded, err := LoadDovecot(s.ctx, cfg, s.Log, s.timeDumps)
 	if err != nil {
 		return err
 	}
@@ -222,22 +256,37 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	// Routing file content that is broken on its own leaves the running routes in this
 	// reload; the routing file path keeps retrying it.
 	if routes != nil {
-		next, err := route.Parse(routes)
-		if err == nil && len(next) == 0 {
-			err = errors.New("the file is empty")
+		next, rerr := route.Parse(routes)
+		if rerr == nil && len(next) == 0 {
+			rerr = errors.New("the file is empty")
 		}
-		if err == nil {
-			err = route.CheckDefault(next, backends)
+		if rerr == nil {
+			rerr = route.CheckDefault(next, backends)
 		}
-		if err != nil {
-			s.Log.Error("routing file reload failed; this reload keeps the running routes", "err", err)
+		if rerr != nil {
+			s.Log.Error("routing file reload failed; this reload keeps the running routes", "err", rerr)
 			routes = nil
 		} else {
 			users = next
 		}
 	}
-	if err := route.CheckDefault(users, backends); err != nil {
+	if err = route.CheckDefault(users, backends); err != nil {
 		return fmt.Errorf("routing file: %w", err)
+	}
+	dcfg, err := doveadmConfig(cfg, snap, doveadmRouter{s}, s.knownUsers, s.backendList(backends))
+	if err != nil {
+		return err
+	}
+	if dcfg != nil {
+		dcfg.InFlight = &s.doveadmInFlight
+	}
+	jobList, err := jobs.FromConfig(&cfg.Jobs, doveadm.NewCommands(cfg.Doveadm.ExtraMailCommands))
+	if err != nil {
+		return err
+	}
+	clusterTLS, err := s.checkCluster(cfg, initial)
+	if err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -251,7 +300,7 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 			// A login process keeps its auth connection across a reload, so the new
 			// client connects before it serves anyone; a failed dial swaps anyway.
 			dctx, cancel := context.WithTimeout(s.ctx, cfg.Dovecot.Auth.Timeout)
-			newAuth.WaitConnected(dctx)
+			_ = newAuth.WaitConnected(dctx)
 			cancel()
 		}
 	}
@@ -274,12 +323,16 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 		oldAuth.Close()
 	}
 
-	for _, id := range s.router.Set(users, backends) {
-		s.Log.Warn("routing file names a backend that is not in backend.static; its users get a temp failure", "backend", id)
+	if s.cluster != nil {
+		s.reloadCluster(old, cfg, clusterTLS)
+	} else {
+		for _, id := range s.router.Set(users, backends) {
+			s.Log.Warn("routing file names a backend that is not in backend.static; its users get a temp failure", "backend", id)
+		}
+		s.pool.FlushBefore(s.router.Gen(), cache.KillEpoch)
+		s.users = users
+		s.enforceRoutes()
 	}
-	s.pool.FlushBefore(s.router.Gen(), cache.KillEpoch)
-	s.users = users
-	s.enforceRoutes()
 	s.authCache.SetTTL(cfg.Cache.Auth.TTL)
 	s.pool.SetConfig(cache.PoolConfig{TTL: cfg.Cache.Session.TTL, MaxIdlePerUser: cfg.Cache.Session.MaxIdlePerUser,
 		MaxIdle: cfg.Cache.Session.MaxIdle, CheckoutTimeout: cfg.Cache.Session.CheckoutTimeout,
@@ -287,7 +340,7 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	s.deps.Store(&frontend.Deps{
 		Auth:        auth,
 		CurrentAuth: s.currentAuth,
-		Router:      &s.router,
+		Router:      s.sessionRouter(),
 		Dialer: &backend.Dialer{Connect: cfg.Backend.Timeout.Connect, Keepalive: backend.Keepalive{
 			Idle: cfg.Backend.Keepalive.Idle, Interval: cfg.Backend.Keepalive.Interval,
 			Count: cfg.Backend.Keepalive.Count, UserTimeout: cfg.Backend.Keepalive.UserTimeout,
@@ -303,10 +356,23 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 		Pool:           s.pool,
 		Stats:          s.stats,
 		Metrics:        s.metrics,
+		Userdb:         loginUserdb(cfg),
+		Master:         loginMaster(cfg),
+		Backends:       s.backendList(backends),
+		DirectHosts:    s.directHosts,
+		LMTP:           s.serveLMTP,
+		Logins:         &s.logins,
 	})
+	s.applyLMTP(cfg, lmtpServed(snap))
 	s.fcfg.Store(fcfg)
+	s.doveadm.SetConfig(dcfg)
+	if s.jobs != nil {
+		s.jobs.SetConfig(s.jobsConfig(cfg, jobList, dcfg))
+	}
 	s.rmu.Lock()
-	s.reachIDs = map[string]bool{}
+	if s.cluster == nil || s.reachIDs == nil {
+		s.reachIDs = map[string]bool{}
+	}
 	for _, b := range backends {
 		s.reachIDs[b.ID] = true
 	}
@@ -317,7 +383,7 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 		}
 	}
 	s.rmu.Unlock()
-	s.setListeners(snap)
+	s.setListeners(snap, doveadmListeners(cfg, snap)...)
 	s.mu.Lock()
 	if !initial {
 		fp["routes"] = s.watchFP["routes"]
@@ -338,10 +404,10 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	} else if pr.port == 0 {
 		s.Log.Info("backend probe has no plain login port, so every backend counts as unreachable", "reason", pr.why)
 	} else {
-		s.Log.Info("backend probe connects to the first login port", "port", pr.port, "reason", pr.why)
+		s.Log.Info("backend probe reads the banner on every login port", "ports", portList(pr.ports), "reason", pr.why)
 	}
 	s.Log.Info("configuration loaded", "initial", initial, "doveconf_runs", snap.Runs,
-		"listeners", len(snap.Listeners), "local_names", len(snap.LocalNames), "routes", s.router.Len(),
+		"listeners", len(snap.Listeners), "local_names", len(snap.LocalNames), "routes", s.routeCount(),
 		"backends", len(backends), "took", time.Since(start).Round(time.Millisecond).String())
 	return nil
 }
@@ -352,31 +418,59 @@ func BuildFrontendConfig(snap *doveconf.Snapshot) (*frontend.Config, error) {
 	fc := &frontend.Config{Snap: snap, TLS: map[*doveconf.Settings]*tlsconf.Built{}, SSLErr: map[*doveconf.Settings]error{},
 		SSLSet: map[*doveconf.Settings]*doveconf.Settings{}}
 	cache := tlsconf.NewCache()
-	for _, p := range snap.Protocols {
+	for _, p := range snap.FrontProtocols() {
 		base := snap.Settings(p, netip.Addr{}, netip.Addr{}, "")
-		for _, st := range snap.SettingsOf(p) {
-			tst, expErr, err := frontend.TLSAtLoad(st)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", p, err)
+		contexts := snap.SettingsOf(p)
+		canStart := handshakeCanStart(snap, p)
+		if p == lmtpProto {
+			contexts = snap.LMTPTLSContexts()
+			var err error
+			if canStart, fc.LMTPSSLDisabled, err = lmtpSSL(snap, base, cache); err != nil {
+				return nil, err
 			}
-			if expErr != nil {
-				// login-common's main reads the protocol's settings before it serves
-				// anyone and stops when they do not expand.
-				if st == base {
-					return nil, fmt.Errorf("%s: %w", p, expErr)
-				}
-				fc.SSLErr[st] = expErr
-				fc.TLS[st] = &tlsconf.Built{Settings: st, Err: expErr}
-			} else {
-				fc.SSLSet[st] = tst
-				b, err := cache.Build(tst)
+		}
+		for _, st := range contexts {
+			// lmtp reads the TLS settings of a context only for a handshake.
+			if p != lmtpProto || canStart {
+				tst, expErr, err := frontend.TLSAtLoad(st)
 				if err != nil {
-					return nil, fmt.Errorf("tls: %w", err)
+					return nil, fmt.Errorf("%s: %w", p, err)
 				}
-				b.Settings = st
-				fc.TLS[st] = b
+				if expErr != nil {
+					// login-common's main reads the protocol's settings before it
+					// serves anyone and stops when they do not expand. lmtp goes on.
+					if st == base && p != lmtpProto {
+						return nil, fmt.Errorf("%s: %w", p, expErr)
+					}
+					fc.SSLErr[st] = expErr
+					fc.TLS[st] = &tlsconf.Built{Settings: st, Err: expErr}
+				} else {
+					fc.SSLSet[st] = tst
+					b, err := cache.Build(tst)
+					if err != nil {
+						return nil, fmt.Errorf("tls: %w", err)
+					}
+					b.Settings = st
+					fc.TLS[st] = b
+				}
 			}
-			checks := [][2]string{{"login_greeting", st.LoginGreeting}, {"managesieve_implementation_string", st.ImplementationString}}
+			// The settings Dovecot's lmtp reads take its own tables.
+			if st.LMTP != nil {
+				if err := frontend.LMTPVarCheck(st); err != nil {
+					return nil, err
+				}
+			} else {
+				own := [][2]string{{"login_greeting", st.LoginGreeting}}
+				for _, e := range st.LoginTrustedNetworksRaw {
+					own = append(own, [2]string{"login_trusted_networks", e})
+				}
+				for _, c := range own {
+					if err := frontend.VarExpandCheck(c[0], c[1]); err != nil {
+						return nil, err
+					}
+				}
+			}
+			checks := [][2]string{{"managesieve_implementation_string", st.ImplementationString}}
 			for _, kv := range st.IMAPIDSend {
 				checks = append(checks, [2]string{"imap_id_send", kv[0]}, [2]string{"imap_id_send", kv[1]})
 			}
@@ -387,9 +481,6 @@ func BuildFrontendConfig(snap *doveconf.Snapshot) (*frontend.Config, error) {
 					checks = append(checks, [2]string{l.name, e})
 				}
 			}
-			for _, e := range st.LoginTrustedNetworksRaw {
-				checks = append(checks, [2]string{"login_trusted_networks", e})
-			}
 			checks = append(checks, st.LoginUnused...)
 			for _, c := range checks {
 				if err := frontend.VarExpandCheck(c[0], c[1]); err != nil {
@@ -399,20 +490,31 @@ func BuildFrontendConfig(snap *doveconf.Snapshot) (*frontend.Config, error) {
 		}
 		// client_sni_callback switches to the context of the SNI name of the same
 		// addresses whatever its ssl, so a handshake that starts on settings of the
-		// group with ssl on, named or not, reaches it.
-		if handshakeCanStart(snap, p) {
-			for _, g := range snap.NamedSettings(p) {
+		// group with ssl on, named or not, reaches it. lmtp starts the handshake on its
+		// context whatever its ssl.
+		if !canStart {
+			continue
+		}
+		if p == lmtpProto {
+			for _, st := range contexts {
 				var uns *tlsconf.Unsupported
-				if g.Named.SSL == "no" && errors.As(fc.TLS[g.Named].Err, &uns) &&
-					slices.ContainsFunc(g.Group, func(st *doveconf.Settings) bool { return st.SSL != "no" }) {
+				if errors.As(fc.TLS[st].Err, &uns) {
 					return nil, fmt.Errorf("tls: %w", uns)
 				}
+			}
+			continue
+		}
+		for _, g := range snap.NamedSettings(p) {
+			var uns *tlsconf.Unsupported
+			if g.Named.SSL == "no" && errors.As(fc.TLS[g.Named].Err, &uns) &&
+				slices.ContainsFunc(g.Group, func(st *doveconf.Settings) bool { return st.SSL != "no" }) {
+				return nil, fmt.Errorf("tls: %w", uns)
 			}
 		}
 	}
 	fc.HAProxyNets = map[string][]doveconf.Network{}
 	fc.HAProxyTimeout = map[string]time.Duration{}
-	for _, p := range snap.Protocols {
+	for _, p := range snap.FrontProtocols() {
 		if st := snap.Settings(p, netip.Addr{}, netip.Addr{}, ""); st != nil {
 			nets := st.HAProxyTrustedNetworks
 			if strings.Contains(st.HAProxyTrustedNetworksRaw, "%") {
@@ -433,7 +535,7 @@ func BuildFrontendConfig(snap *doveconf.Snapshot) (*frontend.Config, error) {
 				}
 				d, err := doveconf.ParseDuration(v)
 				if err != nil {
-					return nil, fmt.Errorf("%s: master_service settings: Failed to parse configuration: Invalid setting haproxy_timeout=%s (before expansion: %s): %v", p, v, st.HAProxyTimeoutRaw, err)
+					return nil, fmt.Errorf("%s: master_service settings: Failed to parse configuration: Invalid setting haproxy_timeout=%s (before expansion: %s): %w", p, v, st.HAProxyTimeoutRaw, err)
 				}
 				fc.HAProxyTimeout[p] = d
 			}
@@ -454,9 +556,42 @@ func handshakeCanStart(snap *doveconf.Snapshot, proto string) bool {
 	return st != nil && st.SSL != "no"
 }
 
+// lmtpSSL follows master_service_ssl_ctx_init, which each lmtp process runs before it
+// takes a connection: it reads the base ssl settings, and builds their context unless
+// ssl is no. Where either fails, lmtp logs it and offers no STARTTLS, and an ssl
+// listener still starts each handshake on the settings of its connection. lmtpSSL
+// reports whether an lmtp handshake can start and that log line.
+func lmtpSSL(snap *doveconf.Snapshot, base *doveconf.Settings, cache *tlsconf.Cache) (bool, string, error) {
+	listener := slices.ContainsFunc(snap.Listeners, func(ln doveconf.Listener) bool { return ln.Protocol == lmtpProto && ln.SSL && snap.Binds(ln) })
+	at := frontend.TLSAtLoad
+	if !listener {
+		at = frontend.TLSAtStart
+	}
+	tst, expErr, err := at(base)
+	switch {
+	case err != nil:
+		if listener || base.SSL != "no" {
+			return false, "", fmt.Errorf("lmtp: %w", err)
+		}
+		return false, "", nil
+	case expErr != nil:
+		return listener, expErr.Error() + " - disabling SSL", nil
+	case base.SSL == "no":
+		return listener, "", nil
+	}
+	b, err := cache.Build(tst)
+	if err != nil {
+		return false, "", fmt.Errorf("tls: %w", err)
+	}
+	if b.Err != nil {
+		return listener, "SSL context initialization failed, disabling SSL: " + b.Err.Error(), nil
+	}
+	return true, "", nil
+}
+
 func backendPorts(snap *doveconf.Snapshot) map[string]int {
 	ports := map[string]int{}
-	for _, p := range snap.Protocols {
+	for _, p := range snap.FrontProtocols() {
 		for _, ln := range snap.Listeners {
 			if ln.Protocol != p || ln.SSL || ln.HAProxy {
 				continue
@@ -495,21 +630,24 @@ func listenTargets(ln doveconf.Listener) ([]lnKey, error) {
 	return out, nil
 }
 
-func (s *Server) setListeners(snap *doveconf.Snapshot) {
+func (s *Server) setListeners(snap *doveconf.Snapshot, extra ...doveconf.Listener) {
 	want := map[lnKey]frontend.Listener{}
-	for _, ln := range snap.Listeners {
+	unresolved := map[[2]string]frontend.Listener{}
+	for _, ln := range append(slices.Clone(snap.Listeners), extra...) {
 		// service_create_inet_listeners skips ssl listeners when the global ssl is no.
 		if ln.SSL && snap.GlobalSSL == "no" {
 			s.Log.Warn("SSL is disabled because global ssl=no, ignoring ssl=yes for this listener", "listener", ln.Name)
 			continue
 		}
+		spec := frontend.Listener{Proto: ln.Protocol, Name: ln.Name, NameSetting: ln.NameSetting, SSL: ln.SSL, HAProxy: ln.HAProxy}
 		keys, err := listenTargets(ln)
 		if err != nil {
 			s.Log.Error("cannot resolve listen address", "listener", ln.Name, "err", err)
+			unresolved[[2]string{ln.Protocol, ln.Name}] = spec
 			continue
 		}
 		for _, k := range keys {
-			want[k] = frontend.Listener{Proto: ln.Protocol, Name: ln.Name, NameSetting: ln.NameSetting, SSL: ln.SSL, HAProxy: ln.HAProxy}
+			want[k] = spec
 		}
 	}
 	s.mu.Lock()
@@ -517,11 +655,16 @@ func (s *Server) setListeners(snap *doveconf.Snapshot) {
 	if s.stopped {
 		return
 	}
+	for k := range s.bound {
+		if spec, ok := unresolved[[2]string{k.proto, k.name}]; ok {
+			want[k] = spec
+		}
+	}
 	s.want = want
 	for k, bl := range s.bound {
 		spec, ok := want[k]
 		if !ok {
-			bl.ln.Close()
+			_ = bl.ln.Close()
 			delete(s.bound, k)
 			s.Log.Info("listener closed", "listener", k.name, "addr", k.addr)
 			continue
@@ -539,7 +682,7 @@ func (s *Server) bindMissingLocked() {
 		if _, ok := s.bound[k]; ok {
 			continue
 		}
-		ln, err := net.Listen(k.network, k.addr)
+		ln, err := (&net.ListenConfig{}).Listen(s.ctx, k.network, k.addr)
 		if err != nil {
 			// A deliberate difference: Dovecot fails to start on "::" without IPv6.
 			if host, _, _ := net.SplitHostPort(k.addr); host == "::" && errors.Is(err, syscall.EAFNOSUPPORT) {
@@ -580,6 +723,10 @@ func (s *Server) acceptLoop(bl *boundListener) {
 		}
 		delay = 0
 		spec := *bl.spec.Load()
+		if isDoveadm(spec.Proto) {
+			go s.doveadm.Serve(s.ctx, c, spec.Proto == doveadmHTTP, spec.HAProxy)
+			continue
+		}
 		go frontend.Serve(s.ctx, s.deps.Load(), s.fcfg.Load(), spec, c)
 	}
 }
@@ -661,7 +808,8 @@ func LoadDovecot(ctx context.Context, cfg *config.Config, log *slog.Logger, wrap
 			inner = wrap(inner)
 		}
 		sc := &swapCheck{inner: inner, cfg: cfg, fp: dovecotFP(cfg)}
-		loader := &doveconf.Loader{Runner: sc, Expand: frontend.MasterExpand, ConfigFile: cfg.Dovecot.Config}
+		loader := &doveconf.Loader{Runner: sc, Expand: frontend.MasterExpand, ConfigFile: cfg.Dovecot.Config, SubmissionMode: cfg.SubmissionMode(),
+			Doveadm: cfg.DoveadmSettings(), DoveadmClientOnly: !cfg.Doveadm.Proxy}
 		snap, err := loader.Load(ctx)
 		if err != nil && ctx.Err() != nil {
 			return nil, nil, Loaded{}, err
@@ -686,8 +834,9 @@ func LoadDovecot(ctx context.Context, cfg *config.Config, log *slog.Logger, wrap
 		}
 		snap.Runs++
 		if len(sc.unwatched) > 0 {
-			log.Info("a relative <file target that may be in another directory is not watched; changes to it are read at SIGHUP", "files", sc.unwatched)
+			log.Info("a relative <file target is not watched; changes to it are read at SIGHUP", "files", sc.unwatched)
 		}
+		addOwnListeners(cfg, snap)
 		cfp := certFP(snap)
 		fcfg, err := BuildFrontendConfig(snap)
 		if certFP(snap) != cfp {
@@ -697,6 +846,21 @@ func LoadDovecot(ctx context.Context, cfg *config.Config, log *slog.Logger, wrap
 		if err != nil {
 			return nil, nil, Loaded{}, err
 		}
+		// The userdb fields of a login, from the master REQUEST or a USER lookup, are
+		// the only ones auth has not checked against auth_proxy_self.
+		if cfg.Dovecot.Auth.MasterSocket != "" || cfg.Dovecot.Auth.UserdbSocket != "" {
+			self, n, err := proxySelf(ctx, sc, snap, log)
+			snap.Runs += n
+			if sc.restart(log) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, Loaded{}, err
+			}
+			fcfg.ProxySelf = self
+		}
+		fcfg.DirectTLS = frontend.NewDirectTLS(doveconf.ExecRunner{Path: cfg.Dovecot.Doveconf, Config: cfg.Dovecot.Config})
+		fcfg.Submission = frontend.NewSubmissionConfig(snap, cfg.Submission)
 		return snap, fcfg, Loaded{FP: sc.fp + "|" + sc.refsFP + "|" + cfp, Refs: sc.refs}, nil
 	}
 }
@@ -780,15 +944,26 @@ func (r *swapCheck) restart(log *slog.Logger) bool {
 func refsFP(refs []string) string {
 	h := sha256.New()
 	for _, f := range refs {
-		fmt.Fprintln(h, fileFP(f))
+		_, _ = fmt.Fprintln(h, fileFP(f))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// clusterFP covers the cluster's TLS files.
+func clusterFP(cfg *config.Config) string {
+	h := sha256.New()
+	if cfg.ClusterSet {
+		for _, f := range cfg.Cluster.TLSFiles() {
+			_, _ = fmt.Fprintln(h, fileFP(f))
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 func dovecotFP(cfg *config.Config) string {
 	h := sha256.New()
-	fmt.Fprintln(h, fileFP(cfg.Dovecot.Config))
-	fmt.Fprintln(h, fileFP(filepath.Dir(cfg.Dovecot.Config)))
+	_, _ = fmt.Fprintln(h, fileFP(cfg.Dovecot.Config))
+	_, _ = fmt.Fprintln(h, fileFP(filepath.Dir(cfg.Dovecot.Config)))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -803,7 +978,7 @@ func certFP(snap *doveconf.Snapshot) string {
 	h := sha256.New()
 	for _, f := range files {
 		if f != "" && !strings.HasPrefix(f, "inline:") {
-			fmt.Fprintln(h, fileFP(f))
+			_, _ = fmt.Fprintln(h, fileFP(f))
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -817,7 +992,7 @@ func (s *Server) enforceRoutes() {
 	}
 	s.smu.Unlock()
 	for _, sess := range sessions {
-		sess.CheckRoute(&s.router)
+		sess.CheckRoute(s.localRouter())
 	}
 }
 
@@ -826,7 +1001,7 @@ func fileFP(p string) string {
 	if err != nil {
 		return p + "|missing"
 	}
-	fi, err := os.Stat(rp)
+	fi, err := os.Stat(rp) // #nosec G703 -- a path from dovproxy.yaml, which dovproxy watches as written
 	if err != nil {
 		return rp + "|missing"
 	}
@@ -852,7 +1027,7 @@ func (s *Server) hupLoop() {
 		case <-s.ctx.Done():
 			return
 		case <-s.hup:
-			s.cycle(true, "SIGHUP")
+			_ = s.cycle(true, "SIGHUP")
 		}
 	}
 }
@@ -933,7 +1108,7 @@ func (s *Server) checkWatched() bool {
 	}
 	s.bindMissingLocked()
 	s.mu.Unlock()
-	s.cycle(false, "a watched file changed")
+	_ = s.cycle(false, "a watched file changed")
 	return true
 }
 
@@ -944,6 +1119,10 @@ func (s *Server) checkWatched() bool {
 func (s *Server) cycle(forced bool, reason string) error {
 	s.cycleMu.Lock()
 	defer s.cycleMu.Unlock()
+	return s.cycleLocked(forced, reason)
+}
+
+func (s *Server) cycleLocked(forced bool, reason string) error {
 	if forced {
 		s.hupPending = true
 	}
@@ -953,7 +1132,7 @@ func (s *Server) cycle(forced bool, reason string) error {
 	var stable []byte
 	var state string
 	pending := false
-	routesFP := fileFP(cfg.Routing.File)
+	full, routesFP := s.watched(cfg, refs)
 	if routesFP == old["routes"] {
 		s.seen = ""
 	} else {
@@ -976,14 +1155,19 @@ func (s *Server) cycle(forced bool, reason string) error {
 			stable = data
 		}
 	}
-	full := fileFP(s.ConfigPath) + "\n" + dovecotFP(cfg) + "|" + refsFP(refs) + "|" + certFP(s.fcfg.Load().Snap)
-	changed := full != old["yaml"]+"\n"+old["dovecot"]
+	changed := full != old["yaml"]+"\n"+old["dovecot"]+"|"+old["cluster"]
 	if s.hupPending || changed && s.retryDue(retryFull, full) {
 		if pending {
 			return nil
 		}
 		s.hupPending = false
+		s.dumpAt.Store(nil)
 		err := s.fullReload(reason, stable, routesFP)
+		s.lastFull, s.lastErr, s.lastDump = full+"\n"+routesFP, err, time.Time{}
+		if at := s.dumpAt.Load(); at != nil {
+			s.lastDump = *at
+		}
+		s.fulls.Add(1)
 		if err == nil {
 			return nil
 		}
@@ -992,7 +1176,7 @@ func (s *Server) cycle(forced bool, reason string) error {
 		}
 		// The routing file keeps its own path while full reloads fail.
 		if stable != nil {
-			s.routesAlone(stable, state, routesFP)
+			_ = s.routesAlone(stable, state, routesFP)
 		}
 		return err
 	}
@@ -1047,11 +1231,12 @@ func (s *Server) probeLoop() {
 }
 
 // backendProbe is how probeBackends checks a backend: with PING to Dovecot's health-check
-// service, or with a connect to the first login port for the reason why gives.
+// service, or, for the reason why gives, by reading the banner on every login port.
 type backendProbe struct {
-	port int
-	ping bool
-	why  string
+	port  int
+	ping  bool
+	ports map[string]int
+	why   string
 }
 
 func probeOf(fc *frontend.Config) backendProbe {
@@ -1068,12 +1253,16 @@ func probeOf(fc *frontend.Config) backendProbe {
 			return backendProbe{port: ln.Port, ping: true}
 		}
 	}
+	pr := backendProbe{why: why, ports: map[string]int{}}
 	for _, p := range doveconf.ProtocolOrder {
 		if fc.BackendPorts[p] != 0 {
-			return backendProbe{port: fc.BackendPorts[p], why: why}
+			pr.ports[p] = fc.BackendPorts[p]
+			if pr.port == 0 {
+				pr.port = fc.BackendPorts[p]
+			}
 		}
 	}
-	return backendProbe{why: why}
+	return pr
 }
 
 // healthPing counts the backend reachable when the health-check script answers PING
@@ -1084,11 +1273,11 @@ func healthPing(addr string, timeout time.Duration) bool {
 	if err != nil {
 		return false
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if c.SetDeadline(deadline) != nil {
 		return false
 	}
-	if _, err := io.WriteString(c, "PING\n"); err != nil {
+	if _, err = io.WriteString(c, "PING\n"); err != nil {
 		return false
 	}
 	line, err := bufio.NewReaderSize(c, 16).ReadSlice('\n')
@@ -1098,33 +1287,45 @@ func healthPing(addr string, timeout time.Duration) bool {
 func (s *Server) probeBackends(cfg *config.Config) {
 	pr := probeOf(s.fcfg.Load())
 	timeout := min(cfg.Backend.Timeout.Connect, cfg.Backend.Probe.Interval)
+	targets := s.probeTargets(cfg)
 	var wg sync.WaitGroup
-	for _, b := range cfg.Backend.Static {
+	var mu sync.Mutex
+	results := map[string]bool{}
+	for id, address := range targets {
 		s.rmu.Lock()
-		st := s.reach[b.ID]
+		st := s.reach[id]
 		s.rmu.Unlock()
 		if st.ok && time.Since(st.at) < cfg.Backend.Probe.Interval {
+			mu.Lock()
+			results[id] = true
+			mu.Unlock()
 			continue
 		}
 		wg.Add(1)
-		go func(b config.StaticBackend) {
+		go func(id, address string) {
 			defer wg.Done()
 			ok := false
 			if pr.port != 0 {
-				addr := net.JoinHostPort(b.Address, strconv.Itoa(pr.port))
 				start := time.Now()
 				if pr.ping {
-					ok = healthPing(addr, timeout)
-				} else if c, err := net.DialTimeout("tcp", addr, timeout); err == nil {
-					c.Close()
-					ok = true
+					ok = healthPing(net.JoinHostPort(address, strconv.Itoa(pr.port)), timeout)
+				} else {
+					ok = bannerProbe(address, pr.ports, timeout)
 				}
-				s.metrics.BackendProbe(b.ID, ok, time.Since(start))
+				s.metrics.BackendProbe(id, ok, time.Since(start))
 			}
-			s.setReach(b.ID, ok)
-		}(b)
+			mu.Lock()
+			results[id] = ok
+			mu.Unlock()
+			s.setReach(id, ok)
+		}(id, address)
 	}
 	wg.Wait()
+	if s.cluster != nil {
+		ctx, cancel := context.WithTimeout(s.ctx, cfg.Backend.Probe.Interval)
+		s.cluster.ReportProbes(ctx, results)
+		cancel()
+	}
 }
 
 func (s *Server) heartbeatLoop() {
@@ -1137,10 +1338,11 @@ func (s *Server) heartbeatLoop() {
 		case <-t.C:
 		}
 		s.mu.Lock()
+		now := time.Now()
 		s.mu.Unlock()
 		s.smu.Lock()
+		s.heartbeat.Store(now.UnixNano())
 		s.smu.Unlock()
-		s.heartbeat.Store(time.Now().UnixNano())
 	}
 }
 
@@ -1180,16 +1382,8 @@ func (s *Server) readyChecks(ctx context.Context) []readyCheck {
 		checks[2].why = append(checks[2].why, "no client listeners configured")
 	}
 	s.mu.Unlock()
-	s.rmu.Lock()
-	anyUp := false
-	for _, st := range s.reach {
-		anyUp = anyUp || st.ok
-	}
-	s.rmu.Unlock()
-	if !anyUp {
-		checks[3].why = []string{"no backend is reachable"}
-	}
-	return checks
+	checks[3].why = s.backendsReady()
+	return slices.Concat(checks, s.leaseCheck())
 }
 
 var readyDesc = prometheus.NewDesc("dovproxy_ready", "1 when the readiness check passes, 0 when it fails, by check.", []string{"check"}, nil)
@@ -1234,7 +1428,7 @@ func (s *Server) startAdmin(addr string) error {
 			http.Error(w, fmt.Sprintf("event loop stalled for %s\n", age.Round(time.Second)), http.StatusServiceUnavailable)
 			return
 		}
-		fmt.Fprintln(w, "ok")
+		_, _ = fmt.Fprintln(w, "ok")
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
 		why := s.Ready(r.Context())
@@ -1242,23 +1436,35 @@ func (s *Server) startAdmin(addr string) error {
 			http.Error(w, "not ready\n"+strings.Join(why, "\n")+"\n", http.StatusServiceUnavailable)
 			return
 		}
-		fmt.Fprintln(w, "ready")
+		_, _ = fmt.Fprintln(w, "ready")
 	})
 	mux.Handle("/metrics", promhttp.HandlerFor(s.metrics.Reg, promhttp.HandlerOpts{}))
-	ln, err := net.Listen("tcp", addr)
+	mux.Handle("/api/", s.adminAPI())
+	ln, err := (&net.ListenConfig{}).Listen(s.ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("admin.listen: %w", err)
 	}
-	s.adminSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go s.adminSrv.Serve(ln)
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	s.adminSrv = srv
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.Log.Error("admin listener failed", "err", err)
+		}
+	}()
 	s.Log.Info("admin listening", "addr", ln.Addr().String())
 	return nil
 }
 
-func (s *Server) Drain() {
+// Drain runs once; a second call waits for the first to finish.
+func (s *Server) Drain() { s.drainOnce.Do(s.drain) }
+
+func (s *Server) drain() {
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
+	if s.cluster != nil {
+		s.cluster.HandOff()
+	}
 	s.draining.Store(true)
 	if s.pool != nil {
 		s.pool.Close()
@@ -1268,7 +1474,7 @@ func (s *Server) Drain() {
 	s.mu.Lock()
 	s.stopped = true
 	for k, bl := range s.bound {
-		bl.ln.Close()
+		_ = bl.ln.Close()
 		delete(s.bound, k)
 	}
 	s.mu.Unlock()
@@ -1292,16 +1498,34 @@ func (s *Server) Drain() {
 		go sess.Bye()
 	}
 	end := time.Now().Add(byeWait)
-	for time.Now().Before(end) && s.SessionCount() > 0 {
+	for s.SessionCount() > 0 {
+		if now := time.Now(); !now.Before(end) && !s.heldAfter(now) {
+			break
+		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	s.metrics.DrainOpenSessions(s.loggedInCount())
 	s.Log.Info("drained", "sessions_left", s.SessionCount())
 }
 
+// heldAfter reports an LMTP session that owes the client its replies past now.
+func (s *Server) heldAfter(now time.Time) bool {
+	s.smu.Lock()
+	defer s.smu.Unlock()
+	for sess := range s.sessions {
+		if sess.HeldUntil().After(now) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) Close() {
 	if s.adminSrv != nil {
-		s.adminSrv.Close()
+		_ = s.adminSrv.Close()
+	}
+	if s.doveadm != nil {
+		s.doveadm.Close()
 	}
 	if s.pool != nil {
 		s.pool.Close()
@@ -1311,6 +1535,12 @@ func (s *Server) Close() {
 	s.mu.Unlock()
 	if auth != nil {
 		auth.Close()
+	}
+	if s.stopJobs != nil {
+		s.stopJobs()
+	}
+	if s.cluster != nil {
+		s.cluster.Close()
 	}
 	s.cancel()
 }
@@ -1329,7 +1559,7 @@ func (s *Server) LogStats() {
 			}
 		}
 	}
-	kills := []string{}
+	kills := make([]string, 0, len(st.Kills))
 	for k, v := range st.Kills {
 		kills = append(kills, fmt.Sprintf("%s=%d", k, v))
 	}

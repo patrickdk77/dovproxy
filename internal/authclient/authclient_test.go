@@ -30,12 +30,12 @@ type fakeServer struct {
 func newFake(t *testing.T, script func(r *bufio.Reader, c net.Conn, lines chan<- string)) *fakeServer {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := &fakeServer{t: t, path: path, ln: ln, lines: make(chan string, 100), conns: make(chan net.Conn, 10)}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -44,7 +44,7 @@ func newFake(t *testing.T, script func(r *bufio.Reader, c net.Conn, lines chan<-
 			}
 			f.conns <- c
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
 				for i := 0; i < 2; i++ {
 					l, err := r.ReadString('\n')
@@ -53,7 +53,10 @@ func newFake(t *testing.T, script func(r *bufio.Reader, c net.Conn, lines chan<-
 					}
 					f.lines <- strings.TrimSuffix(l, "\n")
 				}
-				c.Write([]byte(handshake))
+				if _, err := c.Write([]byte(handshake)); err != nil {
+					t.Error(err)
+					return
+				}
 				script(r, c, f.lines)
 			}()
 		}
@@ -98,19 +101,21 @@ func TestHandshake(t *testing.T) {
 
 func TestBadServerVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		c.Write([]byte("VERSION\t2\t0\nDONE\n"))
+		if _, err := c.Write([]byte("VERSION\t2\t0\nDONE\n")); err != nil {
+			t.Error(err)
+		}
 		time.Sleep(time.Second)
-		c.Close()
+		_ = c.Close()
 	}()
 	c := &Client{Path: path, Timeout: 2 * time.Second}
 	if _, err := c.Probe(context.Background()); err == nil {
@@ -123,11 +128,17 @@ func TestAuthExchangeWithChannelBinding(t *testing.T) {
 		l, _ := r.ReadString('\n')
 		lines <- strings.TrimSuffix(l, "\n")
 		id := strings.Split(l, "\t")[1]
-		c.Write([]byte("CONT\t" + id + "\tc2VydmVyLWZpcnN0\tchannel_binding=tls-exporter\n"))
+		if _, err := c.Write([]byte("CONT\t" + id + "\tc2VydmVyLWZpcnN0\tchannel_binding=tls-exporter\n")); err != nil {
+			t.Error(err)
+			return
+		}
 		l, _ = r.ReadString('\n')
 		lines <- strings.TrimSuffix(l, "\n")
-		c.Write([]byte("OK\t" + id + "\tuser=scram@example.com\toriginal_user=Scram@Example.COM\n"))
-		r.ReadString('\n')
+		if _, err := c.Write([]byte("OK\t" + id + "\tuser=scram@example.com\toriginal_user=Scram@Example.COM\n")); err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = r.ReadString('\n')
 	})
 	c := &Client{Path: f.path, Timeout: 5 * time.Second}
 	ir := "cD10bHMtZXhwb3J0ZXIsLG49c2NyYW0="
@@ -178,9 +189,15 @@ func TestFailFieldsAndNoInitialResponse(t *testing.T) {
 			}
 			switch f[2] {
 			case "PLAIN":
-				c.Write([]byte("FAIL\t" + f[1] + "\tuser=alice@example.com\tcode=temp_fail\treason=line1\x01nline2\n"))
+				if _, err := c.Write([]byte("FAIL\t" + f[1] + "\tuser=alice@example.com\tcode=temp_fail\treason=line1\x01nline2\n")); err != nil {
+					t.Error(err)
+					return
+				}
 			case "LOGIN":
-				c.Write([]byte("OK\t" + f[1] + "\tuser=nologin@example.com\tnologin=yes\treason=Mailbox moved, use the new server\n"))
+				if _, err := c.Write([]byte("OK\t" + f[1] + "\tuser=nologin@example.com\tnologin=yes\treason=Mailbox moved, use the new server\n")); err != nil {
+					t.Error(err)
+					return
+				}
 			}
 		}
 	})
@@ -227,12 +244,17 @@ func TestServerGoneFailsRequestAndRedials(t *testing.T) {
 		}
 		lines <- strings.TrimSuffix(l, "\n")
 		if strings.Contains(l, "close-me") {
-			c.Close()
+			if err := c.Close(); err != nil {
+				t.Error(err)
+			}
 			return
 		}
 		id := strings.Split(l, "\t")[1]
-		c.Write([]byte("OK\t" + id + "\tuser=bob@example.com\n"))
-		r.ReadString('\n')
+		if _, err := c.Write([]byte("OK\t" + id + "\tuser=bob@example.com\n")); err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = r.ReadString('\n')
 	})
 	c := &Client{Path: f.path, Timeout: 5 * time.Second}
 	_, _, err := c.Start(context.Background(), "PLAIN", []Param{Flag("close-me")}, nil)
@@ -302,26 +324,26 @@ func TestEscape(t *testing.T) {
 // A caller waits for a dial in progress with its own context.
 func TestDialInProgressHonorsCallerContext(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	accepted := make(chan net.Conn, 4)
 	go func() {
 		for {
-			c, err := ln.Accept()
-			if err != nil {
+			c, aerr := ln.Accept()
+			if aerr != nil {
 				return
 			}
 			accepted <- c
 		}
 	}()
 	c := &Client{Path: path, Timeout: 3 * time.Second}
-	go c.Mechs(context.Background())
+	go func() { _, _ = c.Mechs(context.Background()) }()
 	select {
 	case cn := <-accepted:
-		defer cn.Close()
+		defer func() { _ = cn.Close() }()
 	case <-time.After(5 * time.Second):
 		t.Fatal("no dial")
 	}
@@ -350,9 +372,15 @@ func TestRepliesOutOfOrder(t *testing.T) {
 				ids = append(ids, f[1])
 			}
 		}
-		c.Write([]byte("OK\t" + ids[1] + "\tuser=second@example.com\n"))
-		c.Write([]byte("OK\t" + ids[0] + "\tuser=first@example.com\n"))
-		r.ReadString('\n')
+		if _, err := c.Write([]byte("OK\t" + ids[1] + "\tuser=second@example.com\n")); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := c.Write([]byte("OK\t" + ids[0] + "\tuser=first@example.com\n")); err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = r.ReadString('\n')
 	})
 	c := &Client{Path: f.path, Timeout: 5 * time.Second}
 	type res struct {
@@ -390,7 +418,7 @@ func TestRepliesOutOfOrder(t *testing.T) {
 
 func TestClosedClientNeverDials(t *testing.T) {
 	f := newFake(t, func(r *bufio.Reader, c net.Conn, lines chan<- string) {
-		r.ReadString('\n')
+		_, _ = r.ReadString('\n')
 	})
 	c := &Client{Path: f.path, Timeout: 2 * time.Second}
 	if _, err := c.Mechs(context.Background()); err != nil {

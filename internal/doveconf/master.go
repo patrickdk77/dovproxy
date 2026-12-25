@@ -21,7 +21,7 @@ func (l *Loader) masterValue(setting, v string) (string, error) {
 		if np := (*NotPorted)(nil); errors.As(err, &np) {
 			return "", err
 		}
-		return "", fmt.Errorf("master settings: Failed to parse configuration: Failed to expand %s setting variables: %v", setting, err)
+		return "", fmt.Errorf("master settings: Failed to parse configuration: Failed to expand %s setting variables: %w", setting, err)
 	}
 	return x, nil
 }

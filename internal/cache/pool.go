@@ -102,6 +102,8 @@ type Conn struct {
 	ID      string
 	User    string
 	Backend string
+	// Address is the backend address the connection was made to, set before it parks.
+	Address string
 	Epoch   uint64
 	Reply   string
 	Source  Source
@@ -123,6 +125,7 @@ type Conn struct {
 	tag           string
 	tags          int
 	parkedAt      time.Time
+	parkedFor     time.Duration
 	probeAt       time.Time
 	probeInterval time.Duration
 	probeTimeout  time.Duration
@@ -152,7 +155,7 @@ func (c *Conn) Attach(reply string, src Source, nc net.Conn, r *bufio.Reader) {
 // Close closes a connection that leaves the session cache without parking.
 func (c *Conn) Close() {
 	if c.nc != nil {
-		c.nc.Close()
+		_ = c.nc.Close()
 	}
 	c.pool.endParking(c)
 }
@@ -209,17 +212,17 @@ func (p *Pool) Park(c *Conn, selected bool) bool {
 	switch {
 	case closed:
 		p.endParking(c)
-		c.nc.Close()
+		_ = c.nc.Close()
 		p.Metrics.Park(c.Backend, "other")
 		return false
 	case !cfg.On():
 		p.endParking(c)
-		c.nc.Close()
+		_ = c.nc.Close()
 		p.Metrics.Park(c.Backend, "other")
 		return false
 	case flushed != "":
 		p.endParking(c)
-		c.nc.Close()
+		_ = c.nc.Close()
 		p.Stats.kill(flushed)
 		p.Metrics.Kill(c.Backend, flushed)
 		p.Metrics.Park(c.Backend, "other")
@@ -227,7 +230,7 @@ func (p *Pool) Park(c *Conn, selected bool) bool {
 		return false
 	case time.Since(c.Created) >= cfg.TTL:
 		p.endParking(c)
-		c.nc.Close()
+		_ = c.nc.Close()
 		p.Stats.kill(KillTTL)
 		p.Metrics.Kill(c.Backend, KillTTL)
 		p.Metrics.Park(c.Backend, "other")
@@ -236,7 +239,7 @@ func (p *Pool) Park(c *Conn, selected bool) bool {
 	}
 	if err := c.reset(selected, cfg.ProbeTimeout); err != nil {
 		p.endParking(c)
-		c.nc.Close()
+		_ = c.nc.Close()
 		p.Stats.kill(KillPark)
 		p.Metrics.Kill(c.Backend, KillPark)
 		result := "reset_failed"
@@ -262,9 +265,15 @@ func (p *Pool) endParking(c *Conn) {
 }
 
 // reset runs UNSELECT if needed and IDLE, and waits for "+ idling".
-func (c *Conn) reset(selected bool, timeout time.Duration) error {
-	c.nc.SetDeadline(time.Now().Add(timeout))
-	defer c.nc.SetDeadline(time.Time{})
+func (c *Conn) reset(selected bool, timeout time.Duration) (rerr error) {
+	if err := c.nc.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	defer func() {
+		if err := c.nc.SetDeadline(time.Time{}); rerr == nil {
+			rerr = err
+		}
+	}()
 	if selected {
 		tag := c.nextTag()
 		if _, err := io.WriteString(c.nc, tag+" UNSELECT\r\n"); err != nil {
@@ -289,7 +298,9 @@ func (c *Conn) reset(selected bool, timeout time.Duration) error {
 		}
 	}
 	tag := c.nextTag()
-	c.nc.SetDeadline(time.Now().Add(timeout))
+	if err := c.nc.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return err
+	}
 	if _, err := io.WriteString(c.nc, tag+" IDLE\r\n"); err != nil {
 		return err
 	}
@@ -426,27 +437,27 @@ func (p *Pool) forget(c *Conn) {
 }
 
 // LoginReply is the backend login reply of the newest connection parked for user, the
-// exact user auth named, on backend at epoch from src, which a login replies with when
-// it holds the backend pick.
-func (p *Pool) LoginReply(user, backend string, epoch uint64, src Source) (string, bool) {
+// exact user auth named, on backend at address addr and epoch from src, which a login
+// replies with when it holds the backend pick.
+func (p *Pool) LoginReply(user, backend, addr string, epoch uint64, src Source) (string, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	list := p.users[user]
 	for i := len(list) - 1; i >= 0; i-- {
-		if c := list[i]; c.Backend == backend && c.Epoch == epoch && c.Source == src {
+		if c := list[i]; c.Backend == backend && c.Address == addr && c.Epoch == epoch && c.Source == src {
 			return c.Reply, true
 		}
 	}
 	return "", false
 }
 
-// EnableMismatch reports an idle connection parked for user on backend at epoch from src
-// with login reply reply that only its ENABLE set keeps from Take.
-func (p *Pool) EnableMismatch(user, backend string, epoch uint64, key, reply string, src Source) bool {
+// EnableMismatch reports an idle connection parked for user on backend at address addr
+// and epoch from src with login reply reply that only its ENABLE set keeps from Take.
+func (p *Pool) EnableMismatch(user, backend, addr string, epoch uint64, key, reply string, src Source) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, c := range p.users[user] {
-		if c.Backend == backend && c.Epoch == epoch && c.EnableKey != key && c.Reply == reply && c.Source == src {
+		if c.Backend == backend && c.Address == addr && c.Epoch == epoch && c.EnableKey != key && c.Reply == reply && c.Source == src {
 			return true
 		}
 	}
@@ -454,15 +465,16 @@ func (p *Pool) EnableMismatch(user, backend string, epoch uint64, key, reply str
 }
 
 // Take removes and returns the newest idle connection parked for user, the exact user
-// auth named, on backend at epoch from src with ENABLE set key and login reply reply,
-// or nil, and adds originalUser to its OriginalUsers. The caller must Checkout it.
-func (p *Pool) Take(user, originalUser, backend string, epoch uint64, key, reply string, src Source) *Conn {
+// auth named, on backend at address addr and epoch from src with ENABLE set key and
+// login reply reply, or nil, and adds originalUser to its OriginalUsers. The caller must
+// Checkout it.
+func (p *Pool) Take(user, originalUser, backend, addr string, epoch uint64, key, reply string, src Source) *Conn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	list := p.users[user]
 	for i := len(list) - 1; i >= 0; i-- {
 		c := list[i]
-		if c.Backend != backend || c.Epoch != epoch || c.EnableKey != key || c.Reply != reply || c.Source != src {
+		if c.Backend != backend || c.Address != addr || c.Epoch != epoch || c.EnableKey != key || c.Reply != reply || c.Source != src {
 			continue
 		}
 		c.mu.Lock()
@@ -500,8 +512,12 @@ func (c *Conn) Checkout(timeout time.Duration) error {
 		return errTimeout
 	}
 	start := time.Now()
+	c.parkedFor = start.Sub(parkedAt)
 	end := start.Add(timeout)
-	c.nc.SetWriteDeadline(end)
+	if err := c.nc.SetWriteDeadline(end); err != nil {
+		c.die(KillCheckout)
+		return err
+	}
 	if _, err := io.WriteString(c.nc, "DONE\r\n"); err != nil {
 		c.die(KillCheckout)
 		return err
@@ -521,10 +537,15 @@ func (c *Conn) Checkout(timeout time.Duration) error {
 	}
 	m.Probe(c.Backend, "checkout", time.Since(start))
 	<-exited
-	c.nc.SetDeadline(time.Time{})
-	m.Reused(c.Backend, start.Sub(parkedAt))
+	if err := c.nc.SetDeadline(time.Time{}); err != nil {
+		c.die(KillCheckout)
+		return err
+	}
 	return nil
 }
+
+// ParkedFor is how long the connection sat parked before its last checkout began.
+func (c *Conn) ParkedFor() time.Duration { return c.parkedFor }
 
 func (c *Conn) stopTimersLocked() {
 	if c.timer != nil {
@@ -550,7 +571,10 @@ func (c *Conn) probe() {
 	timeout := c.probeTimeout
 	c.probeAt = time.Now()
 	c.mu.Unlock()
-	c.nc.SetWriteDeadline(time.Now().Add(timeout))
+	if err := c.nc.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		c.die(KillProbe)
+		return
+	}
 	if _, err := io.WriteString(c.nc, "DONE\r\n"); err != nil {
 		c.die(KillProbe)
 		return
@@ -605,7 +629,10 @@ func (c *Conn) handle(line string) bool {
 		c.mu.Unlock()
 		m := c.pool.Metrics
 		m.Probe(c.Backend, "periodic", took)
-		c.nc.SetWriteDeadline(time.Now().Add(timeout))
+		if err := c.nc.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			c.die(KillProbe)
+			return true
+		}
 		if _, err := io.WriteString(c.nc, next+" IDLE\r\n"); err != nil {
 			c.die(KillProbe)
 			return true
@@ -663,7 +690,7 @@ func (c *Conn) kill(reason string, from ...connState) {
 	c.stopTimersLocked()
 	got, p := c.got, c.pool
 	c.mu.Unlock()
-	c.nc.Close()
+	_ = c.nc.Close()
 	if got != nil {
 		select {
 		case got <- deadError{reason}:

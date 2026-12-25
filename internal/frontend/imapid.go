@@ -27,39 +27,39 @@ type forwarded struct {
 // set follows the handlers in imap-login-cmd-id.c: false for a bad value.
 func (f *forwarded) set(key, value string) bool {
 	switch key {
-	case "x-originating-ip":
+	case idOriginatingIP:
 		ip, err := parseIP(value)
 		f.ip, f.reload = ip, true
 		return err == nil
-	case "x-originating-port":
+	case idOriginatingPort:
 		p, ok := parsePort(value)
 		f.port, f.reload = p, true
 		return ok
-	case "x-connected-ip":
+	case idConnectedIP:
 		ip, err := parseIP(value)
 		f.local, f.reload = ip, true
 		return err == nil
-	case "x-connected-port":
+	case idConnectedPort:
 		p, ok := parsePort(value)
 		f.localPort, f.reload = p, true
 		return ok
-	case "x-connected-name":
+	case idConnectedName:
 		if !proxyproto.ValidDNSName(value) {
 			return false
 		}
 		f.localName, f.reload = value, true
-	case "x-proxy-ttl":
+	case idProxyTTL:
 		n, err := strconv.ParseUint(value, 10, 32)
 		if err != nil || strings.Trim(value, "0123456789") != "" || n == 0 {
 			return false
 		}
 		f.ttl = n
-	case "x-session-id", "x-session-ext-id":
-		if value == "" || len(value) > 64 {
+	case idSessionID, idSessionExtID:
+		if value == "" || len(value) > 64 || strings.ContainsAny(value, "\r\n") {
 			return false
 		}
 		f.session = value
-	case "x-client-transport":
+	case idClientTransport:
 		f.transportSet, f.transportTLS = true, strings.HasPrefix(value, "TLS")
 	}
 	return true
@@ -167,7 +167,7 @@ func (s *Session) imapID(st *imapState) bool {
 		if p.err != nil {
 			st.skip = true
 			if p.err.kind == parseLiteralTooBig {
-				s.write("* BYE " + p.err.msg + "\r\n")
+				_ = s.write("* BYE " + p.err.msg + "\r\n")
 				return true
 			}
 			return s.write(st.tag+" BAD "+p.err.msg+"\r\n") != nil
@@ -235,8 +235,8 @@ func (s *Session) imapID(st *imapState) bool {
 						fwd.multiplex = true
 					}
 				}
-			case lk == "x-originating-ip", lk == "x-originating-port", lk == "x-connected-ip", lk == "x-connected-port",
-				lk == "x-connected-name", lk == "x-proxy-ttl", lk == "x-session-id", lk == "x-session-ext-id", lk == "x-client-transport":
+			case lk == idOriginatingIP, lk == idOriginatingPort, lk == idConnectedIP, lk == idConnectedPort,
+				lk == idConnectedName, lk == idProxyTTL, lk == idSessionID, lk == idSessionExtID, lk == idClientTransport:
 				if s.trusted && !fwd.set(lk, a.s) {
 					bad = true
 				}
@@ -271,7 +271,7 @@ func (s *Session) imapID(st *imapState) bool {
 		}
 		msg = "Trusted ID completed."
 		if !s.applyForwarded(fwd) {
-			s.write(st.tag + " NO [SERVERBUG] Failed to reload configuration\r\n")
+			_ = s.write(st.tag + " NO [SERVERBUG] Failed to reload configuration\r\n")
 			return true
 		}
 	}
@@ -281,8 +281,8 @@ func (s *Session) imapID(st *imapState) bool {
 // isIDParam is imap_id_param_handler_find: the keys imap-login handles itself.
 func isIDParam(lk string) bool {
 	switch lk {
-	case "x-originating-ip", "x-originating-port", "x-connected-ip", "x-connected-port", "x-connected-name",
-		"x-proxy-ttl", "x-session-id", "x-session-ext-id", "x-client-transport", "x-multiplex":
+	case idOriginatingIP, idOriginatingPort, idConnectedIP, idConnectedPort, idConnectedName,
+		idProxyTTL, idSessionID, idSessionExtID, idClientTransport, "x-multiplex":
 		return true
 	}
 	return strings.HasPrefix(lk, "x-forward-")
@@ -291,7 +291,7 @@ func isIDParam(lk string) bool {
 // retainID adds a pair to client_id while it stays under LOGIN_MAX_CLIENT_ID_LEN.
 func (s *Session) retainID(key string, a arg) {
 	kvlen := len(key) + 2 + 1 + 3 + 2
-	val := "NIL"
+	val := kwNIL
 	if a.kind != argNil {
 		kvlen = len(key) + 2 + 1 + len(a.s) + 2
 		val = imapQuoted(a.s)
@@ -310,7 +310,7 @@ func (s *Session) retainID(key string, a arg) {
 // idReply follows imap_id_reply_generate.
 func idReply(kv [][2]string) string {
 	if len(kv) == 0 {
-		return "NIL"
+		return kwNIL
 	}
 	var sb strings.Builder
 	sb.WriteByte('(')

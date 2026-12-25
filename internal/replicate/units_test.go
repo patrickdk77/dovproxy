@@ -20,7 +20,10 @@ import (
 
 func sl(active string, kv ...string) *SieveList {
 	l := &SieveList{Scripts: map[string]string{}, Active: active}
-	for i := 0; i < len(kv); i += 2 {
+	if len(kv)%2 != 0 {
+		panic("sl takes script names and hashes in pairs")
+	}
+	for i := 0; i+1 < len(kv); i += 2 {
 		l.Scripts[kv[i]] = kv[i+1]
 	}
 	return l
@@ -145,13 +148,17 @@ func TestEntryDebounce(t *testing.T) {
 
 func writeLines(t *testing.T, path string, lines ...string) {
 	t.Helper()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
 	for _, l := range lines {
-		io.WriteString(f, l)
+		if _, err = io.WriteString(f, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -160,9 +167,9 @@ func ev(u string) string { return fmt.Sprintf(`{"event":"x","fields":{"user":%q}
 func TestReadLines(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "e")
 	writeLines(t, p, ev("a"), "not json\n", `{"event":"x","fields":{}}`+"\n", ev("b"), `{"event":"x","fields":{"user":"half`)
-	f, _ := os.Open(p)
-	defer f.Close()
-	c, err := readLines(f, 0)
+	f, _ := os.Open(filepath.Clean(p))
+	defer func() { _ = f.Close() }()
+	c, err := readLines(f, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,25 +182,25 @@ func TestReadLines(t *testing.T) {
 	}
 	// The writer finishes the line.
 	writeLines(t, p, `"}}`+"\n")
-	c, _ = readLines(f, c.end)
+	c, _ = readLines(f, c.end, "")
 	if !slices.Equal(users(c), []string{"half"}) {
 		t.Fatalf("finished line: %v", users(c))
 	}
 	// A line longer than the buffer is skipped whole.
 	writeLines(t, p, strings.Repeat("x", readChunk+10)+"\n", ev("after"))
 	off := c.end
-	c, _ = readLines(f, off)
+	c, _ = readLines(f, off, "")
 	if c.skipped != 1 || len(c.events) != 0 {
 		t.Fatalf("long line: %+v", c)
 	}
-	c, _ = readLines(f, c.end)
+	c, _ = readLines(f, c.end, "")
 	if !slices.Equal(users(c), []string{"after"}) {
 		t.Fatalf("after the long line: %v", users(c))
 	}
 }
 
 func users(c chunk) []string {
-	var u []string
+	u := make([]string, 0, len(c.events))
 	for _, e := range c.events {
 		u = append(u, e.user)
 	}
@@ -208,7 +215,7 @@ func TestOpenEventsMatchesByInode(t *testing.T) {
 	d, i := fileID(fi)
 	saved := []fileRec{{Name: base, Dev: d, Ino: i, Offset: int64(len(ev("a")))}}
 	// The rename happened, its commit did not.
-	os.Rename(base, base+".4")
+	mustRename(t, base, base+".4")
 	writeLines(t, base, ev("c"))
 	writeLines(t, base+".2", ev("old"))
 	files, seq, notes, err := openEvents(base, saved)
@@ -232,7 +239,7 @@ func TestOpenEventsMatchesByInode(t *testing.T) {
 	if !files[1].reopened {
 		t.Error("reopen asked for with base present")
 	}
-	os.Remove(base)
+	mustRemove(t, base)
 	closeAll(files)
 	files, _, _, _ = openEvents(base, saved)
 	defer closeAll(files)
@@ -260,16 +267,16 @@ func TestOpenEventsTruncatedAndGone(t *testing.T) {
 func TestHeldOpen(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "replicate.jsonl.3")
-	os.WriteFile(p, []byte("x\n"), 0o600)
+	mustWriteFile(t, p, []byte("x\n"))
 	other := filepath.Join(dir, "other")
-	os.WriteFile(other, []byte("x\n"), 0o600)
+	mustWriteFile(t, other, []byte("x\n"))
 	fi, _ := os.Stat(p)
 	d, i := fileID(fi)
 	// A process table with this process, which holds the file, and one that
 	// holds another file.
 	proc := filepath.Join(dir, "proc")
 	link := func(pid, fd, target string) {
-		os.MkdirAll(filepath.Join(proc, pid, "fd"), 0o700)
+		mustMkdirAll(t, filepath.Join(proc, pid, "fd"))
 		if err := os.Symlink(target, filepath.Join(proc, pid, "fd", fd)); err != nil {
 			t.Fatal(err)
 		}
@@ -277,7 +284,7 @@ func TestHeldOpen(t *testing.T) {
 	link(fmt.Sprint(os.Getpid()), "5", p)
 	link("100", "3", other)
 	link("100", "4", "socket:[1234]")
-	os.MkdirAll(filepath.Join(proc, "self"), 0o700)
+	mustMkdirAll(t, filepath.Join(proc, "self"))
 	if held, err := heldOpen(proc, p, d, i); err != nil || held {
 		t.Fatalf("own descriptor or another file counted: %v %v", held, err)
 	}
@@ -285,21 +292,26 @@ func TestHeldOpen(t *testing.T) {
 	if held, err := heldOpen(proc, p, d, i); err != nil || !held {
 		t.Fatalf("holder not seen: %v %v", held, err)
 	}
-	os.RemoveAll(filepath.Join(proc, "200"))
+	mustRemoveAll(t, filepath.Join(proc, "200"))
 	// A file with the same name and another inode is not the rotated file.
-	os.MkdirAll(filepath.Join(dir, "elsewhere"), 0o700)
+	mustMkdirAll(t, filepath.Join(dir, "elsewhere"))
 	same := filepath.Join(dir, "elsewhere", "replicate.jsonl.3")
-	os.WriteFile(same, []byte("y\n"), 0o600)
+	mustWriteFile(t, same, []byte("y\n"))
 	link("300", "9", same)
 	if held, err := heldOpen(proc, p, d, i); err != nil || held {
 		t.Fatalf("same name, other inode counted: %v %v", held, err)
 	}
 	if os.Getuid() != 0 {
-		os.MkdirAll(filepath.Join(proc, "400", "fd"), 0o000)
+		mustMkdirAll(t, filepath.Join(proc, "400"))
+		if err := os.Mkdir(filepath.Join(proc, "400", "fd"), 0o000); err != nil {
+			t.Fatal(err)
+		}
 		if held, err := heldOpen(proc, p, d, i); !held || err == nil || !strings.Contains(err.Error(), "pid 400") {
 			t.Fatalf("an unreadable process counts as not holding the file: %v %v", held, err)
 		}
-		os.Chmod(filepath.Join(proc, "400", "fd"), 0o700)
+		if err := os.Chmod(filepath.Join(proc, "400", "fd"), 0o700); err != nil { // #nosec G302 -- gives the directory its bits back for the cleanup
+			t.Fatal(err)
+		}
 	}
 	if held, err := heldOpen(filepath.Join(dir, "noproc"), p, d, i); !held || err == nil {
 		t.Fatal("a missing process table counts as not held")
@@ -310,22 +322,28 @@ func TestHeldOpen(t *testing.T) {
 // root with CAP_SYS_PTRACE, which the replicator needs.
 func TestHeldOpenRealProc(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "replicate.jsonl.3")
-	os.WriteFile(p, []byte("x\n"), 0o600)
+	mustWriteFile(t, p, []byte("x\n"))
 	fi, _ := os.Stat(p)
 	d, i := fileID(fi)
 	if _, err := heldOpen("/proc", p, d, i); err != nil {
 		t.Skip("cannot read every process's descriptors here:", err)
 	}
-	h, _ := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
-	cmd := exec.Command("sleep", "30")
+	h, _ := os.OpenFile(filepath.Clean(p), os.O_WRONLY|os.O_APPEND, 0)
+	cmd := exec.CommandContext(t.Context(), "sleep", "30")
 	cmd.ExtraFiles = []*os.File{h}
 	if err := cmd.Start(); err != nil {
 		t.Skip("no sleep:", err)
 	}
-	h.Close()
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
 	held, err := heldOpen("/proc", p, d, i)
-	cmd.Process.Kill()
-	cmd.Wait()
+	if kerr := cmd.Process.Kill(); kerr != nil {
+		t.Fatal(kerr)
+	}
+	if werr := cmd.Wait(); !errors.As(werr, new(*exec.ExitError)) {
+		t.Fatalf("waiting for the killed child: %v", werr)
+	}
 	if err != nil || !held {
 		t.Fatalf("child holding the file not seen: %v %v", held, err)
 	}
@@ -343,23 +361,23 @@ func TestStoreRoundTripAndSieveNewerWins(t *testing.T) {
 	t0 := time.Unix(1000, 0).UTC()
 	b := &batch{local: map[string]*storedEntry{"u": {Queued: t0, Priority: true}}, peer: map[string]*storedEntry{"p": {Queued: t0}},
 		synced: map[string]*time.Time{"u": &t0}, files: []fileRec{{Name: "f", Dev: 1, Ino: 2, Offset: 3}}, filesSet: true, lastSweep: &t0, firstSweepDone: true}
-	if err := s.commit(b); err != nil {
+	if err = s.commit(b); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.commit(&batch{local: map[string]*storedEntry{"u": nil}}); err != nil {
+	if err = s.commit(&batch{local: map[string]*storedEntry{"u": nil}}); err != nil {
 		t.Fatal(err)
 	}
 	newer := sl("x", "x", "h")
 	newer.Gen, newer.Time = 2, t0
 	older := sl("", "y", "h")
 	older.Gen, older.Time = 1, t0.Add(time.Second)
-	if _, err := s.putSieve(map[string]*SieveList{"u": newer}, false); err != nil {
+	if _, err = s.putSieve(map[string]*SieveList{"u": newer}, false); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := s.putSieve(map[string]*SieveList{"u": older}, true); n != 0 {
 		t.Fatal("an older list replaced a newer one")
 	}
-	s.close()
+	mustCloseStore(t, s)
 	d, err := ReadDump(filepath.Join(dir, "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -379,7 +397,7 @@ func TestDoveadmClient(t *testing.T) {
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 		w.WriteHeader(status)
-		io.WriteString(w, reply)
+		_, _ = io.WriteString(w, reply)
 	}))
 	defer srv.Close()
 	d := &Doveadm{URL: srv.URL, APIKey: "k", HTTP: srv.Client()}
@@ -390,7 +408,9 @@ func TestDoveadmClient(t *testing.T) {
 	reply = `[["error",{"type":"exitCode","exitCode":67},"c"]]`
 	err = d.Sync(context.Background(), "u", "tcps:192.0.2.2:24245")
 	var want []any
-	json.Unmarshal([]byte(gotBody), &want)
+	if jerr := json.Unmarshal([]byte(gotBody), &want); jerr != nil {
+		t.Fatalf("sync body %s: %v", gotBody, jerr)
+	}
 	if exitCode(err) != 67 || !strings.Contains(gotBody, `"fullSync":true`) || !strings.Contains(gotBody, `"destination":["tcps:192.0.2.2:24245"]`) {
 		t.Fatalf("sync: %v body %s", err, gotBody)
 	}
@@ -409,7 +429,9 @@ func TestDoveadmClient(t *testing.T) {
 	}
 	d2 := &Doveadm{URL: srv.URL, Password: "pw", HTTP: srv.Client()}
 	status, reply = 200, `[["doveadmResponse",[],"c"]]`
-	d2.StatsReopen(context.Background())
+	if err := d2.StatsReopen(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if gotAuth != "Basic ZG92ZWFkbTpwdw==" {
 		t.Fatalf("password auth %q", gotAuth)
 	}

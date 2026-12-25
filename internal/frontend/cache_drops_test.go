@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"errors"
 	"io"
 	"net/netip"
 	"slices"
@@ -63,7 +64,7 @@ func TestBareCRInFirstLineGoesRaw(t *testing.T) {
 		got = append(got, l)
 	}
 	want := []string{"+ idling", "a BAD Expected DONE.", "* BYE Logging out", "c OK Logout completed."}
-	if !slices.Equal(got, want) || err != io.EOF {
+	if !slices.Equal(got, want) || !errors.Is(err, io.EOF) {
 		t.Fatalf("got %q and %v, want %q and the end of the session", got, err, want)
 	}
 	if d := time.Since(start); d > time.Second {
@@ -103,10 +104,55 @@ func TestSessionCacheKeysByProxyTTL(t *testing.T) {
 	if e.be.has(1, "DONE") != 0 || e.be.nconns() != 2 {
 		t.Fatalf("a login with x-proxy-ttl 5 ran on the connection parked without it: %q", e.be.all())
 	}
-	c.c.Close()
+	testClose(t, c.c)
 	c = login("")
 	c.cmd("2 ENABLE QRESYNC", "2")
 	if e.be.has(1, "DONE") != 1 {
 		t.Fatal("a login without x-proxy-ttl did not take the parked connection")
+	}
+}
+
+// A FAIL drops the auth cache entries filed under original_user also when the name
+// differs from the user's only in a way strings.EqualFold folds and the cache's key
+// does not: a FAIL for user=sam@example.com drops the entries filed under the login
+// name with a long s.
+func TestFailedLoginDropsOriginalUserByCacheKey(t *testing.T) {
+	const name = "\u017fam@example.com"
+	e := newCacheEnv(t, time.Minute, poolCfg)
+	e.router.Set(map[string]string{"bob@example.net": "b1"}, []route.Backend{{ID: "b1", Address: "127.0.0.1"}})
+	e.auth.mu.Lock()
+	e.auth.pass[name] = "pw"
+	e.auth.rename = map[string]string{name: "bob@example.net"}
+	e.auth.format = map[string]string{name: "sam@example.com"}
+	e.auth.mu.Unlock()
+	c := e.login(t, "127.0.0.1", `"`+name+`"`, "pw")
+	c.cmd("2 LOGOUT", "2")
+	waitUntil(t, func() bool { return e.pool.Len() == 1 })
+	if e.ac.Len() != 1 {
+		t.Fatalf("%d auth cache entries, want 1", e.ac.Len())
+	}
+	c = e.h.dialFrom("127.0.0.1")
+	c.line()
+	c.send("1 LOGIN \"" + name + "\" wrong\r\n")
+	if l := c.line(); !strings.HasPrefix(l, "1 NO ") {
+		t.Fatalf("wrong password: %q", l)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := e.ac.Len(); n != 0 {
+		t.Errorf("after FAIL user=sam@example.com: %d auth cache entries, want 0", n)
+	}
+}
+
+// Dovecot reads CONDSTORE, QRESYNC, CHANGEDSINCE and MODSEQ in ASCII case only, so a
+// command that spells one with a long s or a dotless i leaves the connection parkable.
+func TestSessionCacheModseqWordsASCIICase(t *testing.T) {
+	for _, cmd := range []string{"2 SELECT INBOX (COND\u017fTORE)", "2 SELECT INBOX (CHANGEDS\u0131NCE)"} {
+		t.Run(cmd, func(t *testing.T) {
+			e := newCacheEnv(t, time.Minute, poolCfg)
+			c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
+			c.cmd(cmd, "2")
+			c.cmd("3 LOGOUT", "3")
+			waitUntil(t, func() bool { return e.pool.Len() == 1 })
+		})
 	}
 }

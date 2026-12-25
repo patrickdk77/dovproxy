@@ -7,8 +7,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"sync"
@@ -53,8 +55,11 @@ func probeLeaf(b *Built, hello []byte) ([]byte, error) {
 		b.Use(p)
 		r, err = p.Feed(nil)
 	}
-	if err != nil || r != ossl.ProbeAccept {
-		return nil, fmt.Errorf("OpenSSL: %v %v %s", r, err, p.Reason())
+	if err != nil {
+		return nil, fmt.Errorf("OpenSSL: %v %w %s", r, err, p.Reason())
+	}
+	if r != ossl.ProbeAccept {
+		return nil, fmt.Errorf("OpenSSL: %v <nil> %s", r, p.Reason())
 	}
 	return p.Leaf(), nil
 }
@@ -90,9 +95,15 @@ func probedServer(b *Built, conn net.Conn) *tls.Conn {
 // rawHello is a ClientHello with these suites and signature schemes, for TLS 1.3 with
 // an X25519 share or for TLS 1.2 with ECDHE groups.
 func rawHello(tls13 bool, suites []uint16, schemes ...tls.SignatureScheme) []byte {
-	u16 := func(v int) []byte { return []byte{byte(v >> 8), byte(v)} }
+	u16 := func(v int) []byte {
+		if v < 0 || v > math.MaxUint16 {
+			panic(fmt.Sprintf("%d does not fit in 16 bits", v))
+		}
+		return binary.BigEndian.AppendUint16(nil, uint16(v))
+	}
 	ext := func(typ int, data []byte) []byte { return append(append(u16(typ), u16(len(data))...), data...) }
-	var sa, cs []byte
+	sa := make([]byte, 0, 2*len(schemes))
+	cs := make([]byte, 0, 2*len(suites))
 	for _, s := range schemes {
 		sa = append(sa, u16(int(s))...)
 	}

@@ -41,8 +41,14 @@ type ExitError struct {
 	Code    int
 }
 
+const (
+	typeExitCode  = "exitCode"
+	keyUser       = "user"
+	keyScriptName = "scriptname"
+)
+
 func (e *ExitError) Error() string {
-	if e.Type == "exitCode" {
+	if e.Type == typeExitCode {
 		return fmt.Sprintf("doveadm %s: exit code %d", e.Command, e.Code)
 	}
 	return fmt.Sprintf("doveadm %s: %s", e.Command, e.Type)
@@ -70,7 +76,7 @@ const (
 
 func exitCode(err error) int {
 	var e *ExitError
-	if errors.As(err, &e) && e.Type == "exitCode" {
+	if errors.As(err, &e) && e.Type == typeExitCode {
 		return e.Code
 	}
 	return -1
@@ -123,6 +129,9 @@ func (d *Doveadm) Run(ctx context.Context, cmd string, params map[string]any) (j
 // run runs one command with no time limit of its own. A command refused with
 // HTTP 401 runs once more if the secret file changed.
 func (d *Doveadm) run(ctx context.Context, cmd string, params map[string]any) (json.RawMessage, error) {
+	if u, ok := params[keyUser].(string); ok && refusedName(u) {
+		return nil, &refusedNameError{user: u}
+	}
 	out, err := d.post(ctx, cmd, params)
 	if unauthorized(err) && d.reloadSecret() {
 		out, err = d.post(ctx, cmd, params)
@@ -145,7 +154,7 @@ func (d *Doveadm) post(ctx context.Context, cmd string, params map[string]any) (
 	if err != nil {
 		return nil, &UnreachableError{Err: err}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return nil, &UnreachableError{Err: err}
@@ -199,8 +208,8 @@ func (d *Doveadm) get(ctx context.Context) error {
 	if err != nil {
 		return &UnreachableError{Err: err}
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return &UnreachableError{Err: fmt.Errorf("GET: HTTP %d", resp.StatusCode), Status: resp.StatusCode}
 	}
@@ -219,7 +228,7 @@ const syncLockTimeout = 30
 // tcp:host:port or tcps:host:port. It has no time limit, so it also outlasts the
 // lock wait.
 func (d *Doveadm) Sync(ctx context.Context, user, dest string) error {
-	_, err := d.run(ctx, "sync", map[string]any{"user": user, "fullSync": true, "lockTimeout": syncLockTimeout, "destination": []string{dest}})
+	_, err := d.run(ctx, "sync", map[string]any{keyUser: user, "fullSync": true, "lockTimeout": syncLockTimeout, "destination": []string{dest}})
 	return err
 }
 
@@ -235,6 +244,26 @@ func (d *Doveadm) Users(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("doveadm user: %w", err)
 	}
 	return r.UserList, nil
+}
+
+// userFields runs user for one named user and returns its userdb fields, which
+// the API answers under the user's name.
+func (d *Doveadm) userFields(ctx context.Context, user string) (map[string]string, error) {
+	if refusedName(user) {
+		return nil, &refusedNameError{user: user}
+	}
+	raw, err := d.Run(ctx, "user", map[string]any{"userMask": []string{user}})
+	if err != nil {
+		return nil, err
+	}
+	var r map[string]map[string]string
+	if err := json.Unmarshal(raw, &r); err != nil || len(r) != 1 {
+		return nil, fmt.Errorf("doveadm user: unexpected reply %q", raw[:min(len(raw), 200)])
+	}
+	for _, f := range r {
+		return f, nil
+	}
+	return nil, nil
 }
 
 func (d *Doveadm) StatsReopen(ctx context.Context) error {

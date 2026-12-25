@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -18,12 +19,13 @@ import (
 )
 
 var LoginServices = map[string]string{
-	"imap":  "imap-login",
-	"pop3":  "pop3-login",
-	"sieve": "managesieve-login",
+	protoIMAP:       "imap-login",
+	"pop3":          "pop3-login",
+	protoSieve:      "managesieve-login",
+	protoSubmission: "submission-login",
 }
 
-var ProtocolOrder = []string{"imap", "pop3", "sieve"}
+var ProtocolOrder = []string{protoIMAP, "pop3", protoSieve}
 
 type Listener struct {
 	Protocol    string
@@ -88,6 +90,8 @@ type Settings struct {
 	IMAPIDRetain        bool
 	// Warnings are network list entries the login processes refuse and stop at.
 	Warnings []string
+	// LMTP is set for the contexts of protocol lmtp only.
+	LMTP *LMTPSettings
 
 	// RequireCRLRaw and ClientRequireValidCert hold a value with a variable as written;
 	// the login process expands it before it parses it.
@@ -96,10 +100,14 @@ type Settings struct {
 	// variable, as name and value, one entry for each element of a list. The login
 	// process expands them at every lookup, and an error fails the lookup.
 	LoginUnused [][2]string
+	// LoginProxyMaxReconnects is login_proxy_max_reconnects.
+	LoginProxyMaxReconnects uint64
+	// LoginProxyTimeout is login_proxy_timeout.
+	LoginProxyTimeout time.Duration
 }
 
 var settingNames = []string{
-	"ssl",
+	keySSL,
 	"ssl_server_cert_file",
 	"ssl_server_key_file",
 	"ssl_server_key_password",
@@ -118,37 +126,37 @@ var settingNames = []string{
 	"ssl_server_prefer_ciphers",
 	"ssl_options",
 	"ssl_crypto_device",
-	"ssl_client_ca_file",
+	keySSLClientCAFile,
 	"ssl_client_ca_dir",
-	"ssl_client_cert_file",
-	"ssl_client_key_file",
+	keySSLClientCertFile,
+	keySSLClientKeyFile,
 	"ssl_client_key_password",
 	"auth_ssl_require_client_cert",
 	"auth_ssl_username_from_cert",
 	"auth_allow_cleartext",
-	"login_trusted_networks",
-	"haproxy_trusted_networks",
-	"haproxy_timeout",
+	keyLoginTrustedNetworks,
+	keyHAProxyTrustedNetworks,
+	keyHAProxyTimeout,
 	"login_greeting",
-	"managesieve_sieve_capability",
-	"managesieve_notify_capability",
-	"managesieve_extlists_capability",
+	keySieveCapability,
+	keyNotifyCapability,
+	keyExtlistsCapability,
 	"managesieve_implementation_string",
-	"imap_capability",
-	"imap_literal_minus",
-	"imap4rev2_enable",
-	"imap_id_send",
-	"imap_id_retain",
+	keyIMAPCapability,
+	keyIMAPLiteralMinus,
+	keyIMAP4rev2Enable,
+	keyIMAPIDSend,
+	keyIMAPIDRetain,
 }
 
 // listSettings are built from the -n dump and the defaults, because a named query
 // prints only the most specific level of a list and Dovecot merges the levels.
 var listSettings = []string{
-	"login_trusted_networks",
-	"managesieve_sieve_capability",
-	"managesieve_notify_capability",
-	"managesieve_extlists_capability",
-	"imap_id_send",
+	keyLoginTrustedNetworks,
+	keySieveCapability,
+	keyNotifyCapability,
+	keyExtlistsCapability,
+	keyIMAPIDSend,
 }
 
 type Runner interface {
@@ -190,12 +198,12 @@ func (r ExecRunner) RunOpts(ctx context.Context, o RunOpts, args ...string) ([]b
 	if o.Raw {
 		full = full[1:]
 	}
-	cmd := exec.CommandContext(ctx, r.Path, full...)
+	cmd := exec.CommandContext(ctx, r.Path, full...) // #nosec G204 -- runs the doveconf named in the operator's config, without a shell
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("doveconf %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("doveconf %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
@@ -218,7 +226,7 @@ func FileRefs(raw, x []byte, dir string) (refs, unwatched []string) {
 				if !ok || strings.HasPrefix(p, "<") || strings.HasPrefix(p, "/") {
 					continue
 				}
-				if c, err := os.ReadFile(dir + "/" + p); err == nil && string(c) == x.Settings[i].Value {
+				if c, err := os.ReadFile(dir + "/" + p); err == nil && string(c) == x.Settings[i].Value { // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 					found[p] = true
 				} else {
 					missed[p] = true
@@ -260,6 +268,13 @@ type Loader struct {
 	// ConfigFile is the config path doveconf runs with, which a relative <file value
 	// is read from.
 	ConfigFile string
+	// SubmissionMode is submission.mode from dovproxy.yaml, "" without a submission block.
+	SubmissionMode string
+	// Doveadm also reads what the doveadm proxy needs, into Snapshot.Doveadm.
+	// DoveadmClientOnly reads it for dovproxy's own doveadm client alone, which binds no
+	// listener, so an ssl listener is no error.
+	Doveadm           bool
+	DoveadmClientOnly bool
 }
 
 type ctxKey struct {
@@ -304,11 +319,27 @@ type Snapshot struct {
 	// HealthCheck are the inet listeners of service health-check. dovproxy binds none of
 	// them; the backend probe uses them.
 	HealthCheck []Listener
+
+	// SubmissionMode is backend, dovecot or own, or "" with submission off. Submission
+	// holds Dovecot's submission settings in backend and dovecot mode.
+	SubmissionMode string
+	Submission     *Submission
+	// RelayTLS is the TLS client setup for the relay in dovecot and own mode, by
+	// setting name.
+	RelayTLS map[string]string
+
+	// Doveadm is set when the Loader's Doveadm is.
+	Doveadm *Doveadm
+	// LMTP is set when protocols lists lmtp; its listeners are in Listeners.
+	LMTP bool
 }
 
 // For a PROXY connection local and remote come from the header, as in Dovecot.
 func (s *Snapshot) Settings(proto string, local, remote netip.Addr, name string) *Settings {
-	g, r := s.local.of(local), s.remote.of(remote)
+	return s.lookup(proto, s.local.of(local), s.remote.of(remote), name)
+}
+
+func (s *Snapshot) lookup(proto, g, r, name string) *Settings {
 	if name != "" {
 		if m := s.matchName(name); m != "" {
 			if st, ok := s.contexts[ctxKey{proto, g, r, m}]; ok {
@@ -388,7 +419,7 @@ func (s *Snapshot) NamedSettings(proto string) []NamedGroup {
 	slices.SortFunc(keys, func(a, b ctxKey) int {
 		return strings.Compare(a.group+"\x00"+a.remote+"\x00"+a.name, b.group+"\x00"+b.remote+"\x00"+b.name)
 	})
-	var out []NamedGroup
+	out := make([]NamedGroup, 0, len(keys))
 	for _, k := range keys {
 		g := NamedGroup{Named: s.contexts[k]}
 		for o, st := range s.contexts {
@@ -433,6 +464,7 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 		}
 		return l.parseOut(ctx, out, o, nil)
 	}
+	fellBack := false
 	// exact runs args with -x and, when the runner can, without it too, and returns the
 	// -x output read exactly and the raw one. -x output that does not parse had a value
 	// over several lines too.
@@ -455,7 +487,7 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 		if perr != nil {
 			x = nil
 		}
-		x, err = l.exactTree(ctx, x, raw, o)
+		x, fellBack, err = l.exactTree(ctx, x, raw, o)
 		return x, raw, err
 	}
 
@@ -463,11 +495,12 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	dumpFellBack := fellBack
 	redefined := map[string]bool{}
 	if labels := builtinLabels(dump); len(labels) > 0 {
-		groups, err := run(RunOpts{}, append([]string{"-P", "-n"}, labels...)...)
-		if err != nil {
-			return nil, err
+		groups, gerr := run(RunOpts{}, append([]string{"-P", "-n"}, labels...)...)
+		if gerr != nil {
+			return nil, gerr
 		}
 		for _, b := range groups.Blocks {
 			if b.Type == "group" {
@@ -475,7 +508,7 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 			}
 		}
 	}
-	if err := groupError(dump, redefined); err != nil {
+	if err = groupError(dump, redefined); err != nil {
 		return nil, err
 	}
 	var localNets, remoteNets []Network
@@ -488,7 +521,7 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 	seenName := map[string]bool{}
 	dump.Walk(func(p []*Block, b *Block) {
 		switch b.Type {
-		case "local_name":
+		case blockLocalName:
 			if !seenName[b.Name] {
 				seenName[b.Name] = true
 				snap.LocalNames = append(snap.LocalNames, b.Name)
@@ -503,14 +536,14 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 				sharedNames = false
 			}
 			for _, a := range p {
-				if a.Type == "protocol" {
+				if a.Type == blockProtocol {
 					nested = true
 				}
 			}
 			if rawDump == nil {
 				nameShape[b.Name] += blockShape(b)
 			}
-		case "local", "remote":
+		case blockLocal, blockRemote:
 			if setsRead(b, "") {
 				filterSetsRead = true
 			}
@@ -520,15 +553,16 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 				walkErr = fmt.Errorf("%s %s: not an IP address or network", b.Type, b.Name)
 			case pfx.Prefix.Addr().Is4In6():
 				// net_is_in_network compares a mapped address as IPv4 and the network
-				// as written, so a block named by a mapped network applies to nothing.
-			case b.Type == "local":
+				// as written, so a block named by a mapped network applies to nothing
+				// a login process reads. lmtp's TLS settings are mappedTLSError's.
+			case b.Type == blockLocal:
 				localNets = append(localNets, pfx)
 			default:
 				remoteNets = append(remoteNets, pfx)
 			}
-		case "protocol":
+		case blockProtocol:
 			for _, a := range p {
-				if a.Type == "local_name" {
+				if a.Type == blockLocalName {
 					nested = true
 				}
 			}
@@ -540,13 +574,10 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 	if walkErr != nil {
 		return nil, walkErr
 	}
-	if err := nestedFilterError(dump); err != nil {
-		return nil, err
-	}
 	// The raw dump's values tell blocks apart in every environment.
 	if rawDump != nil {
 		rawDump.Walk(func(_ []*Block, b *Block) {
-			if b.Type == "local_name" {
+			if b.Type == blockLocalName {
 				nameShape[b.Name] += blockShape(b)
 			}
 		})
@@ -556,7 +587,7 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 		sharedNames = false
 	}
 
-	defaults, err := run(RunOpts{}, append([]string{"-d", "-P", "listen", "protocols", "ssl", "service/imap-login"}, listSettings...)...)
+	defaults, err := run(RunOpts{}, append([]string{"-d", "-P", keyListen, keyProtocols, keySSL, "service/imap-login"}, listSettings...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -564,28 +595,31 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 	// applies to them. A named query prints only the most specific level of a list, so
 	// listen comes from the -n dump's levels.
 	master := filterCtx{proto: "master"}
-	base, _, err := exact(RunOpts{}, "-P", "-f", "protocol=master", "listen", "protocols", "ssl",
+	base, _, err := exact(RunOpts{}, "-P", "-f", "protocol=master", keyListen, keyProtocols, keySSL,
 		"service/imap-login", "service/pop3-login", "service/managesieve-login")
 	if err != nil {
 		return nil, err
 	}
 	var ok bool
-	if snap.GlobalSSL, ok = base.Get("ssl"); !ok {
-		snap.GlobalSSL, _ = defaults.Get("ssl")
+	if snap.GlobalSSL, ok = base.Get(keySSL); !ok {
+		snap.GlobalSSL, _ = defaults.Get(keySSL)
 	}
-	if _, ok := base.Get("listen"); !ok && base.Child("listen", "") == nil {
+	if _, ok := base.Get(keyListen); !ok && base.Child(keyListen, "") == nil {
 		return nil, errors.New("doveconf printed no listen setting")
 	}
-	if _, ok := base.Get("protocols"); !ok && base.Child("protocols", "") == nil {
+	if _, ok := base.Get(keyProtocols); !ok && base.Child(keyProtocols, "") == nil {
 		return nil, errors.New("doveconf printed no protocols setting")
 	}
-	if snap.Listen, err = mergedList(dump, defaults, master, "listen"); err != nil {
+	if snap.Listen, err = mergedList(dump, defaults, master, keyListen); err != nil {
 		return nil, err
 	}
-	if snap.Listen, err = l.masterList("listen", snap.Listen); err != nil {
+	if snap.Listen, err = l.masterList(keyListen, snap.Listen); err != nil {
 		return nil, err
 	}
-	enabled, err := mergedList(dump, defaults, master, "protocols")
+	if len(snap.Listen) == 0 {
+		return nil, errors.New("listen can't be set empty")
+	}
+	enabled, err := mergedList(dump, defaults, master, keyProtocols)
 	if err != nil {
 		return nil, err
 	}
@@ -595,29 +629,32 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 			continue
 		}
 		snap.Protocols = append(snap.Protocols, p)
-		svc := base.Child("service", LoginServices[p])
+		svc := base.Child(blockService, LoginServices[p])
 		if svc == nil {
 			return nil, fmt.Errorf("doveconf printed no service %s", LoginServices[p])
 		}
 		for _, lb := range svc.Children("inet_listener") {
-			ln, err := l.parseListener(p, lb, svc, dump, defaults)
-			if err != nil {
-				return nil, err
+			ln, lerr := l.parseListener(p, lb, svc, dump, defaults)
+			if lerr != nil {
+				return nil, lerr
 			}
 			if ln.Port > 0 {
 				snap.Listeners = append(snap.Listeners, ln)
 			}
 		}
 	}
-	if len(snap.Protocols) == 0 {
+	if len(snap.Protocols) == 0 && !slices.Contains(enabled, protoSubmission) && l.SubmissionMode != submissionOwn {
 		return nil, fmt.Errorf("protocols = %s enables none of imap, pop3 and sieve", protos)
+	}
+	if err = nestedFilterError(dump, snap.Protocols, "the login process"); err != nil {
+		return nil, err
 	}
 	if snap.HealthCheck, err = l.healthCheck(dump); err != nil {
 		return nil, err
 	}
 	var svcErr error
 	dump.Walk(func(_ []*Block, b *Block) {
-		if b.Type != "service" || svcErr != nil {
+		if b.Type != blockService || svcErr != nil {
 			return
 		}
 		for _, p := range snap.Protocols {
@@ -632,7 +669,7 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 		return nil, svcErr
 	}
 
-	if err := l.listenIPs(snap.Listeners); err != nil {
+	if err = l.listenIPs(snap, snap.Listeners); err != nil {
 		return nil, err
 	}
 	snap.local = buildGroups(localNets)
@@ -648,15 +685,18 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 		}
 	}
 	lists := listBuilder{dump: dump, defaults: defaults}
-	results, err := l.runJobs(ctx, baseJobs, lists, RunOpts{})
+	results, runs, err := l.runJobs(ctx, baseJobs, lists, RunOpts{})
 	snap.Runs += len(baseJobs)
 	if err != nil {
 		return nil, err
 	}
 	// Dovecot lets a later protocol block override a local_name block.
-	collapse := !nested && !protoSetsRead
+	collapse := !nested && !protoSetsRead && len(snap.Protocols) > 0
 	for _, g := range groups {
 		for _, r := range remotes {
+			if !collapse {
+				break
+			}
 			first := results[ctxKey{snap.Protocols[0], g, r, ""}]
 			for _, p := range snap.Protocols[1:] {
 				if !sameSettings(first, results[ctxKey{p, g, r, ""}]) {
@@ -696,9 +736,23 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 			}
 		}
 	}
-	named, err := l.runJobs(ctx, nameJobs, lists, RunOpts{})
+	named, nameRuns, err := l.runJobs(ctx, nameJobs, lists, RunOpts{})
 	snap.Runs += len(nameJobs)
 	if err != nil {
+		return nil, err
+	}
+	values := valueCheck{dump: dump, exact: !dumpFellBack}
+	checked := slices.Concat(runs, nameRuns)
+	// Under collapse each named run stands for every protocol's contexts.
+	if collapse {
+		for _, p := range snap.Protocols[1:] {
+			for _, r := range nameRuns {
+				r.f.proto = p
+				checked = append(checked, r)
+			}
+		}
+	}
+	if err = values.check(checked, "the login process"); err != nil {
 		return nil, err
 	}
 	for _, p := range snap.Protocols {
@@ -714,11 +768,22 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 			}
 		}
 	}
+	if err = l.loadSubmission(ctx, snap, submissionLoad{enabled: enabled, dump: dump, defaults: defaults, exact: exact, run: run,
+		lists: lists, groups: groups, remotes: remotes, rep: rep, sharedNames: sharedNames, results: results}); err != nil {
+		return nil, err
+	}
+	if slices.Contains(enabled, protoLMTP) {
+		if err = l.loadLMTP(ctx, lmtpLoad{snap: snap, dump: dump, defaults: defaults, groups: groups, remotes: remotes,
+			names: snap.LocalNames, rep: rep, nested: nested, protoSetsRead: protoSetsRead, results: results, named: named,
+			nameRuns: nameRuns, lists: lists, exact: exact, run: run, fellBack: dumpFellBack, values: values}); err != nil {
+			return nil, err
+		}
+	}
 	uniq := map[string]*Settings{}
 	for k, st := range results {
-		raw, err := json.Marshal(st)
-		if err != nil {
-			return nil, err
+		raw, merr := json.Marshal(st)
+		if merr != nil {
+			return nil, merr
 		}
 		// Each protocol has its own: what the login process makes of a setting depends on it.
 		id := k.proto + "\x00" + string(raw)
@@ -736,6 +801,11 @@ func (l *Loader) Load(ctx context.Context) (*Snapshot, error) {
 			}
 		}
 		snap.contexts[k] = st
+	}
+	if l.Doveadm {
+		if snap.Doveadm, err = l.loadDoveadm(ctx, snap, dump, defaults); err != nil {
+			return nil, err
+		}
 	}
 	slices.Sort(snap.Warnings)
 	return snap, nil
@@ -784,7 +854,7 @@ func buildGroups(nets []Network) netGroups {
 }
 
 func (g netGroups) reps() []string {
-	var out []string
+	out := make([]string, 0, len(g.rep))
 	for _, r := range g.rep {
 		out = append(out, r)
 	}
@@ -801,10 +871,12 @@ func lastAddr(p netip.Prefix) netip.Addr {
 	return a
 }
 
-// dumpSettings are read from the -n dump's levels for each context, for their
-// variables alone.
-var dumpSettings = []string{"login_source_ips", "login_proxy_notify_path", "login_plugin_dir", "login_plugins",
-	"login_proxy_rawlog_dir", "login_socket_path", "ssl_client_require_valid_cert"}
+// dumpSettings are read from the -n dump's levels for each context: for their
+// variables alone, but login_proxy_max_reconnects and login_proxy_timeout for their
+// values.
+var dumpSettings = []string{keyLoginSourceIPs, "login_proxy_notify_path", "login_plugin_dir", keyLoginPlugins,
+	"login_proxy_rawlog_dir", "login_socket_path", keySSLClientRequireValidCert, "login_proxy_max_reconnects",
+	"login_proxy_timeout"}
 
 var readSetting = func() map[string]bool {
 	m := map[string]bool{}
@@ -856,12 +928,26 @@ func readSettings(b *Block, prefix string, out map[string]bool) map[string]bool 
 	return out
 }
 
+// loginValues are the settings dovproxy reads that the login runs take from doveconf -f.
+// The lists and imap_capability come from the dump's levels.
+var loginValues = func() map[string]bool {
+	m := map[string]bool{}
+	for _, n := range settingNames {
+		if !slices.Contains(listSettings, n) && n != keyIMAPCapability {
+			m[n] = true
+		}
+	}
+	return m
+}()
+
 // nestedFilterError refuses a filter block nested in another filter block where
-// doveconf -f and the login process may take a setting dovproxy reads from different
-// blocks. The login process applies the matching blocks in the order of the file.
+// doveconf -f and the process may take a setting dovproxy reads from different blocks.
+// The process applies the matching blocks in the order of the file.
 // config_parse_merge_filters applies the blocks that are not nested first, then the
 // nested ones, and merges a nested block into a top-level block with the same filter.
-func nestedFilterError(dump *Block) error {
+// A setting counts only where a process of procs reads it and applies the block to it
+// (readers), and who names those processes in the refusal.
+func nestedFilterError(dump *Block, procs []string, who string) error {
 	type filterBlock struct {
 		path []*Block
 		b    *Block
@@ -880,21 +966,39 @@ func nestedFilterError(dump *Block) error {
 	})
 	name := func(f filterBlock) string { return blockName(f.path, f.b) }
 	related := func(a, b filterBlock) bool { return slices.Contains(a.path, b.b) || slices.Contains(b.path, a.b) }
+	var read func(path []*Block, b *Block) bool
+	read = func(path []*Block, b *Block) bool {
+		for k := range readSettings(b, "", map[string]bool{}) {
+			if len(readers(procs, path, b, k)) > 0 {
+				return true
+			}
+		}
+		for _, c := range b.Blocks {
+			if filterTypes[c.Type] && read(append(slices.Clone(path), b), c) {
+				return true
+			}
+		}
+		return false
+	}
+	sameReader := func(a, b filterBlock, k string) bool {
+		ra := readers(procs, a.path, a.b, k)
+		return slices.ContainsFunc(readers(procs, b.path, b.b, k), func(p string) bool { return slices.Contains(ra, p) })
+	}
 	for i, c := range fbs {
-		if len(c.path) == 0 || !setsRead(c.b, "") {
+		if len(c.path) == 0 || !read(c.path, c.b) {
 			continue
 		}
 		for _, o := range fbs {
 			if len(o.path) == 0 && o.b.Type == c.b.Type && o.b.Name == c.b.Name {
-				return fmt.Errorf("%s: dovproxy does not support a nested filter block with the filter of a top-level block: doveconf -f merges it into %s, where the login process applies it on its own", name(c), name(o))
+				return fmt.Errorf("%s: dovproxy does not support a nested filter block with the filter of a top-level block: doveconf -f merges it into %s, where %s applies it on its own", name(c), name(o), who)
 			}
 		}
 		for _, k := range slices.Sorted(maps.Keys(c.sets)) {
 			for j, o := range fbs {
-				if j == i || !o.sets[k] || related(c, o) || len(o.path) == 0 && o.top < c.top {
+				if j == i || !o.sets[k] || related(c, o) || len(o.path) == 0 && o.top < c.top || !sameReader(c, o, k) {
 					continue
 				}
-				return fmt.Errorf("%s: dovproxy does not support a nested filter block that sets %s where %s sets it too: doveconf -f applies nested blocks after the others, where the login process applies them in the order of the file", name(c), k, name(o))
+				return fmt.Errorf("%s: dovproxy does not support a nested filter block that sets %s where %s sets it too: doveconf -f applies nested blocks after the others, where %s applies them in the order of the file", name(c), k, name(o), who)
 			}
 		}
 	}
@@ -971,12 +1075,12 @@ func groupError(dump *Block, redefined map[string]bool) error {
 // apart from imap_capability, which dovproxy reads at the service level.
 func serviceRead(b *Block, prefix string) string {
 	for _, kv := range b.Settings {
-		if readSetting[prefix+kv.Key] && kv.Key != "imap_capability" {
+		if readSetting[prefix+kv.Key] && kv.Key != keyIMAPCapability {
 			return prefix + kv.Key
 		}
 	}
 	for _, c := range b.Blocks {
-		if c.Type == "imap_capability" && prefix == "" {
+		if c.Type == keyIMAPCapability && prefix == "" {
 			continue
 		}
 		if c.Name == "" && readSetting[prefix+c.Type] {
@@ -1015,14 +1119,8 @@ func newJob(p, g, r, n string) job {
 type listBuilder struct{ dump, defaults *Block }
 
 func (lb listBuilder) apply(st *Settings, k ctxKey) error {
-	f := filterCtx{proto: k.proto, name: k.name}
-	if k.group != "" {
-		f.local, _ = netip.ParseAddr(k.group)
-	}
-	if k.remote != "" {
-		f.remote, _ = netip.ParseAddr(k.remote)
-	}
-	nets, err := mergedList(lb.dump, lb.defaults, f, "login_trusted_networks")
+	f := k.filter()
+	nets, err := mergedList(lb.dump, lb.defaults, f, keyLoginTrustedNetworks)
 	if err != nil {
 		return err
 	}
@@ -1036,13 +1134,13 @@ func (lb listBuilder) apply(st *Settings, k ctxKey) error {
 		key string
 		dst *string
 	}{
-		{"managesieve_sieve_capability", &st.SieveCapability},
-		{"managesieve_notify_capability", &st.NotifyCapability},
-		{"managesieve_extlists_capability", &st.ExtlistsCapability},
+		{keySieveCapability, &st.SieveCapability},
+		{keyNotifyCapability, &st.NotifyCapability},
+		{keyExtlistsCapability, &st.ExtlistsCapability},
 	} {
-		v, err := mergedList(lb.dump, lb.defaults, f, c.key)
-		if err != nil {
-			return err
+		v, merr := mergedList(lb.dump, lb.defaults, f, c.key)
+		if merr != nil {
+			return merr
 		}
 		*c.dst = strings.Join(v, " ")
 	}
@@ -1056,11 +1154,27 @@ func (lb listBuilder) apply(st *Settings, k ctxKey) error {
 		return err
 	}
 	st.IMAPCapabilityOther = strings.Join(alt, " ")
-	st.IMAPIDSend = strList(lb.dump, lb.defaults, f, "imap_id_send")
+	st.IMAPIDSend = strList(lb.dump, lb.defaults, f, keyIMAPIDSend)
+	st.LoginProxyMaxReconnects = 3
+	st.LoginProxyTimeout = 30 * time.Second
 	for _, key := range dumpSettings {
 		var vals []string
 		switch key {
-		case "login_source_ips", "login_plugins":
+		case "login_proxy_max_reconnects":
+			if v, ok := levelString(lb.dump, f, key); ok {
+				if st.LoginProxyMaxReconnects, err = parseMaxReconnects(v); err != nil {
+					return err
+				}
+			}
+			continue
+		case "login_proxy_timeout":
+			if v, ok := levelString(lb.dump, f, key); ok {
+				if st.LoginProxyTimeout, err = parseProxyTimeout(v); err != nil {
+					return err
+				}
+			}
+			continue
+		case keyLoginSourceIPs, keyLoginPlugins:
 			if vals, err = mergedList(lb.dump, lb.defaults, f, key); err != nil {
 				return err
 			}
@@ -1072,7 +1186,7 @@ func (lb listBuilder) apply(st *Settings, k ctxKey) error {
 		for _, v := range vals {
 			switch {
 			case !strings.Contains(v, "%"):
-			case key == "ssl_client_require_valid_cert":
+			case key == keySSLClientRequireValidCert:
 				st.ClientRequireValidCert = v
 			default:
 				st.LoginUnused = append(st.LoginUnused, [2]string{key, v})
@@ -1080,6 +1194,35 @@ func (lb listBuilder) apply(st *Settings, k ctxKey) error {
 		}
 	}
 	return nil
+}
+
+// parseMaxReconnects reads login_proxy_max_reconnects, a SET_UINT whose default is 3
+// (login-settings.c).
+func parseMaxReconnects(v string) (uint64, error) {
+	switch {
+	case v == valUnlimited || v == valInfinite:
+		return math.MaxUint32, nil
+	case strings.Contains(v, "%"):
+		return 0, fmt.Errorf("login_proxy_max_reconnects = %s holds a variable, which dovproxy does not honor", v)
+	}
+	n, err := ParseCount(v)
+	if err != nil {
+		return 0, fmt.Errorf("login_proxy_max_reconnects: %w", err)
+	}
+	return n, nil
+}
+
+// parseProxyTimeout reads login_proxy_timeout, a SET_TIME_MSECS whose default is 30
+// seconds (login-settings.c).
+func parseProxyTimeout(v string) (time.Duration, error) {
+	if strings.Contains(v, "%") {
+		return 0, fmt.Errorf("login_proxy_timeout = %s holds a variable, which dovproxy does not honor", v)
+	}
+	d, err := parseMsecs(v)
+	if err != nil {
+		return 0, fmt.Errorf("login_proxy_timeout: %w", err)
+	}
+	return d, nil
 }
 
 // levelString is a setting as the most specific level of dump for f sets it. doveconf -n
@@ -1100,7 +1243,8 @@ func levelString(dump *Block, f filterCtx, key string) (string, bool) {
 	return "", false
 }
 
-func (l *Loader) runJobs(ctx context.Context, jobs []job, lists listBuilder, o RunOpts) (map[ctxKey]*Settings, error) {
+// runJobs runs the jobs and returns their settings, and their runs in the order of jobs.
+func (l *Loader) runJobs(ctx context.Context, jobs []job, lists listBuilder, o RunOpts) (map[ctxKey]*Settings, []filterRun, error) {
 	par := l.Parallel
 	if par <= 0 {
 		par = 4
@@ -1108,12 +1252,13 @@ func (l *Loader) runJobs(ctx context.Context, jobs []job, lists listBuilder, o R
 	var mu sync.Mutex
 	var firstErr error
 	results := map[ctxKey]*Settings{}
+	runs := make([]filterRun, len(jobs))
 	sem := make(chan struct{}, par)
 	var wg sync.WaitGroup
-	for _, j := range jobs {
+	for i, j := range jobs {
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(j job) {
+		go func(i int, j job) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			blk, err := l.namedQuery(ctx, o, j.filters, settingNames)
@@ -1133,10 +1278,11 @@ func (l *Loader) runJobs(ctx context.Context, jobs []job, lists listBuilder, o R
 				return
 			}
 			results[j.key] = st
-		}(j)
+			runs[i] = filterRun{j.key.filter(), blk}
+		}(i, j)
 	}
 	wg.Wait()
-	return results, firstErr
+	return results, runs, firstErr
 }
 
 func sameSettings(a, b *Settings) bool {
@@ -1154,7 +1300,7 @@ func hasFilter(b *Block) bool {
 	return false
 }
 
-var filterTypes = map[string]bool{"local": true, "remote": true, "local_name": true, "protocol": true}
+var filterTypes = map[string]bool{blockLocal: true, blockRemote: true, blockLocalName: true, blockProtocol: true}
 
 // local_name blocks with the same shape share one doveconf run. A list block keeps
 // its order, which config_dump_human keeps and the login processes use.
@@ -1181,9 +1327,13 @@ func blockShape(b *Block) string {
 	return sb.String()
 }
 
-// listenIPs checks that every listen name resolves, as the master does when it binds.
-func (l *Loader) listenIPs(lns []Listener) error {
+// listenIPs checks that every listen name of a listener the master binds resolves, as
+// the master does when it binds.
+func (l *Loader) listenIPs(snap *Snapshot, lns []Listener) error {
 	for _, ln := range lns {
+		if !snap.Binds(ln) {
+			continue
+		}
 		for _, a := range ln.Listen {
 			if a == "*" || a == "::" || a == "[::]" {
 				continue
@@ -1194,6 +1344,13 @@ func (l *Loader) listenIPs(lns []Listener) error {
 		}
 	}
 	return nil
+}
+
+// Binds reports whether the master binds ln: service_create_inet_listeners skips a
+// listener without a port, and every address of an ssl listener while the global ssl is
+// no.
+func (s *Snapshot) Binds(ln Listener) bool {
+	return ln.Port > 0 && (!ln.SSL || s.GlobalSSL != "no")
 }
 
 // ResolveListen follows resolve_ip and net_gethostbyname in the master: "[::]" is IPv6
@@ -1208,13 +1365,13 @@ func ResolveListen(a string) ([]netip.Addr, error) {
 	if ip, ok := numericHost(a); ok {
 		return []netip.Addr{ip.Unmap()}, nil
 	}
-	ips, err := net.LookupIP(a)
+	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), a)
 	if err != nil {
-		return nil, fmt.Errorf("listen %s: %v", a, err)
+		return nil, fmt.Errorf("listen %s: %w", a, err)
 	}
 	var out []netip.Addr
-	for _, ip := range ips {
-		if na, ok := netip.AddrFromSlice(ip); ok {
+	for _, ia := range addrs {
+		if na, ok := netip.AddrFromSlice(ia.IP); ok {
 			out = append(out, na.Unmap())
 		}
 	}
@@ -1226,7 +1383,7 @@ func ResolveListen(a string) ([]netip.Addr, error) {
 func (l *Loader) parseListener(proto string, b, svc *Block, dump, defaults *Block) (Listener, error) {
 	ln := Listener{Protocol: proto, Name: b.Name, NameSetting: b.Name}
 	// Pigeonhole's built-in sieve listener has no name setting; a block in the config sets it.
-	if proto == "sieve" && b.Name == "sieve" && !definesListener(dump, LoginServices[proto], b.Name) {
+	if proto == protoSieve && b.Name == protoSieve && !definesListener(dump, LoginServices[proto], b.Name) {
 		ln.NameSetting = ""
 	}
 	err := l.listenerPort(b, &ln)
@@ -1235,14 +1392,14 @@ func (l *Loader) parseListener(proto string, b, svc *Block, dump, defaults *Bloc
 	}
 	var bl boollist
 	for _, blk := range append(append([]*Block{b, svc}, filterCtx{proto: "master"}.levels(dump)...), dump, defaults) {
-		lv, err := levelOf(blk, "listen")
-		if err != nil {
-			return ln, fmt.Errorf("inet_listener %s: %v", b.Name, err)
+		lv, lerr := levelOf(blk, keyListen)
+		if lerr != nil {
+			return ln, fmt.Errorf("inet_listener %s: %w", b.Name, lerr)
 		}
 		bl.apply(lv)
 	}
-	if ln.Listen, err = l.masterList("listen", bl.items); err != nil {
-		return ln, fmt.Errorf("inet_listener %s: %v", b.Name, err)
+	if ln.Listen, err = l.masterList(keyListen, bl.items); err != nil {
+		return ln, fmt.Errorf("inet_listener %s: %w", b.Name, err)
 	}
 	return ln, nil
 }
@@ -1252,17 +1409,17 @@ func (l *Loader) listenerPort(b *Block, ln *Listener) error {
 	var err error
 	if v, ok := b.Get("port"); ok {
 		if ln.Port, err = serviceValue(l, "inet_listener_port", v, parsePort); err != nil {
-			return fmt.Errorf("inet_listener %s: %v", b.Name, err)
+			return fmt.Errorf("inet_listener %s: %w", b.Name, err)
 		}
 	}
-	if v, ok := b.Get("ssl"); ok {
+	if v, ok := b.Get(keySSL); ok {
 		if ln.SSL, err = serviceValue(l, "inet_listener_ssl", v, ParseBool); err != nil {
-			return fmt.Errorf("inet_listener %s: ssl: %v", b.Name, err)
+			return fmt.Errorf("inet_listener %s: ssl: %w", b.Name, err)
 		}
 	}
 	if v, ok := b.Get("haproxy"); ok {
 		if ln.HAProxy, err = serviceValue(l, "inet_listener_haproxy", v, ParseBool); err != nil {
-			return fmt.Errorf("inet_listener %s: haproxy: %v", b.Name, err)
+			return fmt.Errorf("inet_listener %s: haproxy: %w", b.Name, err)
 		}
 	}
 	return nil
@@ -1272,7 +1429,7 @@ func (l *Loader) listenerPort(b *Block, ln *Listener) error {
 // service none, so the -n dump shows each one a config adds.
 func (l *Loader) healthCheck(dump *Block) ([]Listener, error) {
 	var out []Listener
-	for _, svc := range dump.Children("service") {
+	for _, svc := range dump.Children(blockService) {
 		if svc.Name != "health-check" {
 			continue
 		}
@@ -1282,7 +1439,7 @@ func (l *Loader) healthCheck(dump *Block) ([]Listener, error) {
 				return nil, fmt.Errorf("service health-check: %w", err)
 			}
 			for _, blk := range []*Block{b, svc} {
-				if lv, err := levelOf(blk, "listen"); err != nil || lv != nil {
+				if lv, err := levelOf(blk, keyListen); err != nil || lv != nil {
 					ln.ListenSet = true
 				}
 			}
@@ -1295,7 +1452,7 @@ func (l *Loader) healthCheck(dump *Block) ([]Listener, error) {
 }
 
 func definesListener(dump *Block, service, name string) bool {
-	for _, s := range dump.Children("service") {
+	for _, s := range dump.Children(blockService) {
 		if s.Name == service && s.Child("inet_listener", name) != nil {
 			return true
 		}
@@ -1307,7 +1464,7 @@ func definesListener(dump *Block, service, name string) bool {
 // Settings keeps as "inline:" and the content.
 var fileSettings = map[string]bool{"ssl_server_cert_file": true, "ssl_server_key_file": true, "ssl_server_alt_cert_file": true,
 	"ssl_server_alt_key_file": true, "ssl_server_dh_file": true, "ssl_server_ca_file": true,
-	"ssl_client_ca_file": true, "ssl_client_cert_file": true, "ssl_client_key_file": true}
+	keySSLClientCAFile: true, keySSLClientCertFile: true, keySSLClientKeyFile: true}
 
 func parseSettings(b *Block) (*Settings, error) {
 	m := map[string]string{}
@@ -1323,7 +1480,7 @@ func parseSettings(b *Block) (*Settings, error) {
 		}
 	}
 	s := &Settings{
-		SSL:                  m["ssl"],
+		SSL:                  m[keySSL],
 		CertFile:             m["ssl_server_cert_file"],
 		KeyFile:              m["ssl_server_key_file"],
 		KeyPassword:          m["ssl_server_key_password"],
@@ -1341,20 +1498,20 @@ func parseSettings(b *Block) (*Settings, error) {
 		PreferCiphers:        m["ssl_server_prefer_ciphers"],
 		SSLOptions:           m["ssl_options"],
 		CryptoDevice:         m["ssl_crypto_device"],
-		ClientCAFile:         m["ssl_client_ca_file"],
+		ClientCAFile:         m[keySSLClientCAFile],
 		ClientCADir:          m["ssl_client_ca_dir"],
-		ClientCertFile:       m["ssl_client_cert_file"],
-		ClientKeyFile:        m["ssl_client_key_file"],
+		ClientCertFile:       m[keySSLClientCertFile],
+		ClientKeyFile:        m[keySSLClientKeyFile],
 		ClientKeyPassword:    m["ssl_client_key_password"],
 		LoginGreeting:        m["login_greeting"],
 		ImplementationString: m["managesieve_implementation_string"],
 	}
 	// The settings parser compares enum values with strcmp.
 	for _, e := range []struct{ name, v, allowed string }{
-		{"ssl", s.SSL, "yes no required"},
+		{keySSL, s.SSL, "yes no required"},
 		{"ssl_server_request_client_cert", s.RequestClientCert, "no yes any-cert"},
 	} {
-		if e.name != "ssl" && strings.Contains(e.v, "%") {
+		if e.name != keySSL && strings.Contains(e.v, "%") {
 			continue
 		}
 		if !slices.Contains(strings.Fields(e.allowed), e.v) {
@@ -1370,9 +1527,9 @@ func parseSettings(b *Block) (*Settings, error) {
 		{"auth_ssl_require_client_cert", &s.AuthRequireClientCert},
 		{"auth_ssl_username_from_cert", &s.AuthUsernameFromCert},
 		{"auth_allow_cleartext", &s.AllowCleartext},
-		{"imap_literal_minus", &s.IMAPLiteralMinus},
-		{"imap_id_retain", &s.IMAPIDRetain},
-		{"imap4rev2_enable", new(bool)},
+		{keyIMAPLiteralMinus, &s.IMAPLiteralMinus},
+		{keyIMAPIDRetain, &s.IMAPIDRetain},
+		{keyIMAP4rev2Enable, new(bool)},
 	}
 	if v := m["ssl_server_require_crl"]; strings.Contains(v, "%") {
 		s.RequireCRLRaw = v
@@ -1380,10 +1537,10 @@ func parseSettings(b *Block) (*Settings, error) {
 	}
 	for _, bl := range bools {
 		if *bl.dst, err = ParseBool(m[bl.name]); err != nil {
-			return nil, fmt.Errorf("%s: %v", bl.name, err)
+			return nil, fmt.Errorf("%s: %w", bl.name, err)
 		}
 	}
-	s.HAProxyTrustedNetworksRaw = m["haproxy_trusted_networks"]
+	s.HAProxyTrustedNetworksRaw = m[keyHAProxyTrustedNetworks]
 	if !strings.Contains(s.HAProxyTrustedNetworksRaw, "%") {
 		var w string
 		s.HAProxyTrustedNetworks, w = HAProxyNetworks(s.HAProxyTrustedNetworksRaw)
@@ -1391,10 +1548,10 @@ func parseSettings(b *Block) (*Settings, error) {
 			s.Warnings = append(s.Warnings, w)
 		}
 	}
-	s.HAProxyTimeoutRaw = m["haproxy_timeout"]
+	s.HAProxyTimeoutRaw = m[keyHAProxyTimeout]
 	if !strings.Contains(s.HAProxyTimeoutRaw, "%") {
 		if s.HAProxyTimeout, err = ParseDuration(s.HAProxyTimeoutRaw); err != nil {
-			return nil, fmt.Errorf("haproxy_timeout: %v", err)
+			return nil, fmt.Errorf("haproxy_timeout: %w", err)
 		}
 	}
 	return s, nil

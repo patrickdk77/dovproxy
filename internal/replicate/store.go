@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ var (
 	bucketMeta   = []byte("meta")
 	bucketExpect = []byte("expect")
 	bucketGens   = []byte("peer_gen")
+	bucketMarks  = []byte("peer_mark")
 
 	metaEvents         = []byte("events")
 	metaLastSweep      = []byte("last_sweep")
@@ -31,19 +33,23 @@ var (
 	metaDBFile         = []byte("db_file")
 	metaMarkSeq        = []byte("mark_seq")
 	metaDBGen          = []byte("db_gen")
+	metaPeerDB         = []byte("peer_db")
+	metaStarts         = []byte("starts")
 )
 
 // store is the state database. bbolt fsyncs every commit; it never runs with
 // NoSync. id is the database's random ID, which every Sieve mark it records
 // carries; dropped counts the marks openStore dropped when it gave the database a
-// new ID. gen is db_gen, the number of the last commit: every commit adds one;
-// wmu keeps the commits and their numbers in one order.
+// new ID. gen is db_gen, the number of the last commit: every commit adds one,
+// except putPeerGen's; openGen is db_gen as openStore found it, before its own
+// commit. wmu keeps the commits and their numbers in one order.
 type store struct {
 	db      *bolt.DB
 	id      string
 	newID   bool
 	dropped int
 	gen     atomic.Uint64
+	openGen uint64
 	wmu     sync.Mutex
 }
 
@@ -56,6 +62,76 @@ type dbFile struct {
 
 // same compares the inode, and the birth times when both are known.
 func (f dbFile) same(o dbFile) bool { return f.Ino == o.Ino && sameBirth(f.Birth, o.Birth) }
+
+// peerMark is the highest Sieve mark number taken from one of the other side's
+// state databases, and the incarnation of the other side's process that sent it.
+type peerMark struct {
+	Seq uint64 `json:"seq"`
+	Inc string `json:"inc"`
+}
+
+// peerGen is the highest db_gen seen from one of the other side's state
+// databases, and the incarnation of the other side's process that sent it. A
+// record saved as a plain number, before records named their process, loads with
+// no process.
+type peerGen struct {
+	Gen uint64 `json:"gen"`
+	Inc string `json:"inc,omitempty"`
+}
+
+func (g *peerGen) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &g.Gen); err == nil {
+		g.Inc = ""
+		return nil
+	}
+	type plain peerGen
+	return json.Unmarshal(data, (*plain)(g))
+}
+
+// procStart is one start of a replicator process on a state database: its
+// incarnation, the number its Sieve marks start above, and db_gen when it opened
+// the database. The database lists its starts in order, from the start that
+// last passed a hello both ways.
+type procStart struct {
+	Inc      string `json:"inc"`
+	MarkBase uint64 `json:"mark_base"`
+	OpenGen  uint64 `json:"open_gen"`
+}
+
+// rolledBack says how the other side's records of one of this side's state
+// databases show it rolled back, or "" when they do not. g and m are the highest
+// db_gen and mark number the other side took from the database, each with the
+// process that sent it, and starts are the database's listed starts. A process
+// opens the database at a db_gen no lower than any an earlier process sent, and
+// numbers its marks above every number an earlier process gave. So a record
+// trips against a start after the one that sent it, or against any start when
+// the sender is not listed, since a listed start comes after every process the
+// list no longer holds.
+func rolledBack(starts []procStart, g peerGen, m peerMark) string {
+	if s, ok := laterStart(starts, g.Inc, func(s procStart) bool { return g.Gen > s.OpenGen }); ok {
+		return fmt.Sprintf("process %s opened it at db_gen %d, and process %s sent db_gen %d", s.Inc, s.OpenGen, g.Inc, g.Gen)
+	}
+	if s, ok := laterStart(starts, m.Inc, func(s procStart) bool { return s.MarkBase != 0 && s.MarkBase <= m.Seq }); ok {
+		return fmt.Sprintf("process %s numbers its Sieve marks above %d, and process %s sent mark %d", s.Inc, s.MarkBase, m.Inc, m.Seq)
+	}
+	return ""
+}
+
+// laterStart is the first start in starts that trips, of those after the start
+// of process inc, or of all of them when inc is not listed. A record with no
+// process checks nothing.
+func laterStart(starts []procStart, inc string, trips func(procStart) bool) (procStart, bool) {
+	if inc == "" {
+		return procStart{}, false
+	}
+	i := slices.IndexFunc(starts, func(s procStart) bool { return s.Inc == inc })
+	for _, s := range starts[i+1:] {
+		if trips(s) {
+			return s, true
+		}
+	}
+	return procStart{}, false
+}
 
 // storedEntry is a queue entry, in the local queue or in the copy of the other
 // side's queue.
@@ -80,14 +156,14 @@ func openStore(dir string) (*store, error) {
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("state database: %w", err)
 	}
 	_, ino := fileID(fi)
 	file := dbFile{Ino: ino, Birth: pathBirth(path)}
 	s := &store{db: db}
-	err = s.update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bucketLocal, bucketPeer, bucketSynced, bucketSieve, bucketMeta, bucketExpect, bucketGens} {
+	if err := s.update(func(tx *bolt.Tx) error {
+		for _, b := range [][]byte{bucketLocal, bucketPeer, bucketSynced, bucketSieve, bucketMeta, bucketExpect, bucketGens, bucketMarks} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -99,6 +175,7 @@ func openStore(dir string) (*store, error) {
 				return fmt.Errorf("meta db_gen: %w", err)
 			}
 			s.gen.Store(gen)
+			s.openGen = gen
 		}
 		var was dbFile
 		known := m.Get(metaDBFile) != nil && json.Unmarshal(m.Get(metaDBFile), &was) == nil
@@ -120,9 +197,8 @@ func openStore(dir string) (*store, error) {
 			return put(m, string(metaDBFile), file)
 		}
 		return nil
-	})
-	if err != nil {
-		db.Close()
+	}); err != nil {
+		_ = db.Close()
 		return nil, fmt.Errorf("state database: %w", err)
 	}
 	return s, nil
@@ -188,12 +264,15 @@ type loaded struct {
 	firstSweepDone bool
 	markSeq        uint64
 	expect         map[string]expectation
-	peerGens       map[string]uint64
+	peerGens       map[string]peerGen
+	peerMarks      map[string]peerMark
+	peerDB         string
+	starts         []procStart
 }
 
 func (s *store) load() (*loaded, error) {
 	l := &loaded{local: map[string]storedEntry{}, peer: map[string]storedEntry{}, synced: map[string]time.Time{},
-		expect: map[string]expectation{}, peerGens: map[string]uint64{}}
+		expect: map[string]expectation{}, peerGens: map[string]peerGen{}, peerMarks: map[string]peerMark{}}
 	err := s.db.View(func(tx *bolt.Tx) error {
 		for _, q := range []struct {
 			b []byte
@@ -237,11 +316,24 @@ func (s *store) load() (*loaded, error) {
 		}
 		if bk := tx.Bucket(bucketGens); bk != nil {
 			err := bk.ForEach(func(k, v []byte) error {
-				var g uint64
+				var g peerGen
 				if err := json.Unmarshal(v, &g); err != nil {
 					return fmt.Errorf("bucket peer_gen key %q: %w", k, err)
 				}
 				l.peerGens[string(k)] = g
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if bk := tx.Bucket(bucketMarks); bk != nil {
+			err := bk.ForEach(func(k, v []byte) error {
+				var pm peerMark
+				if err := json.Unmarshal(v, &pm); err != nil {
+					return fmt.Errorf("bucket peer_mark key %q: %w", k, err)
+				}
+				l.peerMarks[string(k)] = pm
 				return nil
 			})
 			if err != nil {
@@ -269,8 +361,14 @@ func (s *store) load() (*loaded, error) {
 				return fmt.Errorf("meta mark_seq: %w", err)
 			}
 		}
+		if v := m.Get(metaStarts); v != nil {
+			if err := json.Unmarshal(v, &l.starts); err != nil {
+				return fmt.Errorf("meta starts: %w", err)
+			}
+		}
 		l.sieveReady = m.Get(metaSieveReady) != nil
 		l.firstSweepDone = m.Get(metaFirstSweepDone) != nil
+		l.peerDB = string(m.Get(metaPeerDB))
 		return nil
 	})
 	return l, err
@@ -288,16 +386,17 @@ type batch struct {
 	// markSeq, when set, is the number the last Sieve mark recorded got.
 	markSeq uint64
 	// expect holds expected events by key, a nil value deleting one; peerGens the
-	// highest db_gen seen from each of the other side's databases; dbID, when set,
-	// is a new ID for this database.
-	expect   map[string]*expectation
-	peerGens map[string]uint64
-	dbID     string
-}
-
-func (b *batch) empty() bool {
-	return len(b.local) == 0 && len(b.peer) == 0 && len(b.synced) == 0 && !b.filesSet && b.lastSweep == nil && !b.firstSweepDone && b.markSeq == 0 &&
-		len(b.expect) == 0 && len(b.peerGens) == 0 && b.dbID == ""
+	// highest db_gen seen from each of the other side's databases, and peerMarks
+	// the highest mark number taken from each; dbID, when set, is a new ID for
+	// this database, and peerDB the other side's current one. starts, with
+	// startsSet, are the database's listed process starts.
+	expect    map[string]*expectation
+	peerGens  map[string]peerGen
+	peerMarks map[string]peerMark
+	dbID      string
+	peerDB    string
+	starts    []procStart
+	startsSet bool
 }
 
 func put(bk *bolt.Bucket, k string, v any) error {
@@ -381,13 +480,38 @@ func (s *store) commit(b *batch) error {
 				return err
 			}
 		}
+		bk = tx.Bucket(bucketMarks)
+		for k, v := range b.peerMarks {
+			if err := put(bk, k, v); err != nil {
+				return err
+			}
+		}
 		if b.dbID != "" {
 			if err := m.Put(metaDBID, []byte(b.dbID)); err != nil {
 				return err
 			}
 		}
+		if b.peerDB != "" {
+			if err := m.Put(metaPeerDB, []byte(b.peerDB)); err != nil {
+				return err
+			}
+		}
+		if b.startsSet {
+			if err := put(m, string(metaStarts), b.starts); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
+}
+
+// putPeerGen saves the record of db_gen seen from the other side's database db
+// in a transaction of its own, which leaves db_gen as it is: a commit on one
+// side costs the other side this one, and nothing comes back.
+func (s *store) putPeerGen(db string, g peerGen) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return s.db.Update(func(tx *bolt.Tx) error { return put(tx.Bucket(bucketGens), db, g) })
 }
 
 // putSieve saves lists in their own commit, outside the batch. A list replaces
@@ -399,13 +523,13 @@ func (s *store) putSieve(lists map[string]*SieveList, setReady bool) (changed in
 		for u, l := range lists {
 			if v := bk.Get([]byte(u)); v != nil {
 				var old SieveList
-				if err := json.Unmarshal(v, &old); err == nil && old.Gen > l.Gen {
+				if json.Unmarshal(v, &old) == nil && old.Gen > l.Gen {
 					continue
 				}
 			}
 			changed++
-			if err := put(bk, u, l); err != nil {
-				return err
+			if perr := put(bk, u, l); perr != nil {
+				return perr
 			}
 		}
 		if setReady {
@@ -462,7 +586,7 @@ func ReadDump(path string) (*Dump, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	s := &store{db: db}
 	l, err := s.load()
 	if err != nil {

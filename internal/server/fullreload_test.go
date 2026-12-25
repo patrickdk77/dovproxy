@@ -3,12 +3,12 @@ package server
 import (
 	"context"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
 
 	"dovproxy/internal/doveconf"
+	"dovproxy/internal/porttest"
 )
 
 // A routing file broken on its own does not hold up a full reload, which goes
@@ -24,16 +24,16 @@ func TestBrokenRoutesDoNotBlockFullReload(t *testing.T) {
 		{"empty", "", false},
 	} {
 		e := newTestServer(t)
-		os.WriteFile(e.routes, []byte(c.routes), 0o644)
+		mustWriteFile(t, e.routes, []byte(c.routes), 0o600)
 		e.s.checkWatched()
 		e.s.checkWatched()
 		before := e.log.count("configuration loaded")
-		f, _ := os.OpenFile(e.conf, os.O_APPEND|os.O_WRONLY, 0)
-		f.WriteString("# renewed\n")
-		f.Close()
+		mustAppend(t, e.conf, "# renewed\n")
 		e.elapse()
 		if c.hup {
-			e.s.Reload("SIGHUP")
+			if err := e.s.Reload("SIGHUP"); err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
 		} else {
 			e.s.checkWatched()
 		}
@@ -87,7 +87,7 @@ func TestWatcherCoversEveryTLSFile(t *testing.T) {
 	files := map[string]string{}
 	for _, k := range []string{"ssl_server_cert_file", "ssl_server_key_file", "ssl_server_alt_cert_file", "ssl_server_alt_key_file", "ssl_server_dh_file", "ssl_server_ca_file"} {
 		files[k] = dir + "/" + k
-		os.WriteFile(files[k], []byte("x\n"), 0o644)
+		mustWriteFile(t, files[k], []byte("x\n"), 0o600)
 	}
 	snap, err := (&doveconf.Loader{Runner: tlsFilesRunner{files}}).Load(context.Background())
 	if err != nil {
@@ -95,7 +95,7 @@ func TestWatcherCoversEveryTLSFile(t *testing.T) {
 	}
 	for k, p := range files {
 		before := certFP(snap)
-		os.WriteFile(p, []byte("changed, longer\n"), 0o644)
+		mustWriteFile(t, p, []byte("changed, longer\n"), 0o600)
 		if certFP(snap) == before {
 			t.Errorf("%s changed and the fingerprint did not", k)
 		}
@@ -104,23 +104,48 @@ func TestWatcherCoversEveryTLSFile(t *testing.T) {
 
 // Ssl listeners follow the global ssl, as service_create_inet_listeners does.
 func TestSSLListenersFollowGlobalSSL(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	port := porttest.Free(t)
 	for _, global := range []string{"no", "yes"} {
 		e := newTestServer(t)
 		e.s.setListeners(&doveconf.Snapshot{GlobalSSL: global, Listeners: []doveconf.Listener{{Protocol: "imap", Name: "imaps", Port: port, SSL: true, Listen: []string{"127.0.0.1"}}}})
 		e.s.mu.Lock()
 		n := len(e.s.bound)
 		for _, b := range e.s.bound {
-			b.ln.Close()
+			if err := b.ln.Close(); err != nil {
+				t.Error(err)
+			}
 		}
 		e.s.mu.Unlock()
 		if want := map[string]int{"no": 0, "yes": 1}[global]; n != want {
 			t.Errorf("global ssl = %s: %d listeners on port %s, want %d", global, n, strconv.Itoa(port), want)
 		}
+	}
+}
+
+// A listener whose listen name does not resolve on a later load keeps the sockets it
+// has bound.
+func TestUnresolvedListenKeepsTheBoundListener(t *testing.T) {
+	port := porttest.Free(t)
+	e := newTestServer(t)
+	t.Cleanup(func() {
+		e.s.mu.Lock()
+		defer e.s.mu.Unlock()
+		for _, b := range e.s.bound {
+			_ = b.ln.Close()
+		}
+	})
+	ln := doveconf.Listener{Protocol: "imap", Name: "imap", Port: port, Listen: []string{"127.0.0.1"}}
+	e.s.setListeners(&doveconf.Snapshot{Listeners: []doveconf.Listener{ln}})
+	ln.Listen = []string{"x.invalid"}
+	e.s.setListeners(&doveconf.Snapshot{Listeners: []doveconf.Listener{ln}})
+	e.s.mu.Lock()
+	n := len(e.s.bound)
+	e.s.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d listeners bound after the failed lookup, want the one bound before", n)
+	}
+	if l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); err == nil {
+		_ = l.Close()
+		t.Fatal("the bound listener was closed")
 	}
 }

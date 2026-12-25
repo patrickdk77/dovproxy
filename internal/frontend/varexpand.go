@@ -1,7 +1,6 @@
 package frontend
 
 import (
-	"crypto/rand"
 	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,9 +11,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	"dovproxy/internal/doveconf"
 )
@@ -26,11 +27,10 @@ import (
 // fails instead of sending something Dovecot would not.
 
 type vxArg struct {
-	key   string
-	kind  int // vxString, vxVar or vxInt
-	s     string
-	n     int64
-	isNum bool
+	key  string
+	kind int // vxString, vxVar or vxInt
+	s    string
+	n    int64
 }
 
 const (
@@ -65,7 +65,7 @@ type vxTok struct {
 // appendValidUTF8 is append_valid_utf8: invalid UTF-8 is an error.
 func vxValidUTF8(s string) error {
 	if !utf8.ValidString(s) {
-		return errors.New("Invalid UTF-8 string")
+		return textError("Invalid UTF-8 string")
 	}
 	return nil
 }
@@ -155,14 +155,14 @@ func (l *vxLexer) quoted(q byte) vxTok {
 				return vxTok{kind: '?'}
 			}
 		}
-		switch {
-		case c == q:
+		switch c {
+		case q:
 			l.i++
 			return vxTok{kind: 'V', s: sb.String()}
-		case c == '\\':
+		case '\\':
 			l.i++
 			if l.i >= len(l.s) {
-				l.err = errors.New("Invalid character escape")
+				l.err = textError("Invalid character escape")
 				return vxTok{kind: '?'}
 			}
 			e := l.s[l.i]
@@ -190,13 +190,13 @@ func (l *vxLexer) quoted(q byte) vxTok {
 				}
 				v, err := strconv.ParseUint(l.s[l.i:j], 8, 16)
 				if err != nil || v > 255 {
-					l.err = errors.New("Invalid character escape")
+					l.err = textError("Invalid character escape")
 					return vxTok{kind: '?'}
 				}
 				sb.WriteByte(byte(v))
 				l.i = j
 			default:
-				l.err = errors.New("Invalid character escape")
+				l.err = textError("Invalid character escape")
 				return vxTok{kind: '?'}
 			}
 		default:
@@ -359,31 +359,31 @@ func (l *vxLexer) number(t vxTok) (int64, error) {
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
-		return 0, errors.New("Not a number")
+		return 0, textError("Not a number")
 	}
 	return n, nil
 }
 
 // vxFilters are the filters dovproxy ports.
-var vxFilters = map[string]bool{"lookup": true, "literal": true, "lower": true, "upper": true, "default": true,
-	"username": true, "domain": true}
+var vxFilters = map[string]bool{filterLookup: true, "literal": true, filterLower: true, filterUpper: true, "default": true,
+	filterUsername: true, filterDomain: true}
 
 // vxVariables is login_var_expand_empty_tab in login-common/client-common.c.
-var vxVariables = map[string]bool{"user": true, "protocol": true, "local_ip": true, "remote_ip": true,
-	"mechanism": true, "local_port": true, "remote_port": true, "secured": true, "ssl_security": true, "mail_pid": true,
-	"session": true, "real_local_ip": true, "real_remote_ip": true, "real_local_port": true, "real_remote_port": true,
-	"original_user": true, "auth_user": true, "listener": true, "local_name": true, "ssl_ja3": true, "ssl_ja3_hash": true,
+var vxVariables = map[string]bool{varUser: true, varProtocol: true, varLocalIP: true, varRemoteIP: true,
+	"mechanism": true, varLocalPort: true, varRemotePort: true, varSecured: true, "ssl_security": true, "mail_pid": true,
+	varSession: true, "real_local_ip": true, "real_remote_ip": true, "real_local_port": true, "real_remote_port": true,
+	varOriginalUser: true, varAuthUser: true, "listener": true, varLocalName: true, "ssl_ja3": true, "ssl_ja3_hash": true,
 	"ssl_client_cert_fp": true, "ssl_client_cert_pubkey_fp": true}
 
 // vxProviders are the providers dovproxy ports, with the keys it knows; nil knows any key.
 var vxProviders = map[string]map[string]bool{
-	"event":    nil,
-	"generate": {"guid": true, "guid128": true, "uuid": true, "uuid:record": true, "uuid:compact": true, "uuid:microsoft": true},
-	"system":   {"hostname": true, "os": true, "os-version": true, "cpu_count": true},
-	"dovecot":  {"name": true, "version": true, "support-url": true, "support-email": true, "revision": true},
-	"date":     {"year": true, "month": true, "day": true},
-	"time":     {"hour": true, "min": true, "minute": true, "sec": true, "second": true, "us": true, "usec": true, "unix": true},
-	"passdb":   nil,
+	"event":     nil,
+	"generate":  {"guid": true, "guid128": true, "uuid": true, "uuid:record": true, "uuid:compact": true, "uuid:microsoft": true},
+	provSystem:  {sysHostname: true, "os": true, "os-version": true, "cpu_count": true},
+	provDovecot: {"name": true, "version": true, "support-url": true, "support-email": true, "revision": true},
+	"date":      {"year": true, "month": true, "day": true},
+	"time":      {"hour": true, "min": true, "minute": true, "sec": true, "second": true, "us": true, "usec": true, "unix": true},
+	"passdb":    nil,
 }
 
 // vxDovecotFilters are the filters of Dovecot 2.4.5's lib-var-expand, in
@@ -403,16 +403,17 @@ var vxDovecotFilters = func() map[string]bool {
 // home, which come from a login process's environment and ids.
 func vxRefused(name string) bool {
 	prov, _, _ := strings.Cut(name, ":")
-	return name == "home" || prov == "env" && name != prov || prov == "process" && name != prov
+	return name == varHome || prov == "env" && name != prov || prov == "process" && name != prov
 }
 
 // vxNotPorted is dovproxy's text for the first variable dovproxy does not have or the
 // first of Dovecot's filters in progs that dovproxy does not port, or "". A first name
-// that is a variable is looked up and runs no filter.
-func vxNotPorted(progs []vxProgram) string {
+// that is a variable is looked up and runs no filter. With ownHome, home is a variable
+// like any other.
+func vxNotPorted(progs []vxProgram, ownHome bool) string {
 	names, _ := vxProgNames(progs)
 	for _, n := range names {
-		if vxRefused(n) {
+		if vxRefused(n) && (n != varHome || !ownHome) {
 			return fmt.Sprintf("%%{%s} is not supported by dovproxy", n)
 		}
 	}
@@ -432,12 +433,44 @@ func vxNotPorted(progs []vxProgram) string {
 // VarExpandCheck parses a setting's value and fails for a filter or arithmetic
 // dovproxy does not port. An unknown variable or function fails in the expansion, as in
 // Dovecot.
-func VarExpandCheck(setting, value string) error {
+func VarExpandCheck(setting, value string) error { return varExpandCheck(setting, value, false) }
+
+// LMTPVarExpandCheck is VarExpandCheck for a setting Dovecot's lmtp reads, whose tables
+// decide on home themselves.
+func LMTPVarExpandCheck(setting, value string) error { return varExpandCheck(setting, value, true) }
+
+// LMTPAnyVarExpandCheck is LMTPVarExpandCheck for a string Dovecot's lmtp reads that
+// dovproxy has no use for: a filter dovproxy does not port passes after the first
+// statement, and so does a process or env variable lib-var-expand never fails for, with
+// no filter after it. A first statement with arguments runs as a function in Dovecot.
+func LMTPAnyVarExpandCheck(setting, value string) error {
 	progs, err := parseVarExpand(value)
 	if err != nil {
-		return fmt.Errorf("%s: %v", setting, err)
+		return fmt.Errorf("%s: %w", setting, err)
 	}
-	if msg := vxNotPorted(progs); msg != "" {
+	for _, p := range progs {
+		if len(p.stmts) > 0 {
+			if st := p.stmts[0]; st.args != nil && vxDovecotFilters[st.fn] && !vxFilters[st.fn] {
+				return fmt.Errorf("%s: filter '%s' is not supported by dovproxy", setting, st.fn)
+			}
+		}
+		names, _ := vxProgNames([]vxProgram{p})
+		bare := len(p.stmts) == 1 && p.stmts[0].args == nil && vxAnyValue(p.stmts[0].fn)
+		for _, n := range names {
+			if vxRefused(n) && n != varHome && !bare {
+				return fmt.Errorf("%s: %%{%s} is not supported by dovproxy", setting, n)
+			}
+		}
+	}
+	return nil
+}
+
+func varExpandCheck(setting, value string, ownHome bool) error {
+	progs, err := parseVarExpand(value)
+	if err != nil {
+		return fmt.Errorf("%s: %w", setting, err)
+	}
+	if msg := vxNotPorted(progs, ownHome); msg != "" {
 		return fmt.Errorf("%s: %s", setting, msg)
 	}
 	return nil
@@ -453,7 +486,7 @@ func vxUnported(setting, value string) error {
 		}
 		return nil
 	}
-	if msg := vxNotPorted(progs); msg != "" {
+	if msg := vxNotPorted(progs, false); msg != "" {
 		return &doveconf.NotPorted{Msg: fmt.Sprintf("%s: %s", setting, msg)}
 	}
 	return nil
@@ -485,10 +518,10 @@ func vxProgNames(progs []vxProgram) (names []string, dynamic bool) {
 				switch {
 				case a.kind == vxVar:
 					names = append(names, a.s)
-					if st.fn == "lookup" && j == 0 {
+					if st.fn == filterLookup && j == 0 {
 						dynamic = true
 					}
-				case st.fn == "lookup" && j == 0 && a.kind == vxString:
+				case st.fn == filterLookup && j == 0 && a.kind == vxString:
 					names = append(names, a.s)
 				}
 			}
@@ -501,7 +534,7 @@ func vxProgNames(progs []vxProgram) (names []string, dynamic bool) {
 // process: the system and dovecot providers.
 func vxLoadTime(name string) bool {
 	prov, _, _ := strings.Cut(name, ":")
-	return (prov == "system" || prov == "dovecot") && strings.Contains(name, ":")
+	return (prov == provSystem || prov == provDovecot) && strings.Contains(name, ":")
 }
 
 // varExpand expands value with the variables vars gives, as var_expand_program_execute does.
@@ -532,6 +565,14 @@ func varExpand(value string, vars map[string]string) (string, error) {
 // client's expansion has.
 const vxPassdb = "\x00passdb"
 
+// vxUserdb in a variable table is mail-storage-service's userdb provider, which gives
+// an empty value for any field when there are no userdb fields.
+const vxUserdb = "\x00userdb"
+
+// vxOwnHome in a variable table makes home one of its variables, there or not, as in
+// the tables of Dovecot's lmtp.
+const vxOwnHome = "\x00home"
+
 // vxRefusedError ends an expansion at once: a default() does not clear it.
 type vxRefusedError struct{ name string }
 
@@ -539,8 +580,22 @@ func (e vxRefusedError) Error() string {
 	return fmt.Sprintf("%%{%s} is not supported by dovproxy", e.name)
 }
 
+// vxAny in a variable table lets a value dovproxy has no use for read the process and
+// env variables lib-var-expand never fails for, and pass a filter dovproxy does not port
+// its input.
+const vxAny = "\x00any"
+
+// vxAnyValue is a process or env variable lib-var-expand never fails for.
+func vxAnyValue(name string) bool {
+	prov, key, ok := strings.Cut(name, ":")
+	return ok && (prov == "env" && key != "" || prov == "process" && (key == "pid" || key == "uid" || key == "gid"))
+}
+
 func vxLookup(name string, vars map[string]string) (string, error) {
-	if vxRefused(name) {
+	if _, any := vars[vxAny]; any && vxAnyValue(name) {
+		return "", nil
+	}
+	if _, own := vars[vxOwnHome]; vxRefused(name) && (name != varHome || !own) {
 		return "", vxRefusedError{name}
 	}
 	if prov, key, ok := strings.Cut(name, ":"); ok {
@@ -549,23 +604,28 @@ func vxLookup(name string, vars map[string]string) (string, error) {
 		switch prov {
 		case "passdb":
 			if _, ok := vars[vxPassdb]; !ok {
-				return "", fmt.Errorf("Unsupported prefix '%s'", prov)
+				return "", textError(fmt.Sprintf("Unsupported prefix '%s'", prov))
 			}
 			// client_var_expand_func_passdb: the first auth_passdb_args entry "key=".
 			return vars[name], nil
+		case "userdb":
+			if _, ok := vars[vxUserdb]; !ok {
+				return "", textError(fmt.Sprintf("Unsupported prefix '%s'", prov))
+			}
+			return "", nil
 		case "event":
 			var ok bool
 			if v, ok = vars[name]; !ok {
-				err = fmt.Errorf("No such field '%s' in event", key)
+				err = textError(fmt.Sprintf("No such field '%s' in event", key))
 			}
-		case "system", "dovecot", "date", "time", "generate":
+		case provSystem, provDovecot, "date", "time", "generate":
 			v, err = vxProvide(prov, key, vars)
 		default:
-			return "", fmt.Errorf("Unsupported prefix '%s'", prov)
+			return "", textError(fmt.Sprintf("Unsupported prefix '%s'", prov))
 		}
 		if err != nil {
 			// call_value_provider prefixes a provider's error with its name.
-			return "", fmt.Errorf("%s: %v", prov, err)
+			return "", fmt.Errorf("%s: %w", prov, err)
 		}
 		return v, nil
 	}
@@ -575,7 +635,7 @@ func vxLookup(name string, vars map[string]string) (string, error) {
 	if v, ok := vars[name]; ok {
 		return v, nil
 	}
-	return "", fmt.Errorf("Unknown variable '%s'", name)
+	return "", textError(fmt.Sprintf("Unknown variable '%s'", name))
 }
 
 func vxProvide(prov, key string, vars map[string]string) (string, error) {
@@ -587,38 +647,29 @@ func vxProvide(prov, key string, vars map[string]string) (string, error) {
 		g := guid128Generate()
 		return hex.EncodeToString(g[:]), nil
 	case "generate:uuid", "generate:uuid:record", "generate:uuid:compact", "generate:uuid:microsoft":
-		var u [16]byte
-		rand.Read(u[:])
-		u[6] = u[6]&0x0f | 0x40
-		u[8] = u[8]&0xbf | 0x80
-		h := hex.EncodeToString(u[:])
-		rec := h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+		u, err := uuid.NewRandom()
+		if err != nil {
+			return "", err
+		}
 		switch key {
 		case "uuid:compact":
-			return h, nil
+			return hex.EncodeToString(u[:]), nil
 		case "uuid:microsoft":
-			return "{" + rec + "}", nil
+			return "{" + u.String() + "}", nil
 		}
-		return rec, nil
+		return u.String(), nil
 	case "system:hostname":
 		return hostname, nil
 	case "system:os", "system:os-version":
-		var u syscall.Utsname
-		if err := syscall.Uname(&u); err != nil {
+		var u unix.Utsname
+		if err := unix.Uname(&u); err != nil {
 			return "", err
 		}
 		f := u.Sysname[:]
 		if key == "os-version" {
 			f = u.Release[:]
 		}
-		var b []byte
-		for _, c := range f {
-			if c == 0 {
-				break
-			}
-			b = append(b, byte(c))
-		}
-		return string(b), nil
+		return unix.ByteSliceToString(f), nil
 	case "system:cpu_count":
 		return strconv.Itoa(runtime.NumCPU()), nil
 	case "dovecot:name":
@@ -649,7 +700,7 @@ func vxProvide(prov, key string, vars map[string]string) (string, error) {
 		ns := now.UnixNano()
 		return fmt.Sprintf("%d.%09d", ns/1e9, ns%1e9), nil
 	}
-	return "", fmt.Errorf("Unsupported field '%s'", key)
+	return "", textError(fmt.Sprintf("Unsupported field '%s'", key))
 }
 
 // vxRun follows var_expand_execute_stmt for one filter list, with the parameter
@@ -672,8 +723,24 @@ func vxRun(stmts []vxStmt, vars map[string]string) (string, error) {
 			delayed = err
 		}
 		if !vxFilters[st.fn] {
+			if _, any := vars[vxAny]; i != 0 && any && vxDovecotFilters[st.fn] {
+				for _, a := range st.args {
+					if a.kind != vxVar {
+						continue
+					}
+					if _, err := vxLookup(a.s, vars); err != nil {
+						set = false
+						if stateDelayed != nil {
+							return "", stateDelayed
+						}
+						stateDelayed = fmt.Errorf("%s: %w", st.fn, err)
+						break
+					}
+				}
+				continue
+			}
 			if i != 0 {
-				return "", fmt.Errorf("No such function '%s'", st.fn)
+				return "", textError(fmt.Sprintf("No such function '%s'", st.fn))
 			}
 			stateDelayed = delayed
 			continue
@@ -688,13 +755,13 @@ func vxRun(stmts []vxStmt, vars map[string]string) (string, error) {
 			if stateDelayed != nil {
 				return "", stateDelayed
 			}
-			delayed = fmt.Errorf("%s: %v", st.fn, err)
+			delayed = fmt.Errorf("%s: %w", st.fn, err)
 		}
 		stateDelayed = delayed
 	}
 	if !set {
 		if stateDelayed == nil {
-			stateDelayed = errors.New("No value")
+			stateDelayed = textError("No value")
 		}
 		return "", stateDelayed
 	}
@@ -713,12 +780,12 @@ func vxFilter(st vxStmt, vars map[string]string, transfer *string, set *bool) er
 		return a.s, nil
 	}
 	switch st.fn {
-	case "lookup":
+	case filterLookup:
 		if st.args == nil {
-			return errors.New("Missing name to lookup")
+			return textError("Missing name to lookup")
 		}
 		if st.args[0].key != "" {
-			return fmt.Errorf("Unsupported key '%s'", st.args[0].key)
+			return textError(fmt.Sprintf("Unsupported key '%s'", st.args[0].key))
 		}
 		*set = false
 		var name string
@@ -741,10 +808,10 @@ func vxFilter(st vxStmt, vars map[string]string, transfer *string, set *bool) er
 		*transfer, *set = v, true
 	case "literal":
 		if st.args == nil {
-			return errors.New("Missing parameters")
+			return textError("Missing parameters")
 		}
 		if st.args[0].key != "" {
-			return fmt.Errorf("Unsupported key '%s'", st.args[0].key)
+			return textError(fmt.Sprintf("Unsupported key '%s'", st.args[0].key))
 		}
 		v, err := anyOrVar(st.args[0])
 		if err != nil {
@@ -758,32 +825,32 @@ func vxFilter(st vxStmt, vars map[string]string, transfer *string, set *bool) er
 		v := ""
 		if st.args != nil {
 			if st.args[0].key != "" {
-				return fmt.Errorf("Unsupported key '%s'", st.args[0].key)
+				return textError(fmt.Sprintf("Unsupported key '%s'", st.args[0].key))
 			}
 			var err error
 			if v, err = anyOrVar(st.args[0]); err != nil {
 				return err
 			}
 			if len(st.args) > 1 {
-				return errors.New("Too many positional parameters")
+				return textError("Too many positional parameters")
 			}
 		}
 		*transfer, *set = v, true
-	case "lower", "upper", "username", "domain":
+	case filterLower, filterUpper, filterUsername, filterDomain:
 		if st.args != nil {
 			if st.args[0].key != "" {
-				return fmt.Errorf("Unsupported key '%s'", st.args[0].key)
+				return textError(fmt.Sprintf("Unsupported key '%s'", st.args[0].key))
 			}
-			return errors.New("Too many positional parameters")
+			return textError("Too many positional parameters")
 		}
 		if !*set {
-			return errors.New("No value to " + map[string]string{"lower": "lower", "upper": "upper",
-				"username": "get username from", "domain": "get domain from"}[st.fn])
+			return errors.New("No value to " + map[string]string{filterLower: "lower", filterUpper: "upper",
+				filterUsername: "get username from", filterDomain: "get domain from"}[st.fn])
 		}
 		switch st.fn {
-		case "lower":
+		case filterLower:
 			*transfer = doveconf.ASCIILower(*transfer)
-		case "upper":
+		case filterUpper:
 			b := []byte(*transfer)
 			for i, c := range b {
 				if c >= 'a' && c <= 'z' {
@@ -791,9 +858,9 @@ func vxFilter(st vxStmt, vars map[string]string, transfer *string, set *bool) er
 				}
 			}
 			*transfer = string(b)
-		case "username":
+		case filterUsername:
 			*transfer, _, _ = strings.Cut(*transfer, "@")
-		case "domain":
+		case filterDomain:
 			_, *transfer, _ = strings.Cut(*transfer, "@")
 		}
 	}
@@ -808,7 +875,7 @@ func utf8CharN(b string, size int) int {
 	if c < 0x80 {
 		return 1
 	}
-	n := 1
+	var n int
 	switch {
 	case c < 0xc2:
 		return -1
@@ -916,7 +983,7 @@ func guidGenerate() string {
 	} else {
 		guidTS = guidTS.Add(time.Nanosecond)
 	}
-	return fmt.Sprintf("%08x%08x.%x.%s", uint32(guidTS.Nanosecond()), guidTS.Unix(), os.Getpid(), hostname)
+	return fmt.Sprintf("%08x%08x.%x.%s", guidTS.Nanosecond(), guidTS.Unix(), os.Getpid(), hostname)
 }
 
 // guid128Generate is guid_128_generate: the time, the pid and the last four bytes of
@@ -931,9 +998,9 @@ func guid128Generate() [16]byte {
 		guid128TS = guid128TS.Add(time.Nanosecond)
 	}
 	var g [16]byte
-	binary.LittleEndian.PutUint32(g[0:], uint32(guid128TS.Nanosecond()))
-	binary.LittleEndian.PutUint32(g[4:], uint32(guid128TS.Unix()))
-	binary.LittleEndian.PutUint32(g[8:], uint32(os.Getpid()))
+	binary.LittleEndian.PutUint32(g[0:], uint32(int64(guid128TS.Nanosecond())&0xffffffff))
+	binary.LittleEndian.PutUint32(g[4:], uint32(guid128TS.Unix()&0xffffffff))
+	binary.LittleEndian.PutUint32(g[8:], uint32(int64(os.Getpid())&0xffffffff))
 	h := sha1.Sum([]byte(hostname))
 	copy(g[12:], h[len(h)-4:])
 	return g
@@ -946,7 +1013,7 @@ func MasterExpand(setting, value string) (string, error) {
 	if err := vxUnported(setting, value); err != nil {
 		return "", err
 	}
-	return varExpand(value, map[string]string{"event:protocol": "master"})
+	return varExpand(value, map[string]string{varEventProtocol: "master"})
 }
 
 // StartupExpand expands a master_service setting as master_service_settings_read does in
@@ -957,9 +1024,9 @@ func StartupExpand(setting, value, proto string) (string, error) {
 	if err := vxUnported(setting, value); err != nil {
 		return "", err
 	}
-	v, err := varExpand(value, map[string]string{"event:protocol": proto})
+	v, err := varExpand(value, map[string]string{varEventProtocol: proto})
 	if err != nil {
-		return "", fmt.Errorf("master_service settings: Failed to parse configuration: Failed to expand %s setting variables: %v", setting, err)
+		return "", fmt.Errorf("master_service settings: Failed to parse configuration: Failed to expand %s setting variables: %w", setting, err)
 	}
 	return v, nil
 }

@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
@@ -16,41 +17,50 @@ import (
 // empty and SNI when name is not empty.
 func rawHello(vers uint16, sv []uint16, name string) []byte {
 	ext := func(t uint16, d []byte) []byte {
-		return append([]byte{byte(t >> 8), byte(t), byte(len(d) >> 8), byte(len(d))}, d...)
+		e := append(binary.BigEndian.AppendUint16(nil, t), chU16(len(d))...)
+		return append(e, d...)
 	}
 	exts := ext(10, []byte{0, 4, 0, 29, 0, 23})
 	exts = append(exts, ext(11, []byte{1, 0})...)
 	exts = append(exts, ext(13, []byte{0, 4, 4, 3, 8, 4})...)
 	if len(sv) > 0 {
-		d := []byte{byte(2 * len(sv))}
+		d := []byte{testU8(2 * len(sv))}
 		for _, v := range sv {
-			d = append(d, byte(v>>8), byte(v))
+			d = binary.BigEndian.AppendUint16(d, v)
 		}
 		exts = append(exts, ext(43, d)...)
 	}
 	if name != "" {
-		n := append([]byte{0, byte(len(name) >> 8), byte(len(name))}, name...)
-		exts = append(exts, ext(0, append([]byte{byte(len(n) >> 8), byte(len(n))}, n...))...)
+		n := append([]byte{0}, chU16(len(name))...)
+		n = append(n, name...)
+		exts = append(exts, ext(0, append(chU16(len(n)), n...))...)
 	}
-	body := []byte{byte(vers >> 8), byte(vers)}
+	body := binary.BigEndian.AppendUint16(nil, vers)
 	body = append(body, make([]byte, 32)...)
-	body = append(body, 0, 0, 6, 0xc0, 0x2b, 0x13, 0x01, 0x00, 0x2f, 1, 0, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, 0, 0, 6, 0xc0, 0x2b, 0x13, 0x01, 0x00, 0x2f, 1, 0)
+	body = append(body, chU16(len(exts))...)
 	body = append(body, exts...)
-	hs := append([]byte{1, 0, byte(len(body) >> 8), byte(len(body))}, body...)
-	return append([]byte{0x16, 3, 1, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+	hs := append([]byte{1, 0}, chU16(len(body))...)
+	hs = append(hs, body...)
+	rec := append([]byte{0x16, 3, 1}, chU16(len(hs))...)
+	return append(rec, hs...)
 }
 
 // firstRecord sends hello to an imaps harness and reads the first 7 bytes of the reply.
 func firstRecord(t *testing.T, hello []byte, opts ...func(*Deps, *Config)) []byte {
 	t.Helper()
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, append([]func(*Deps, *Config){withTLS(t)}, opts...)...)
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	nc.Write(hello)
+	defer func() { _ = nc.Close() }()
+	if err := nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nc.Write(hello); err != nil {
+		t.Fatal(err)
+	}
 	b := make([]byte, 7)
 	n, _ := io.ReadFull(nc, b)
 	return b[:n]

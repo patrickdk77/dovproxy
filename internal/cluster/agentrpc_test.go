@@ -1,0 +1,459 @@
+package cluster
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"dovproxy/internal/config"
+
+	"github.com/hashicorp/raft"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
+)
+
+func (c *testCluster) agentClient(t *testing.T) *AgentClient {
+	t.Helper()
+	cl := c.opts[0].Config
+	tl, err := LoadTLS(&cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl.Raft.Peers = c.peerList(len(c.nodes))
+	ac := NewAgentClient(cl, tl, nil, c.opts[0].Log)
+	t.Cleanup(ac.Close)
+	return ac
+}
+
+func reportOf(r AgentReport) func() AgentReport { return func() AgentReport { return r } }
+
+func TestAgentLeaseAndWatch(t *testing.T) {
+	c, n, ls := manualLeader(t, nil)
+	ac := c.agentClient(t)
+	ctx := t.Context()
+	if _, err := n.Assign(ctx, "alice@example.com", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b9"})); err == nil || !strings.Contains(err.Error(), "not in the table") {
+		t.Fatalf("renewal for an unknown backend: %v", err)
+	}
+	idx, ttl, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1", Dovecot: "42", Storage: StorageReport{State: StorageReportOK}}))
+	if err != nil || idx == 0 || ttl != n.ttl() {
+		t.Fatalf("renew %d %s %v, want the leader's TTL %s", idx, ttl, err, n.ttl())
+	}
+	ls.mu.Lock()
+	rec := ls.agents["b1"]
+	ls.mu.Unlock()
+	if rec == nil || time.Since(rec.renewed) > time.Second || rec.report.Dovecot != "42" {
+		t.Fatalf("the leader's record %+v", rec)
+	}
+	w, err := ac.Watch(ctx, WatchRequest{ID: "b1"})
+	if err != nil || !w.Reset || len(w.Users) != 1 || w.Users[0].User != "alice@example.com" || w.Index < idx {
+		t.Fatalf("first watch %+v %v", w, err)
+	}
+	got := make(chan WatchResponse, 1)
+	go func() {
+		r, _ := ac.Watch(ctx, WatchRequest{ID: "b1", Index: w.Index})
+		got <- r
+	}()
+	waitUntil(t, 5*time.Second, "the watch's index at the leader", func() bool {
+		ls.mu.Lock()
+		defer ls.mu.Unlock()
+		return ls.agents["b1"].index == w.Index
+	})
+	if _, err = n.Assign(ctx, "bob@example.com", "b2"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-got:
+		if r.Reset || len(r.Users) != 1 || r.Users[0] != (AgentUser{User: "bob@example.com", Backend: "b2", Epoch: 1, State: StateActive}) {
+			t.Fatalf("delta %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watch did not return on a change")
+	}
+	start := time.Now()
+	r, err := ac.Watch(ctx, WatchRequest{ID: "b1", Index: n.fsm.Applied()})
+	if err != nil || len(r.Users) != 0 || time.Since(start) < n.ttl()/2-100*time.Millisecond {
+		t.Fatalf("an idle watch: %+v %v after %s", r, err, time.Since(start))
+	}
+}
+
+func TestAgentClientFindsTheLeader(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.startStatic(3, 3)
+	c.waitLeases(0, 1, 2)
+	if l := c.leader(); l == c.nodes[0] {
+		to := c.nodes[1]
+		if err := waitFuture(t.Context(), l.raft().LeadershipTransferToServer(raft.ServerID(to.self()), raft.ServerAddress(to.cfg.Load().Raft.Listen))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, 10*time.Second, "a leader other than the first peer", func() bool {
+		l := c.leader()
+		return l != nil && l != c.nodes[0] && l.ls.Load() != nil && l.ls.Load().term == l.raft().CurrentTerm()
+	})
+	ac := c.agentClient(t)
+	for range 3 {
+		if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := c.leader()
+	ls := l.ls.Load()
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	if ls.agents["b1"] == nil {
+		t.Fatal("the leader has no renewal from b1's agent")
+	}
+}
+
+func TestLeaseWithTheAgentsRules(t *testing.T) {
+	var applied uint64
+	var mu sync.Mutex
+	l := NewLease(func() time.Duration { return time.Second }, func(context.Context) (uint64, time.Duration, error) { return 5, 0, nil },
+		func(ctx context.Context, idx uint64) error {
+			for {
+				mu.Lock()
+				ok := applied >= idx
+				mu.Unlock()
+				if ok {
+					return nil
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+		}, nil)
+	if ok, _, _ := l.Valid(time.Now()); ok {
+		t.Fatal("a new lease is valid")
+	}
+	if l.k.once(t.Context()) {
+		t.Fatal("a renewal counted before the copy reached the commit index")
+	}
+	mu.Lock()
+	applied = 5
+	mu.Unlock()
+	if !l.k.once(t.Context()) {
+		t.Fatal("a renewal did not count")
+	}
+	if ok, _, _ := l.Valid(time.Now()); !ok {
+		t.Fatal("the lease is not valid after a renewal")
+	}
+}
+
+// dnsResolver answers from its maps. A name in nx gets the error net.Resolver gives a
+// name with no record of the type asked.
+type dnsResolver struct {
+	mu    sync.Mutex
+	srv   map[string][]*net.SRV
+	hosts map[string][]string
+	nx    map[string]bool
+	err   error
+}
+
+func (r *dnsResolver) LookupSRV(_ context.Context, service, proto, name string) (string, []*net.SRV, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return "", nil, r.err
+	}
+	q := "_" + service + "._" + proto + "." + name
+	if r.nx[q] {
+		return "", nil, &net.DNSError{Err: "no such host", Name: q, IsNotFound: true}
+	}
+	return "", slices.Clone(r.srv[q]), nil
+}
+
+func (r *dnsResolver) LookupHost(_ context.Context, host string) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hosts[host], nil
+}
+
+func TestDNSBackends(t *testing.T) {
+	c := newTestCluster(t, 1)
+	cl := c.clusterConfig(0, c.peerList(1), 1)
+	r := &dnsResolver{srv: map[string][]*net.SRV{
+		"_imap._tcp.mail.example": {{Target: "dovecot-0.mail.example.", Port: 143}, {Target: "dovecot-1.mail.example.", Port: 143}},
+		"_imap._tcp.arch.example": {{Target: "arch-0.arch.example.", Port: 143}},
+	}, hosts: map[string][]string{"dovecot-0.mail.example": {"192.0.2.31"}, "dovecot-1.mail.example": {"192.0.2.33", "192.0.2.32"}, "arch-0.arch.example": {"192.0.2.41"}}}
+	n := c.start(0, cl, func(o *Options) {
+		o.Backends, o.Resolver = nil, r
+		o.DNS = config.BackendDNSList{{Name: "mail.example"}, {Name: "arch.example", Group: "archive"}}
+	})
+	waitUntil(t, 20*time.Second, "the DNS backends", func() bool { return len(n.fsm.BackendRows()) == 3 })
+	for _, w := range []BackendRow{{ID: "arch-0", Address: "192.0.2.41", Group: "archive"}, {ID: "dovecot-0", Address: "192.0.2.31"}, {ID: "dovecot-1", Address: "192.0.2.32"}} {
+		got, _ := n.fsm.Backend(w.ID)
+		if got.Address != w.Address || got.Group != w.Group || got.Source != SourceDNS || got.Weight != 1 {
+			t.Errorf("%s: %+v", w.ID, got)
+		}
+	}
+	c.waitLeases(0)
+	if _, err := n.Assign(t.Context(), "alice@example.com", "dovecot-1"); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.err = fmt.Errorf("SERVFAIL")
+	r.mu.Unlock()
+	n.reconcileBackends(t.Context())
+	if len(n.fsm.BackendRows()) != 3 {
+		t.Fatal("a failed lookup changed the table")
+	}
+	r.mu.Lock()
+	r.err = nil
+	r.nx = map[string]bool{"_imap._tcp.mail.example": true}
+	r.mu.Unlock()
+	n.reconcileBackends(t.Context())
+	if _, ok := n.fsm.Backend("dovecot-0"); ok {
+		t.Fatal("a DNS backend with no users stays after its record went")
+	}
+	if got, ok := n.fsm.Backend("dovecot-1"); !ok || got.Present {
+		t.Fatalf("a DNS backend with users that left DNS: %+v %v", got, ok)
+	}
+	idx := n.fsm.Applied()
+	n.reconcileBackends(t.Context())
+	if n.fsm.Applied() != idx {
+		t.Fatal("a reconcile with nothing new committed an entry")
+	}
+	r.mu.Lock()
+	r.srv["_imap._tcp.arch.example"] = append(r.srv["_imap._tcp.arch.example"], &net.SRV{Target: "arch-1.arch.example.", Port: 143})
+	r.mu.Unlock()
+	n.reconcileBackends(t.Context())
+	if _, ok := n.fsm.Backend("arch-0"); !ok || len(n.fsm.BackendRows()) != 2 {
+		t.Fatalf("a target with no address changed the table: %+v", n.fsm.BackendRows())
+	}
+}
+
+func TestBackendMetrics(t *testing.T) {
+	_, n, _ := manualLeader(t, nil)
+	mustCommit(t, n, opBackendHealth, backendCmd{ID: "b2", Value: HealthDown, At: time.Now()})
+	mustCommit(t, n, opBackendAdmin, backendCmd{ID: "b3", Value: AdminDraining})
+	mustCommit(t, n, opBackendLease, backendCmd{ID: "b1", Value: LeaseValid, At: time.Now()})
+	want := `
+# HELP dovproxy_backend_health 1 for each backend's health in the cluster's table, 0 for the other: up or down.
+# TYPE dovproxy_backend_health gauge
+dovproxy_backend_health{backend="b1",health="down"} 0
+dovproxy_backend_health{backend="b1",health="up"} 1
+dovproxy_backend_health{backend="b2",health="down"} 1
+dovproxy_backend_health{backend="b2",health="up"} 0
+dovproxy_backend_health{backend="b3",health="down"} 0
+dovproxy_backend_health{backend="b3",health="up"} 1
+`
+	if err := testutil.CollectAndCompare(n.m, strings.NewReader(want), "dovproxy_backend_health"); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []struct{ name, labels string }{
+		{"dovproxy_backend_admin_state", `backend="b3",state="draining"`},
+		{"dovproxy_backend_lease", `backend="b1",state="valid"`},
+		{"dovproxy_backend_lease", `backend="b2",state="none"`},
+	} {
+		out, err := testutil.CollectAndFormat(n.m, expfmt.TypeTextPlain, kv.name)
+		if err != nil || !strings.Contains(string(out), kv.name+"{"+kv.labels+"} 1") {
+			t.Errorf("%s{%s} is not 1:\n%s %v", kv.name, kv.labels, out, err)
+		}
+	}
+}
+
+// The client forgets a leader that does not answer, and a peer that takes connections
+// but never finishes the handshake costs one attempt its share of the time only.
+func TestAgentClientOutlastsADeadLeader(t *testing.T) {
+	c, _, _ := manualLeader(t, nil)
+	ac := c.agentClient(t)
+	bh, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort("127.0.0.9", strconv.Itoa(c.port[1])))
+	if err != nil {
+		t.Skipf("no second loopback address: %v", err)
+	}
+	var held []net.Conn
+	var hmu sync.Mutex
+	go func() {
+		for {
+			conn, err := bh.Accept()
+			if err != nil {
+				return
+			}
+			hmu.Lock()
+			held = append(held, conn)
+			hmu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = bh.Close()
+		hmu.Lock()
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+		hmu.Unlock()
+	})
+	dead := bh.Addr().String()
+	live := ac.cfg.Raft.Peers
+	ac.cfg.Raft.Peers = append([]config.ClusterPeer{{ID: "p9", Address: net.JoinHostPort("127.0.0.9", strconv.Itoa(c.port[0]))}}, live...)
+	ac.mu.Lock()
+	ac.leader, ac.peers = dead, 2
+	ac.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+		t.Fatalf("a renewal with a dead leader cached: %v after %s", err, time.Since(start))
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the renewal took %s of its 4s", took)
+	}
+	ac.cfg.Raft.Peers = ac.cfg.Raft.Peers[:1]
+	ac.mu.Lock()
+	ac.leader = dead
+	ac.mu.Unlock()
+	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err == nil {
+		t.Fatal("a renewal with no live peer")
+	}
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.leader != "" {
+		t.Fatalf("the client kept %s, a leader that did not answer", ac.leader)
+	}
+}
+
+// A renewal on the kept-alive connection to a leader that stopped answering ends at
+// its share of the time, which leaves the rest to the other peers.
+func TestAgentRenewalOutlastsAHungLeaderConnection(t *testing.T) {
+	c, _, _ := manualLeader(t, nil)
+	ac := c.agentClient(t)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort("127.0.0.9", strconv.Itoa(c.port[1])))
+	if err != nil {
+		t.Skipf("no second loopback address: %v", err)
+	}
+	cert, err := tls.LoadX509KeyPair(c.pem.cert, c.pem.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hang := make(chan struct{})
+	var calls, conns atomic.Int32
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) > 1 {
+				select {
+				case <-hang:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			_ = json.NewEncoder(w).Encode(leaseResp{CommitIndex: 1, TTLMillis: 2000})
+		}),
+		ConnState: func(_ net.Conn, s http.ConnState) {
+			if s == http.StateNew {
+				conns.Add(1)
+			}
+		},
+	}
+	serveTest(t, srv, tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}))
+	t.Cleanup(func() {
+		close(hang)
+		_ = srv.Close()
+	})
+	ac.cfg.Raft.Peers = append([]config.ClusterPeer{{ID: "p9", Address: net.JoinHostPort("127.0.0.9", strconv.Itoa(c.port[0]))}}, ac.cfg.Raft.Peers...)
+	ac.mu.Lock()
+	ac.leader, ac.peers = ln.Addr().String(), 2
+	ac.mu.Unlock()
+	if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil || calls.Load() != 1 {
+		t.Fatalf("the first renewal, from the peer that still answers: %v, %d requests", err, calls.Load())
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+		t.Fatalf("a renewal with a hung leader connection: %v after %s", err, time.Since(start))
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("the renewal took %s of its 4s", took)
+	}
+	if calls.Load() != 2 || conns.Load() != 1 {
+		t.Fatalf("the hung peer got %d requests on %d connections, want the second on the kept-alive one", calls.Load(), conns.Load())
+	}
+}
+
+// fakePeer serves the RPC port on host with the cluster's certificate: it answers a
+// renewal after delay, or with not_leader when it does not lead.
+func fakePeer(t *testing.T, c *testCluster, host string, leads bool, delay time.Duration) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort(host, strconv.Itoa(c.port[1])))
+	if err != nil {
+		t.Skipf("no loopback address %s: %v", host, err)
+	}
+	cert, err := tls.LoadX509KeyPair(c.pem.cert, c.pem.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !leads {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(rpcErr{Error: "not the leader", Code: codeNotLeader})
+			return
+		}
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+		_ = json.NewEncoder(w).Encode(leaseResp{CommitIndex: 1, TTLMillis: 2000})
+	})}
+	serveTest(t, srv, tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}))
+	t.Cleanup(func() { _ = srv.Close() })
+}
+
+// The leader the agent found last gets half the time a renewal has, so a leader that
+// answers slowly still renews the lease when the other peers answer not_leader.
+func TestAgentRenewalWaitsForASlowLeader(t *testing.T) {
+	c, _, _ := manualLeader(t, nil)
+	ac := c.agentClient(t)
+	hosts := []string{"127.0.0.9", "127.0.0.10", "127.0.0.11", "127.0.0.12", "127.0.0.13"}
+	peers := make([]config.ClusterPeer, 0, len(hosts))
+	for i, h := range hosts {
+		fakePeer(t, c, h, i == 0, 1200*time.Millisecond)
+		peers = append(peers, config.ClusterPeer{ID: fmt.Sprintf("q%d", i), Address: net.JoinHostPort(h, strconv.Itoa(c.port[0]))})
+	}
+	ac.cfg.Raft.Peers = peers
+	ac.mu.Lock()
+	ac.leader, ac.peers = net.JoinHostPort(hosts[0], strconv.Itoa(c.port[1])), len(hosts)
+	ac.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+		t.Fatalf("a renewal with a leader that answers in 1.2s of 4s and four peers: %v after %s", err, time.Since(start))
+	}
+}
+
+// With one peer, the leader the agent found last gets the whole time a renewal has,
+// since no other address is left to try.
+func TestAgentRenewalGivesTheOnlyPeerTheWholeTime(t *testing.T) {
+	c, _, _ := manualLeader(t, nil)
+	ac := c.agentClient(t)
+	host := "127.0.0.14"
+	fakePeer(t, c, host, true, 2600*time.Millisecond)
+	ac.cfg.Raft.Peers = []config.ClusterPeer{{ID: "q0", Address: net.JoinHostPort(host, strconv.Itoa(c.port[0]))}}
+	ac.mu.Lock()
+	ac.leader, ac.peers = net.JoinHostPort(host, strconv.Itoa(c.port[1])), 1
+	ac.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+		t.Fatalf("a renewal with one peer that answers in 2.6s of 4s: %v after %s", err, time.Since(start))
+	}
+}

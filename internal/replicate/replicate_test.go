@@ -200,12 +200,8 @@ func TestDoveadmListenerDownPauses(t *testing.T) {
 
 func copyDB(t *testing.T, s *side) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(s.cfg.StateDir, "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	p := filepath.Join(t.TempDir(), "copy.db")
-	os.WriteFile(p, data, 0o600)
+	copyFile(t, filepath.Join(s.cfg.StateDir, "state.db"), p)
 	return p
 }
 
@@ -287,24 +283,45 @@ func TestBurstCommits(t *testing.T) {
 			t.Fatalf("%v commits for a burst of 40 events inside one ttl", got)
 		}
 	})
-	t.Run("both up with peer_ack", func(t *testing.T) {
+	// With both sides up, a commit on one side costs the other side one commit of
+	// its record of that side's db_gen when the next batch brings it, and that
+	// commit adds nothing to db_gen, so nothing comes back. Batches alone cost
+	// nothing, from either side.
+	bothUp := func(t *testing.T, commitOnA bool) {
 		a, b, w := newPair(t, pairOpts{ttl: 800 * time.Millisecond, peerAck: true})
 		a.start()
 		b.start()
 		waitLinked(t, a, b)
+		a.change(w, "wa", "m")
+		b.change(w, "wb", "m")
+		waitUntil(t, 10*time.Second, "both records current", func() bool {
+			return len(w.syncsOf("")) == 2 && peerGenOf(a, dbIDOf(b)) == b.r.st.gen.Load() && peerGenOf(b, dbIDOf(a)) == a.r.st.gen.Load()
+		})
 		time.Sleep(time.Second)
 		ba := a.counter("dovproxy_replicate_commits_total", nil)
 		bb := b.counter("dovproxy_replicate_commits_total", nil)
 		for i := range 40 {
-			a.change(w, fmt.Sprintf("u%d", i), "m")
+			a.change(w, fmt.Sprintf("a%d", i), "m")
+			b.change(w, fmt.Sprintf("b%d", i), "m")
 			time.Sleep(5 * time.Millisecond)
+			if commitOnA && i == 10 {
+				a.r.mu.Lock()
+				a.r.dFiles = true
+				a.r.commitLocked("ttl")
+				a.r.mu.Unlock()
+			}
 		}
-		waitUntil(t, 10*time.Second, "synced", func() bool { return len(w.syncsOf("")) == 40 })
+		waitUntil(t, 10*time.Second, "synced", func() bool { return len(w.syncsOf("")) >= 82 })
+		idle(t, a, b)
 		time.Sleep(1500 * time.Millisecond)
-		if ga, gb := a.counter("dovproxy_replicate_commits_total", nil)-ba, b.counter("dovproxy_replicate_commits_total", nil)-bb; ga != 0 || gb != 0 {
-			t.Fatalf("commits a=%v b=%v with both up", ga, gb)
+		ga, gb := a.counter("dovproxy_replicate_commits_total", nil)-ba, b.counter("dovproxy_replicate_commits_total", nil)-bb
+		want := map[bool]float64{false: 0, true: 1}[commitOnA]
+		if ga != want || gb != want {
+			t.Fatalf("commits a=%v b=%v with both up, want %v each", ga, gb, want)
 		}
-	})
+	}
+	t.Run("both up with peer_ack", func(t *testing.T) { bothUp(t, false) })
+	t.Run("both up with peer_ack and a commit on one side", func(t *testing.T) { bothUp(t, true) })
 	t.Run("peer_ack off", func(t *testing.T) {
 		a, b, w := newPair(t, pairOpts{ttl: 800 * time.Millisecond, peerAck: false})
 		a.start()
@@ -340,6 +357,12 @@ func TestBurstCommits(t *testing.T) {
 	})
 }
 
+// commitsBut counts s's commits but those for reason, which write only a record
+// of the other side's db_gen.
+func commitsBut(s *side, reason string) float64 {
+	return s.counter("dovproxy_replicate_commits_total", nil) - s.counter("dovproxy_replicate_commits_total", map[string]string{"reason": reason})
+}
+
 // A side killed inside the ttl, or with acked changes not on disk, loses no
 // queued user and no sync time.
 func TestCrashLosesNothing(t *testing.T) {
@@ -366,7 +389,7 @@ func TestCrashLosesNothing(t *testing.T) {
 				b.start()
 				waitLinked(t, a, b)
 				time.Sleep(200 * time.Millisecond)
-				ca, cb := a.counter("dovproxy_replicate_commits_total", nil), b.counter("dovproxy_replicate_commits_total", nil)
+				ca, cb := commitsBut(a, "peer_gen"), commitsBut(b, "peer_gen")
 				for i := range 10 {
 					a.change(w, fmt.Sprintf("u%d", i), "m")
 				}
@@ -380,7 +403,7 @@ func TestCrashLosesNothing(t *testing.T) {
 					a.change(w, fmt.Sprintf("u%d", i), "m")
 				}
 				waitUntil(t, 5*time.Second, "blocked syncs running", func() bool { return a.counter("dovproxy_replicate_syncs_running", nil) == 3 })
-				if a.counter("dovproxy_replicate_commits_total", nil) != ca || b.counter("dovproxy_replicate_commits_total", nil) != cb {
+				if commitsBut(a, "peer_gen") != ca || commitsBut(b, "peer_gen") != cb {
 					t.Fatal("something committed; the test needs acked changes off disk")
 				}
 				_, _, before := a.state()
@@ -491,8 +514,8 @@ func TestSurvivorSyncsStuckUsersFirst(t *testing.T) {
 				d.crash()
 				d.dv.setListener(false)
 				if lost {
-					os.RemoveAll(d.cfg.StateDir)
-					os.Remove(d.cfg.Events.File)
+					mustRemoveAll(t, d.cfg.StateDir)
+					mustRemove(t, d.cfg.Events.File)
 				}
 				for _, u := range []string{"s1", "s2", "s3"} {
 					delete(w.exitFor, u)
@@ -519,7 +542,7 @@ func TestSurvivorSyncsStuckUsersFirst(t *testing.T) {
 					return true
 				})
 				order := w.syncsOf("")[n:]
-				var users []string
+				users := make([]string, 0, len(order))
 				for _, c := range order {
 					users = append(users, c.side+":"+c.user)
 				}
@@ -605,7 +628,7 @@ func TestEmptyStateCopiesSieveListsFirst(t *testing.T) {
 	w.mu.Unlock()
 	b.sieveEvent("u")
 	time.Sleep(300 * time.Millisecond)
-	os.RemoveAll(a.cfg.StateDir)
+	mustRemoveAll(t, a.cfg.StateDir)
 	a.dv.setListener(true)
 	a.start()
 	waitUntil(t, 10*time.Second, "settled", func() bool {
@@ -701,16 +724,21 @@ func TestRotationKeepsLateWriter(t *testing.T) {
 	waitUntil(t, 5*time.Second, "stats reopen", func() bool { return reopened.Load() > 0 })
 	// The late writer appends to the renamed file.
 	w.addMsg("a", "late", "m")
-	fmt.Fprintf(f, `{"event":"imap_command_finished","fields":{"user":"late"}}`+"\n")
+	if _, err = fmt.Fprintf(f, `{"event":"imap_command_finished","fields":{"user":"late"}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
 	waitUntil(t, 5*time.Second, "late change on b", func() bool { return w.has("b", "late", "m") })
 	ents, _ := filepath.Glob(a.cfg.Events.File + ".*")
 	if len(ents) != 1 {
 		t.Fatalf("rotated files %v while still held", ents)
 	}
 	<-mu
-	late.Close()
+	cerr := late.Close()
 	late = nil
 	mu <- struct{}{}
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
 	waitUntil(t, 5*time.Second, "rotated file deleted", func() bool {
 		e, _ := filepath.Glob(a.cfg.Events.File + ".*")
 		return len(e) == 0
@@ -746,18 +774,17 @@ func TestLinkRejectsOtherCA(t *testing.T) {
 			return c, nil
 		}
 		cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tc}}
-		resp, err := cl.Post("https://"+b.cfg.Listen+"/v1/probe", "application/json", strings.NewReader("{}"))
-		if err == nil {
-			resp.Body.Close()
+		if resp, perr := postProbe(t, cl, b.cfg.Listen); perr == nil {
+			_ = resp.Body.Close()
 			t.Errorf("%s: accepted with HTTP %d", name, resp.StatusCode)
 		}
 	}
 	cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: good}}
-	resp, err := cl.Post("https://"+b.cfg.Listen+"/v1/probe", "application/json", strings.NewReader("{}"))
+	resp, err := postProbe(t, cl, b.cfg.Listen)
 	if err != nil {
 		t.Fatalf("the right certificate: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("probe from a stranger process: HTTP %d", resp.StatusCode)
 	}

@@ -15,8 +15,8 @@ func (e *testEnv) renameSwap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(e.s.ConfigPath, []byte(strings.Replace(string(data), "- id: b1\n", "- id: mail-a\n", 1)), 0o644)
-	os.WriteFile(e.routes, []byte("\"*\": mail-a\n"), 0o644)
+	mustWriteFile(t, e.s.ConfigPath, []byte(strings.Replace(string(data), "- id: b1\n", "- id: mail-a\n", 1)), 0o600)
+	mustWriteFile(t, e.routes, []byte("\"*\": mail-a\n"), 0o600)
 }
 
 // Backend.static and the routing file changed together apply together, from
@@ -24,7 +24,7 @@ func (e *testEnv) renameSwap(t *testing.T) {
 func TestRenameBackendWithDefaultRoute(t *testing.T) {
 	for _, hup := range []bool{false, true} {
 		e := newTestServer(t)
-		os.WriteFile(e.routes, []byte("\"*\": b1\n"), 0o644)
+		mustWriteFile(t, e.routes, []byte("\"*\": b1\n"), 0o600)
 		e.s.checkWatched()
 		e.s.checkWatched()
 		if b, err := e.s.router.Route("carol@example.net"); err != nil || b.ID != "b1" {
@@ -32,7 +32,9 @@ func TestRenameBackendWithDefaultRoute(t *testing.T) {
 		}
 		e.renameSwap(t)
 		if hup {
-			e.s.Reload("SIGHUP")
+			if err := e.s.Reload("SIGHUP"); err != nil {
+				t.Errorf("hup=%v: %v", hup, err)
+			}
 		} else {
 			e.s.checkWatched()
 		}

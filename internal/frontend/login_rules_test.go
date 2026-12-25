@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -172,7 +174,7 @@ func TestXClientAppliesAtOnce(t *testing.T) {
 
 // Only codes Dovecot knows assign the result, and nologin has its own.
 func TestFailCodesDovecotKnows(t *testing.T) {
-	for line, want := range map[string]string{
+	for line, want := range map[string]string{ // #nosec G101 -- the map holds Dovecot's code=pass_expired, not a credential
 		"FAIL\t1\tcode=login_disabled":                         "a NO [AUTHENTICATIONFAILED] Authentication failed.\r\n",
 		"FAIL\t1\tcode=login_disabled\treason=Gone":            "a NO [ALERT] Gone\r\n",
 		"FAIL\t1\tcode=bogus\tcode=authz_fail":                 "a NO [AUTHORIZATIONFAILED] Authorization failed\r\n",
@@ -308,11 +310,11 @@ func scriptedAuth(t *testing.T, rec *recorder, cbType string) string {
 // scriptedAuthMech is scriptedAuth offering the mechanism in mech, a MECH line's fields.
 func scriptedAuthMech(t *testing.T, rec *recorder, cbType, mech string) string {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -320,9 +322,11 @@ func scriptedAuthMech(t *testing.T, rec *recorder, cbType, mech string) string {
 				return
 			}
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
-				c.Write([]byte("VERSION\t1\t3\nMECH\t" + mech + "\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n"))
+				if _, err := io.WriteString(c, "VERSION\t1\t3\nMECH\t"+mech+"\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n"); err != nil {
+					return
+				}
 				for {
 					l, err := r.ReadString('\n')
 					if err != nil {
@@ -331,11 +335,18 @@ func scriptedAuthMech(t *testing.T, rec *recorder, cbType, mech string) string {
 					l = strings.TrimSuffix(l, "\n")
 					rec.add(l)
 					f := strings.Split(l, "\t")
+					var reply string
 					switch f[0] {
 					case "AUTH":
-						c.Write([]byte("CONT\t" + f[1] + "\t" + b64("server-first") + "\tchannel_binding=" + cbType + "\n"))
+						reply = "CONT\t" + f[1] + "\t" + b64("server-first") + "\tchannel_binding=" + cbType + "\n"
 					case "CONT":
-						c.Write([]byte("FAIL\t" + f[1] + "\n"))
+						reply = "FAIL\t" + f[1] + "\n"
+					}
+					if reply == "" {
+						continue
+					}
+					if _, err := io.WriteString(c, reply); err != nil {
+						return
 					}
 				}
 			}()
@@ -346,15 +357,18 @@ func scriptedAuthMech(t *testing.T, rec *recorder, cbType, mech string) string {
 
 func tlsClient(t *testing.T, h *harness, cfg *tls.Config) (*client, *tls.Conn) {
 	t.Helper()
-	raw, err := net.Dial("tcp", h.addr)
+	raw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { raw.Close() })
-	raw.SetDeadline(time.Now().Add(10 * time.Second))
-	if cfg.ServerName == "" {
-		cfg.InsecureSkipVerify = true
+	t.Cleanup(func() { _ = raw.Close() })
+	if err := raw.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
 	}
+	if cfg.ServerName == "" {
+		cfg.ServerName = testNoSNI
+	}
+	cfg.RootCAs = testRoots()
 	tc := tls.Client(raw, cfg)
 	return &client{t: t, c: tc, r: bufio.NewReader(tc)}, tc
 }
@@ -384,12 +398,12 @@ func TestChannelBindingWhenAsked(t *testing.T) {
 			t.Errorf("TLS %x, %s: got %q, want %q", c.version, c.cb, l, c.want)
 		}
 		if !strings.HasPrefix(c.want, "+ ") {
-			cancelled := false
-			for i := 0; i < 100 && !cancelled; i++ {
-				cancelled = slices.ContainsFunc(rec.all(), func(l string) bool { return strings.HasPrefix(l, "CANCEL\t") })
+			canceled := false
+			for i := 0; i < 100 && !canceled; i++ {
+				canceled = slices.ContainsFunc(rec.all(), func(l string) bool { return strings.HasPrefix(l, "CANCEL\t") })
 				time.Sleep(20 * time.Millisecond)
 			}
-			if !cancelled {
+			if !canceled {
 				t.Errorf("TLS %x, %s: no CANCEL", c.version, c.cb)
 			}
 			continue
@@ -416,7 +430,7 @@ func TestALPN(t *testing.T) {
 		{nil, ""}, {[]string{"imap"}, "imap"}, {[]string{"h2", "IMAP"}, "IMAP"}, {[]string{"h2"}, "error"}, {eleven, "error"},
 	} {
 		cl, tc := tlsClient(t, h, &tls.Config{NextProtos: c.protos})
-		err := tc.Handshake()
+		err := tc.HandshakeContext(t.Context())
 		got := tc.ConnectionState().NegotiatedProtocol
 		if err != nil {
 			got = "error"
@@ -444,8 +458,8 @@ func TestALPN(t *testing.T) {
 // A server name that is not a DNS name ends the handshake with unrecognized_name.
 func TestBadServerNameAlert(t *testing.T) {
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t))
-	_, tc := tlsClient(t, h, &tls.Config{ServerName: "mail..example.com", InsecureSkipVerify: true})
-	if err := tc.Handshake(); err == nil || !strings.Contains(err.Error(), "unrecognized name") {
+	_, tc := tlsClient(t, h, &tls.Config{ServerName: "mail..example.com"})
+	if err := tc.HandshakeContext(t.Context()); err == nil || !strings.Contains(err.Error(), "unrecognized name") {
 		t.Errorf("mail..example.com: %v", err)
 	}
 }
@@ -455,18 +469,22 @@ func TestBadServerNameAlert(t *testing.T) {
 func TestNoSNIClearsProxyName(t *testing.T) {
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps_haproxy", SSL: true, HAProxy: true}, labUsers, trustLoopback, withTLS(t))
 	for _, sni := range []string{"", "imap.lab.test"} {
-		raw, err := net.Dial("tcp", h.addr)
+		raw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw.SetDeadline(time.Now().Add(10 * time.Second))
-		raw.Write(proxyV2With(tlv(0x02, []byte("imap.example.com"))))
-		tc := tls.Client(raw, &tls.Config{ServerName: sni, InsecureSkipVerify: true})
+		if err := raw.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Write(proxyV2With(tlv(0x02, []byte("imap.example.com")))); err != nil {
+			t.Fatal(err)
+		}
+		tc := tls.Client(raw, &tls.Config{ServerName: cmp.Or(sni, testNoSNI), RootCAs: testRoots()})
 		cl := &client{t: t, c: tc, r: bufio.NewReader(tc)}
 		cl.line()
 		cl.send("a LOGIN alice@example.com lab-alice-pass\r\n")
 		cl.line()
-		raw.Close()
+		testClose(t, raw)
 	}
 	var names []string
 	for _, l := range h.auth.all() {
@@ -524,17 +542,21 @@ func TestHAProxyAndTLSCertificates(t *testing.T) {
 			opts = append(opts, requireName)
 		}
 		h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps_haproxy", SSL: true, HAProxy: true}, labUsers, opts...)
-		raw, err := net.Dial("tcp", h.addr)
+		raw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := raw.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		var subs [][]byte
 		if c.cn != nil {
 			subs = append(subs, tlv(0x22, c.cn))
 		}
-		raw.Write(proxyV2With(sslTLV(0x05, 0, subs...)))
-		cfg := &tls.Config{InsecureSkipVerify: true}
+		if _, err := raw.Write(proxyV2With(sslTLV(0x05, 0, subs...))); err != nil {
+			t.Fatal(err)
+		}
+		cfg := &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI}
 		if c.crt != nil {
 			crt := *c.crt
 			cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &crt, nil }
@@ -559,7 +581,7 @@ func TestHAProxyAndTLSCertificates(t *testing.T) {
 		if gotUser != c.user {
 			t.Errorf("%s: cert_username %q, want %q", c.name, gotUser, c.user)
 		}
-		raw.Close()
+		testClose(t, raw)
 	}
 }
 
@@ -591,11 +613,11 @@ func TestRefusedProxyHeaderResets(t *testing.T) {
 }
 
 func tlv(typ byte, v []byte) []byte {
-	return append([]byte{typ, byte(len(v) >> 8), byte(len(v))}, v...)
+	return append(append([]byte{typ}, chU16(len(v))...), v...)
 }
 
 func sslTLV(client byte, verify uint32, subs ...[]byte) []byte {
-	v := []byte{client, byte(verify >> 24), byte(verify >> 16), byte(verify >> 8), byte(verify)}
+	v := binary.BigEndian.AppendUint32([]byte{client}, verify)
 	for _, s := range subs {
 		v = append(v, s...)
 	}
@@ -609,7 +631,7 @@ func proxyV2With(tlvs ...[]byte) []byte {
 		body = append(body, t...)
 	}
 	b := []byte("\r\n\r\n\x00\r\nQUIT\n\x21\x11")
-	b = append(b, byte(len(body)>>8), byte(len(body)))
+	b = append(b, chU16(len(body))...)
 	return append(b, body...)
 }
 
@@ -625,7 +647,9 @@ func testCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, string) {
 	}
 	crt, _ := x509.ParseCertificate(der)
 	path := filepath.Join(t.TempDir(), "ca.crt")
-	os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return crt, key, path
 }
 
@@ -646,7 +670,9 @@ func readRestQuiet(c *client, within time.Duration) string {
 	var sb strings.Builder
 	buf := make([]byte, 4096)
 	for {
-		c.c.SetReadDeadline(time.Now().Add(within))
+		if err := c.c.SetReadDeadline(time.Now().Add(within)); err != nil {
+			c.t.Fatal(err)
+		}
 		n, err := c.r.Read(buf)
 		sb.Write(buf[:n])
 		if err != nil {
@@ -658,11 +684,11 @@ func readRestQuiet(c *client, within time.Duration) string {
 // apopAuth lists a private APOP mechanism and fails every request.
 func apopAuth(t *testing.T, rec *recorder) string {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -670,9 +696,11 @@ func apopAuth(t *testing.T, rec *recorder) string {
 				return
 			}
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
-				c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nMECH\tAPOP\tprivate\nSPID\t1234\nCUID\t7\nCOOKIE\t00\nDONE\n"))
+				if _, err := c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nMECH\tAPOP\tprivate\nSPID\t1234\nCUID\t7\nCOOKIE\t00\nDONE\n")); err != nil {
+					return
+				}
 				for {
 					l, err := r.ReadString('\n')
 					if err != nil {
@@ -680,7 +708,9 @@ func apopAuth(t *testing.T, rec *recorder) string {
 					}
 					rec.add(strings.TrimSuffix(l, "\n"))
 					if f := strings.Split(l, "\t"); f[0] == "AUTH" {
-						c.Write([]byte("FAIL\t" + f[1] + "\n"))
+						if _, err := c.Write([]byte("FAIL\t" + f[1] + "\n")); err != nil {
+							return
+						}
 					}
 				}
 			}()
@@ -849,19 +879,21 @@ func TestGroupsAndMinVersionFromContextBeforeSNI(t *testing.T) {
 	}
 	for _, all := range []bool{false, true} {
 		h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t), set(all))
-		_, tc := tlsClient(t, h, &tls.Config{ServerName: "alt.lab.test", InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12,
+		_, tc := tlsClient(t, h, &tls.Config{ServerName: "alt.lab.test", MaxVersion: tls.VersionTLS12, // #nosec G402 -- the test needs a TLS 1.2 peer
 			CurvePreferences: []tls.CurveID{tls.CurveP256}})
-		if err := tc.Handshake(); (err == nil) == all {
+		if err := tc.HandshakeContext(t.Context()); (err == nil) == all {
 			t.Errorf("P-384 and TLSv1.3 for every context %v: TLS 1.2 with P-256 got %v", all, err)
 		}
 	}
 }
 
 // Whether a certificate is asked for follows the context made before SNI;
-// the CA names and the store come with the SNI name's context.
+// the CA names and the store come with the SNI name's context. That context loads no
+// CA where its ssl is no, since ssl_server_settings_check then leaves
+// request_client_cert unparsed, and the image's login processes send no CA names.
 func TestCertRequestFromContextBeforeSNI(t *testing.T) {
 	_, _, caFile := testCA(t)
-	modes := func(pre, sni string) func(*Deps, *Config) {
+	modes := func(pre, sni string, sniSSLNo bool) func(*Deps, *Config) {
 		return func(_ *Deps, cfg *Config) {
 			named := cfg.Snap.Settings("imap", netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.1"), "alt.lab.test")
 			c := tlsconf.NewCache()
@@ -869,6 +901,9 @@ func TestCertRequestFromContextBeforeSNI(t *testing.T) {
 				st.RequestClientCert, st.CAFile, st.RequireCRL = pre, caFile, false
 				if st == named {
 					st.RequestClientCert = sni
+					if sniSSLNo {
+						st.SSL = "no"
+					}
 				}
 				if st.RequestClientCert == "no" {
 					st.CAFile = ""
@@ -883,21 +918,22 @@ func TestCertRequestFromContextBeforeSNI(t *testing.T) {
 	}
 	for _, c := range []struct {
 		pre, sni string
+		sniSSLNo bool
 		asked    bool
 		names    int
-	}{{"no", "yes", false, 0}, {"yes", "no", true, 0}, {"any-cert", "yes", true, 1}} {
-		h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t), modes(c.pre, c.sni))
+	}{{"no", "yes", false, false, 0}, {"yes", "no", false, true, 0}, {"any-cert", "yes", false, true, 1}, {"yes", "yes", true, true, 0}} {
+		h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t), modes(c.pre, c.sni, c.sniSSLNo))
 		asked, names := false, -1
-		cl, tc := tlsClient(t, h, &tls.Config{ServerName: "alt.lab.test", InsecureSkipVerify: true, GetClientCertificate: func(i *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cl, tc := tlsClient(t, h, &tls.Config{ServerName: "alt.lab.test", GetClientCertificate: func(i *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			asked, names = true, len(i.AcceptableCAs)
 			return &tls.Certificate{}, nil
 		}})
-		if err := tc.Handshake(); err != nil {
+		if err := tc.HandshakeContext(t.Context()); err != nil {
 			t.Fatalf("%v: %v", c, err)
 		}
 		cl.line()
 		if asked != c.asked || asked && names != c.names {
-			t.Errorf("before SNI %s, after %s: asked %v with %d names, want %v with %d", c.pre, c.sni, asked, names, c.asked, c.names)
+			t.Errorf("before SNI %s, after %s, ssl = no after %v: asked %v with %d names, want %v with %d", c.pre, c.sni, c.sniSSLNo, asked, names, c.asked, c.names)
 		}
 	}
 }

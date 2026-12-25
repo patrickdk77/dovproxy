@@ -92,7 +92,7 @@ func TestClearNamesEveryUsedMark(t *testing.T) {
 }
 
 // parsed is the mark parseEvent gives line, or nil.
-func parsed(line string) evLine { return parseEvent([]byte(line)) }
+func parsed(line string) evLine { return parseEvent([]byte(line), "") }
 
 // A ManageSieve event allows a change only when it names
 // one of the four commands with that command's name fields; a SETACTIVE that
@@ -170,8 +170,12 @@ func TestSieveEventsWithoutNamesAllowNothing(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.WriteString(line)
-		f.Close()
+		if _, err = f.WriteString(line); err != nil {
+			t.Fatal(err)
+		}
+		if err = f.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	waitUntil(t, 5*time.Second, "a sync of u", func() bool { return len(w.syncsOf("")) > syncs })
 	idle(t, a, b)
@@ -322,11 +326,11 @@ func TestSieveCallWaitsForOwnHello(t *testing.T) {
 func TestHelloCarriesOutboxRemoves(t *testing.T) {
 	a, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	ra, rb := a.build(), b.build()
-	srv, err := rb.listen()
+	srv, err := rb.listen(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	ctx := context.Background()
 	ra.hello(ctx)
 	if !ra.linkUp {
@@ -362,11 +366,11 @@ func TestHelloCarriesOutboxRemoves(t *testing.T) {
 // first bytes.
 func listenRST(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -374,10 +378,10 @@ func listenRST(t *testing.T) string {
 				return
 			}
 			go func() {
-				c.SetReadDeadline(time.Now().Add(5 * time.Second))
-				c.Read(make([]byte, 1))
-				c.(*net.TCPConn).SetLinger(0)
-				c.Close()
+				_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, _ = c.Read(make([]byte, 1))
+				_ = c.(*net.TCPConn).SetLinger(0)
+				_ = c.Close()
 			}()
 		}
 	}()
@@ -387,18 +391,18 @@ func listenRST(t *testing.T) string {
 // listenMute accepts connections and never answers.
 func listenMute(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
 	var conns []net.Conn
 	t.Cleanup(func() {
-		ln.Close()
+		_ = ln.Close()
 		mu.Lock()
 		defer mu.Unlock()
 		for _, c := range conns {
-			c.Close()
+			_ = c.Close()
 		}
 	})
 	go func() {
@@ -418,7 +422,7 @@ func listenMute(t *testing.T) string {
 // A probe that fails the same way with a new local port each time, on a
 // listener that never answers the VERSION line, is logged once at warn.
 func TestProbeFailureWithNewPortsLoggedOnce(t *testing.T) {
-	defer func(d time.Duration) { probeTimeout = d }(probeTimeout)
+	restoreAfterPair(t, &probeTimeout)
 	probeTimeout = 100 * time.Millisecond
 	a, _, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	a.cfg.Peer.Doveadm = listenMute(t)
@@ -485,7 +489,7 @@ func tlsListener(t *testing.T, crt, key string, conf ...func(*tls.Config)) strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -493,10 +497,10 @@ func tlsListener(t *testing.T, crt, key string, conf ...func(*tls.Config)) strin
 				return
 			}
 			go func() {
-				defer c.Close()
-				c.SetDeadline(time.Now().Add(5 * time.Second))
+				defer func() { _ = c.Close() }()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 				if _, err := bufio.NewReader(c).ReadString('\n'); err == nil {
-					io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n")
+					_, _ = io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n")
 				}
 			}()
 		}
@@ -519,9 +523,13 @@ func releaseHeld(t *testing.T, s *side, w *world) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
 	for _, l := range lines {
-		f.WriteString(l + "\n")
+		if _, err = f.WriteString(l + "\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -596,7 +604,7 @@ func TestExpectedEventAfterStop(t *testing.T) {
 // The event matches by its own start_time, so one
 // read long after its command returned is still taken.
 func TestExpectedEventReadLateTaken(t *testing.T) {
-	defer func(d time.Duration) { callTimeout = d }(callTimeout)
+	restoreAfterPair(t, &callTimeout)
 	callTimeout = 300 * time.Millisecond
 	a, b, w := newPair(t, pairOpts{ttl: 100 * time.Millisecond, peerAck: true})
 	w.mu.Lock()
@@ -752,7 +760,7 @@ func TestOwnSieveEventQueuesNothing(t *testing.T) {
 // HTTP 401 or with no connection, leaves no expected event; one that timed out
 // or failed with an exit code keeps it, its window ending when the call returned.
 func TestExpectedEventOfCommandNeverRun(t *testing.T) {
-	defer func(d time.Duration) { callTimeout = d }(callTimeout)
+	restoreAfterPair(t, &callTimeout)
 	_, b, w := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	w.putScript("b", "u", "x", "keep;", false)
 	r := b.build()
@@ -818,20 +826,20 @@ func TestDBGenCountsCommits(t *testing.T) {
 	if g != 1 {
 		t.Fatalf("db_gen %d after the first open", g)
 	}
-	if err := s.commit(&batch{markSeq: 5}); err != nil {
+	if err = s.commit(&batch{markSeq: 5}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.putSieve(map[string]*SieveList{"u": {Gen: 1}}, false); err != nil {
+	if _, err = s.putSieve(map[string]*SieveList{"u": {Gen: 1}}, false); err != nil {
 		t.Fatal(err)
 	}
 	if s.gen.Load() != g+2 {
 		t.Fatalf("db_gen %d after two commits, want %d", s.gen.Load(), g+2)
 	}
-	s.close()
+	mustCloseStore(t, s)
 	if s, err = openStore(dir); err != nil {
 		t.Fatal(err)
 	}
-	defer s.close()
+	defer func() { _ = s.close() }()
 	if s.gen.Load() != g+3 {
 		t.Fatalf("db_gen %d after the reopen, want %d", s.gen.Load(), g+3)
 	}
@@ -847,7 +855,7 @@ func TestDBGenTravels(t *testing.T) {
 	gen := func(s *side, db string) uint64 {
 		s.r.mu.Lock()
 		defer s.r.mu.Unlock()
-		return s.r.peerGens[db]
+		return s.r.peerGens[db].Gen
 	}
 	if g := gen(a, b.r.dbID); g == 0 || g > b.r.st.gen.Load() {
 		t.Fatalf("a's record of b's db_gen after the hello answer: %d, b is at %d", g, b.r.st.gen.Load())
@@ -877,15 +885,13 @@ func TestRolledBackDatabaseTakesNewID(t *testing.T) {
 	oldID := sa.id
 	err = sa.commit(&batch{local: map[string]*storedEntry{"v": {Queued: time.Now(), SieveBy: []sieveMark{{Side: "a", Kind: markDelete, Name: "z", DB: oldID, Seq: 3}}}}})
 	backupGen := sa.gen.Load()
-	sa.close()
+	mustCloseStore(t, sa)
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(a.cfg.StateDir, "state.db")
-	backup, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	backup := filepath.Join(t.TempDir(), "state.db")
+	copyFile(t, path, backup)
 	a.start()
 	waitLinked(t, a, b)
 	for i := range 4 {
@@ -896,12 +902,10 @@ func TestRolledBackDatabaseTakesNewID(t *testing.T) {
 	waitUntil(t, 5*time.Second, "b saw a's later commits", func() bool {
 		b.r.mu.Lock()
 		defer b.r.mu.Unlock()
-		return b.r.peerGens[oldID] > backupGen+3
+		return b.r.peerGens[oldID].Gen > backupGen+3
 	})
 	a.stop()
-	if err := os.WriteFile(path, backup, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	copyFile(t, backup, path)
 	a.start()
 	waitUntil(t, 10*time.Second, "a linked again with a new ID", func() bool {
 		a.r.mu.Lock()
@@ -930,13 +934,13 @@ func TestRollbackFalsePositiveKeepsMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldID := sa.id
-	sa.close()
+	mustCloseStore(t, sa)
 	sb, err := openStore(b.cfg.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = sb.commit(&batch{peerGens: map[string]uint64{oldID: 1 << 40}})
-	sb.close()
+	err = sb.commit(&batch{peerGens: map[string]peerGen{oldID: {Gen: 1 << 40}}})
+	mustCloseStore(t, sb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -981,10 +985,10 @@ func TestMarkSeqJumpsAtStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.commit(&batch{markSeq: 7}); err != nil {
+	if err = s.commit(&batch{markSeq: 7}); err != nil {
 		t.Fatal(err)
 	}
-	s.close()
+	mustCloseStore(t, s)
 	r := a.build()
 	l, err := r.st.load()
 	if err != nil {
@@ -1037,10 +1041,11 @@ func fakeDoveconf(t *testing.T, r *Replicator, vals map[string]string) {
 	if block.Len() > 0 {
 		fmt.Fprintf(&top, "ssl_client {\n%s}\n", block.String())
 	}
-	os.WriteFile(filepath.Join(dir, "set"), []byte(top.String()), 0o600)
-	os.WriteFile(filepath.Join(dir, "defaults"), []byte(doveconfDefaults), 0o600)
+	mustWriteFile(t, filepath.Join(dir, "set"), []byte(top.String()))
+	mustWriteFile(t, filepath.Join(dir, "defaults"), []byte(doveconfDefaults))
 	script := filepath.Join(dir, "doveconf")
-	os.WriteFile(script, fmt.Appendf(nil, `#!/bin/sh
+	// #nosec G306 -- the code under test runs this script
+	if err := os.WriteFile(script, fmt.Appendf(nil, `#!/bin/sh
 case " $* " in
 *" -f protocol=doveadm "*) ;;
 *) exit 1 ;;
@@ -1050,7 +1055,9 @@ case " $* " in
 *" -d -P "*) exec cat %s/defaults ;;
 esac
 exit 1
-`, dir, dir), 0o700)
+`, dir, dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	r.cfg.Dovecot.Doveconf, r.cfg.Dovecot.Config = script, "/dev/null"
 	r.probeMu.Lock()
 	r.dsyncConf = nil
@@ -1066,7 +1073,10 @@ func TestProbeAppliesClientSettings(t *testing.T) {
 	_, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	dir := filepath.Dir(b.cfg.TLS.CAFile)
 	crt, key := b.cfg.TLS.CertFile, b.cfg.TLS.KeyFile
-	tls12 := tlsListener(t, crt, key, func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 })
+	tls12 := tlsListener(t, crt, key, func(c *tls.Config) {
+		c.MinVersion = tls.VersionTLS12
+		c.MaxVersion = tls.VersionTLS12 // #nosec G402 -- the test needs a TLS 1.2 peer
+	})
 	x25519 := tlsListener(t, crt, key, func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519} })
 	pool := poolOf(t, b.cfg.TLS.CAFile)
 	clientCert := tlsListener(t, crt, key, func(c *tls.Config) { c.ClientAuth, c.ClientCAs = tls.RequireAndVerifyClientCert, pool })

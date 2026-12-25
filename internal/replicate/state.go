@@ -144,7 +144,10 @@ func decide(me, peer string, local map[string]*entry, copyOfPeer map[string]*pee
 	if peer < me {
 		lower = peer
 	}
-	var out []assign
+	if len(users) == 0 {
+		return nil
+	}
+	out := make([]assign, 0, len(users))
 	for u := range users {
 		l, hasL := local[u]
 		c, hasC := copyOfPeer[u]

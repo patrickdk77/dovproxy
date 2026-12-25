@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"dovproxy/internal/tlsconf"
@@ -12,38 +13,41 @@ import (
 // first split bytes of the handshake message and a second record the rest.
 func namesHello(vers uint16, sv []uint16, names []string, split int) []byte {
 	ext := func(t uint16, d []byte) []byte {
-		return append([]byte{byte(t >> 8), byte(t), byte(len(d) >> 8), byte(len(d))}, d...)
+		e := append(binary.BigEndian.AppendUint16(nil, t), chU16(len(d))...)
+		return append(e, d...)
 	}
 	exts := ext(10, []byte{0, 4, 0, 29, 0, 23})
 	exts = append(exts, ext(11, []byte{1, 0})...)
 	exts = append(exts, ext(13, []byte{0, 4, 4, 3, 8, 4})...)
 	if len(sv) > 0 {
-		d := []byte{byte(2 * len(sv))}
+		d := []byte{testU8(2 * len(sv))}
 		for _, v := range sv {
-			d = append(d, byte(v>>8), byte(v))
+			d = binary.BigEndian.AppendUint16(d, v)
 		}
 		exts = append(exts, ext(43, d)...)
 	}
 	if len(names) > 0 {
 		var list []byte
 		for _, n := range names {
-			list = append(list, 0, byte(len(n)>>8), byte(len(n)))
+			list = append(append(list, 0), chU16(len(n))...)
 			list = append(list, n...)
 		}
-		exts = append(exts, ext(0, append([]byte{byte(len(list) >> 8), byte(len(list))}, list...))...)
+		exts = append(exts, ext(0, append(chU16(len(list)), list...))...)
 	}
-	body := []byte{byte(vers >> 8), byte(vers)}
+	body := binary.BigEndian.AppendUint16(nil, vers)
 	body = append(body, make([]byte, 32)...)
-	body = append(body, 0, 0, 6, 0xc0, 0x2b, 0x13, 0x01, 0x00, 0x2f, 1, 0, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, 0, 0, 6, 0xc0, 0x2b, 0x13, 0x01, 0x00, 0x2f, 1, 0)
+	body = append(body, chU16(len(exts))...)
 	body = append(body, exts...)
-	hs := append([]byte{1, 0, byte(len(body) >> 8), byte(len(body))}, body...)
+	hs := append([]byte{1, 0}, chU16(len(body))...)
+	hs = append(hs, body...)
 	parts := [][]byte{hs}
 	if split > 0 {
 		parts = [][]byte{hs[:split], hs[split:]}
 	}
 	var out []byte
 	for _, p := range parts {
-		out = append(out, 0x16, 3, 1, byte(len(p)>>8), byte(len(p)))
+		out = append(append(out, 0x16, 3, 1), chU16(len(p))...)
 		out = append(out, p...)
 	}
 	return out

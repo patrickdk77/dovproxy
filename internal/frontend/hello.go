@@ -16,7 +16,7 @@ func ja3Hash(s string) string {
 }
 
 // The login binaries' application_protocols.
-var appProtocols = map[string]string{"imap": "imap", "pop3": "pop3", "sieve": "managesieve"}
+var appProtocols = map[string]string{protoIMAP: "imap", protoPOP3: "pop3", protoSieve: "managesieve", protoSubmission: "submission"}
 
 // alpnSelect follows openssl_iostream_alpn_select: the client's first ten names, each cut
 // at a NUL and lowercased, against the login binary's protocol. Go only echoes a name

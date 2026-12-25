@@ -11,17 +11,18 @@ import (
 	"time"
 
 	"dovproxy/internal/config"
+	"dovproxy/internal/porttest"
 )
 
 // fakeBackendPort listens on 127.0.0.1 and runs serve on each connection, then closes
 // it. It returns the port and the count of connections accepted.
 func fakeBackendPort(t *testing.T, serve func(net.Conn)) (int, *atomic.Int32) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	var n atomic.Int32
 	go func() {
 		for {
@@ -31,7 +32,7 @@ func fakeBackendPort(t *testing.T, serve func(net.Conn)) (int, *atomic.Int32) {
 			}
 			n.Add(1)
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				if serve != nil {
 					serve(c)
 				}
@@ -43,13 +44,7 @@ func fakeBackendPort(t *testing.T, serve func(net.Conn)) (int, *atomic.Int32) {
 
 func closedPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	ln.Close()
-	return port
+	return porttest.Free(t)
 }
 
 // probeEnv loads a config whose imap-login listener has port login, and whose service
@@ -98,7 +93,7 @@ func checkProbeLog(t *testing.T, e *testEnv, want string) {
 func pong(reply string) func(net.Conn) {
 	return func(c net.Conn) {
 		if l, _ := bufio.NewReader(c).ReadString('\n'); l == "PING\n" {
-			io.WriteString(c, reply)
+			_, _ = io.WriteString(c, reply)
 		}
 	}
 }
@@ -113,7 +108,7 @@ func TestHealthCheckProbe(t *testing.T) {
 			(*f)(c)
 		}
 	})
-	login, logins := fakeBackendPort(t, func(c net.Conn) { io.Copy(io.Discard, c) })
+	login, logins := fakeBackendPort(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
 	health := "port = " + strconv.Itoa(hc)
 	closed := probeEnv(t, closedPort(t), health)
 	open := probeEnv(t, login, health)
@@ -125,13 +120,15 @@ func TestHealthCheckProbe(t *testing.T) {
 	}{
 		{"PONG", pong("PONG\n"), true},
 		{"PONG with CRLF", pong("PONG\r\n"), true},
-		{"no reply", func(c net.Conn) { bufio.NewReader(c).ReadString('\n') }, false},
+		{"no reply", func(c net.Conn) { _, _ = bufio.NewReader(c).ReadString('\n') }, false},
 		{"a wrong reply", pong("PANG\n"), false},
 		{"a closed connection", nil, false},
 		{"a stall past the timeout", func(c net.Conn) {
-			bufio.NewReader(c).ReadString('\n')
+			if _, err := bufio.NewReader(c).ReadString('\n'); err != nil {
+				return
+			}
 			time.Sleep(stall)
-			io.WriteString(c, "PONG\n")
+			_, _ = io.WriteString(c, "PONG\n")
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -158,9 +155,8 @@ func TestHealthCheckProbe(t *testing.T) {
 	checkProbeLog(t, open, `msg="backend probe sends PING to service health-check" port=`+strconv.Itoa(hc)+"\n")
 }
 
-// When the probe can't use the health-check listener, a connect to the login port counts,
-// though the port never answers, and the health-check port that would answer PONG gets
-// nothing.
+// When the probe can't use the health-check listener, the login port's banner counts,
+// and the health-check port that would answer PONG gets nothing.
 func TestProbeFallsBackToLoginPort(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -177,7 +173,12 @@ func TestProbeFallsBackToLoginPort(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(fakeEnv+"_HEALTHSVC", tc.svc)
 			hc, pings := fakeBackendPort(t, pong("PONG\n"))
-			login, logins := fakeBackendPort(t, func(c net.Conn) { io.Copy(io.Discard, c) })
+			login, logins := fakeBackendPort(t, func(c net.Conn) {
+				if _, err := io.WriteString(c, "* OK ready\r\n"); err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, c)
+			})
 			var health []string
 			if tc.health != nil {
 				health = append([]string{"port = " + strconv.Itoa(hc)}, tc.health...)
@@ -193,8 +194,48 @@ func TestProbeFallsBackToLoginPort(t *testing.T) {
 			if logins.Load() != 1 || pings.Load() != 0 {
 				t.Errorf("%d connections to the login port and %d to the health-check port, want 1 and 0", logins.Load(), pings.Load())
 			}
-			checkProbeLog(t, e, `msg="backend probe connects to the first login port" port=`+strconv.Itoa(login)+` reason="`+tc.why+`"`+"\n")
+			checkProbeLog(t, e, `msg="backend probe reads the banner on every login port" ports="imap=`+strconv.Itoa(login)+`" reason="`+tc.why+`"`+"\n")
 		})
+	}
+}
+
+// A login port that accepts but sends no banner, or the wrong one, leaves the backend
+// unreachable.
+func TestProbeNeedsTheBanner(t *testing.T) {
+	for _, greet := range []string{"", "+OK POP3 ready\r\n", "* BYE shutting down\r\n"} {
+		login, _ := fakeBackendPort(t, func(c net.Conn) {
+			if _, err := io.WriteString(c, greet); err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, c)
+		})
+		e := probeEnv(t, login)
+		if ok, _ := e.probe(); ok {
+			t.Errorf("the backend counts as reachable with the greeting %q", greet)
+		}
+	}
+}
+
+func TestBannerOfEachProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		proto, greet string
+		ok           bool
+	}{
+		{"imap", "* OK [CAPABILITY IMAP4rev1] Dovecot ready.\r\n", true},
+		{"pop3", "+OK Dovecot ready.\r\n", true},
+		{"sieve", "\"IMPLEMENTATION\" \"Dovecot Pigeonhole\"\r\n\"SIEVE\" \"fileinto\"\r\nOK \"Dovecot ready.\"\r\n", true},
+		{"sieve", "\"IMPLEMENTATION\" \"Dovecot Pigeonhole\"\r\nNO \"busy\"\r\n", false},
+		{"pop3", "-ERR busy\r\n", false},
+	} {
+		port, _ := fakeBackendPort(t, func(c net.Conn) {
+			if _, err := io.WriteString(c, tc.greet); err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, c)
+		})
+		if got := bannerProbe("127.0.0.1", map[string]int{tc.proto: port}, time.Second); got != tc.ok {
+			t.Errorf("%s %q: %v, want %v", tc.proto, tc.greet, got, tc.ok)
+		}
 	}
 }
 

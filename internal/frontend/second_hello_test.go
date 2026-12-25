@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,9 +30,10 @@ func chRecord(nc net.Conn) ([]byte, error) {
 	if _, err := io.ReadFull(nc, hdr); err != nil {
 		return nil, err
 	}
-	body := make([]byte, int(hdr[3])<<8|int(hdr[4]))
-	_, err := io.ReadFull(nc, body)
-	return append(hdr, body...), err
+	rec := make([]byte, 5+(int(hdr[3])<<8|int(hdr[4])))
+	copy(rec, hdr)
+	_, err := io.ReadFull(nc, rec[5:])
+	return rec, err
 }
 
 // chFlight sums up the first record that is not a ChangeCipherSpec: an alert's bytes, or
@@ -71,18 +74,24 @@ func chFlight(nc net.Conn) string {
 // the answer to it.
 func chRetry(t *testing.T, h *harness, first, second []byte) (string, string) {
 	t.Helper()
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	nc.Write(first)
+	defer func() { _ = nc.Close() }()
+	if err := nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nc.Write(first); err != nil {
+		t.Fatal(err)
+	}
 	a := chFlight(nc)
 	if !strings.HasPrefix(a, "HelloRetryRequest") {
 		return a, ""
 	}
-	nc.Write(second)
+	if _, err := nc.Write(second); err != nil {
+		t.Fatal(err)
+	}
 	return a, chFlight(nc)
 }
 
@@ -204,14 +213,20 @@ func TestRefusedHelloLogsOpenSSLReason(t *testing.T) {
 		h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t), func(d *Deps, _ *Config) {
 			d.Log = slog.New(slog.NewTextHandler(&logs, nil))
 		})
-		nc, err := net.Dial("tcp", h.addr)
+		nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 		if err != nil {
 			t.Fatal(err)
 		}
-		nc.SetDeadline(time.Now().Add(5 * time.Second))
-		nc.Write(c.hello)
-		io.Copy(io.Discard, nc)
-		nc.Close()
+		if err := nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nc.Write(c.hello); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, nc); err != nil && !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatal(err)
+		}
+		testClose(t, nc)
 		<-h.ended
 		if !strings.Contains(logs.String(), fmt.Sprintf("err=%q", c.want)) {
 			t.Errorf("%s: log %q", c.what, logs.String())
@@ -248,14 +263,16 @@ func (c *recordConn) Read(b []byte) (int, error) {
 func TestJA3(t *testing.T) {
 	var cfg *Config
 	s := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t), func(_ *Deps, c *Config) { cfg = c })
-	raw, err := net.Dial("tcp", s.addr)
+	raw, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", s.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer raw.Close()
-	raw.SetDeadline(time.Now().Add(10 * time.Second))
+	defer func() { _ = raw.Close() }()
+	if err = raw.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	rc := &recordConn{Conn: raw}
-	tc := tls.Client(rc, &tls.Config{InsecureSkipVerify: true})
+	tc := tls.Client(rc, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI})
 	cl := &client{t: t, c: tc, r: bufio.NewReader(tc)}
 	cl.line()
 	cl.send("a LOGIN alice@example.com lab-alice-pass\r\n")
@@ -281,11 +298,11 @@ func TestJA3(t *testing.T) {
 // compressFake is a backend for a cache source session: the login commands, then
 // cmd_compress, after which it answers each line through deflate.
 func compressFake(t *testing.T) int {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -293,9 +310,13 @@ func compressFake(t *testing.T) int {
 				return
 			}
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
-				send := func(s string) { io.WriteString(c, s+"\r\n") }
+				send := func(s string) {
+					if _, err := io.WriteString(c, s+"\r\n"); err != nil {
+						_ = c.Close()
+					}
+				}
 				send("* OK [CAPABILITY IMAP4rev1 SASL-IR ID ENABLE IDLE] ready")
 				for {
 					l, err := r.ReadString('\n')
@@ -318,12 +339,16 @@ func compressFake(t *testing.T) int {
 							if err != nil {
 								return
 							}
+							reply := "ECHO " + l
 							if strings.HasSuffix(l, " PARTIAL\r\n") {
-								io.WriteString(zw, "* 1 FETCH (BODY[] {10}\r\n01234")
-							} else {
-								io.WriteString(zw, "ECHO "+l)
+								reply = "* 1 FETCH (BODY[] {10}\r\n01234"
 							}
-							zw.Flush()
+							if _, err := io.WriteString(zw, reply); err != nil {
+								return
+							}
+							if err := zw.Flush(); err != nil {
+								return
+							}
 						}
 					default:
 						send(tag + " OK done")
@@ -351,22 +376,28 @@ func TestCachedSpliceByeInCompressedSession(t *testing.T) {
 		}
 		zw, _ := flate.NewWriter(cl.c, flate.DefaultCompression)
 		zr := bufio.NewReader(flate.NewReader(cl.r))
-		io.WriteString(zw, c.cmd)
-		zw.Flush()
+		if _, err := io.WriteString(zw, c.cmd); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Flush(); err != nil {
+			t.Fatal(err)
+		}
 		buf := make([]byte, len(c.reply))
 		if _, err := io.ReadFull(zr, buf); err != nil || string(buf) != c.reply {
 			t.Fatalf("%s: %q %v", c.what, buf, err)
 		}
 		start := time.Now()
 		e.last().Bye()
-		cl.c.SetReadDeadline(time.Now().Add(byeFollow + 2*time.Second))
+		if err := cl.c.SetReadDeadline(time.Now().Add(byeFollow + 2*time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		rest, err := io.ReadAll(zr)
 		d := time.Since(start)
 		if c.reply == "ECHO c NOOP\r\n" {
 			if string(rest) != "* BYE Server shutting down.\r\n" || d > byeFollow/2 {
 				t.Errorf("%s: %q %v after %v", c.what, rest, err, d)
 			}
-		} else if len(rest) != 0 || err != io.ErrUnexpectedEOF || d < byeFollow-200*time.Millisecond {
+		} else if len(rest) != 0 || !errors.Is(err, io.ErrUnexpectedEOF) || d < byeFollow-200*time.Millisecond {
 			t.Errorf("%s: %q %v after %v", c.what, rest, err, d)
 		}
 	}

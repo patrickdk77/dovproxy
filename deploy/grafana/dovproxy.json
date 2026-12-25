@@ -1660,7 +1660,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Lookups at login: hit, or a miss because nothing was parked (none), the ENABLE set differed (enable) or the epoch changed (epoch).",
+      "description": "Lookups at login: hit, or a miss because no parked connection served the login (none), the ENABLE set differed (enable), the epoch changed (epoch) or the backend kept its ID and moved to a new address (address).",
       "gridPos": {
         "x": 16,
         "y": 65,

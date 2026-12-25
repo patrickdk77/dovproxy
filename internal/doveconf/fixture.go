@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -54,12 +55,7 @@ func (r *RecordRunner) RunOpts(ctx context.Context, o RunOpts, args ...string) (
 func (r *RecordRunner) WriteFixture(w io.Writer) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	keys := make([]string, 0, len(r.out))
-	for k := range r.out {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(r.out)) {
 		b := withoutHostLines(r.out[k])
 		if len(b) > 0 && b[len(b)-1] != '\n' {
 			b = append(b, '\n')

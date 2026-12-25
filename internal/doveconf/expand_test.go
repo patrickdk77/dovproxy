@@ -64,7 +64,9 @@ func TestMasterSettingsExpanded(t *testing.T) {
 func TestHValueSettledFromSource(t *testing.T) {
 	dir := t.TempDir()
 	gfile := filepath.Join(dir, "g.txt")
-	os.WriteFile(gfile, []byte(" pad "), 0o644)
+	if err := os.WriteFile(gfile, []byte(" pad "), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	f := &funcConf{fn: func(k string) (string, bool) {
 		switch k {
 		case "[raw] -h -P -f protocol=imap managesieve_implementation_string":
@@ -155,7 +157,7 @@ func TestSettingsPerProtocol(t *testing.T) {
 }
 
 func mustReadFile(t *testing.T, p string) []byte {
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Clean(p))
 	if err != nil {
 		t.Fatal(err)
 	}

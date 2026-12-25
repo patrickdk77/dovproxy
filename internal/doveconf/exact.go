@@ -29,14 +29,14 @@ func (l *Loader) parseOut(ctx context.Context, out []byte, o RunOpts, filters []
 	dec := map[int]bool{}
 	nets := headerNets(out)
 	for {
-		b, err := parseDecided(out, dec)
+		b, err := parseDecided(out, dec, true)
 		var amb *HeredocAmbiguity
 		if !errors.As(err, &amb) {
 			return b, err
 		}
 		args, err := hArgs(filters, amb.Path, amb.Key, nets, 0)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %v", amb.Error(), err)
+			return nil, fmt.Errorf("%s: %w", amb.Error(), err)
 		}
 		h, err := l.exec(ctx, o, append([]string{"-h", "-P"}, args...)...)
 		if err != nil {
@@ -60,7 +60,7 @@ func headerNets(out []byte) map[string][]Network {
 	nets := map[string][]Network{}
 	for _, l := range strings.Split(string(out), "\n") {
 		f := strings.Fields(l)
-		if len(f) == 3 && (f[0] == "local" || f[0] == "remote") && f[2] == "{" {
+		if len(f) == 3 && (f[0] == blockLocal || f[0] == blockRemote) && f[2] == "{" {
 			if n, ok := ParseNetRange(f[1]); ok {
 				nets[f[0]] = append(nets[f[0]], n)
 			}
@@ -78,7 +78,7 @@ func hArgs(filters []string, path []PathElem, key string, nets map[string][]Netw
 	var setting []string
 	for _, e := range path {
 		switch e.Type {
-		case "local", "remote":
+		case blockLocal, blockRemote:
 			n, ok := ParseNetRange(e.Name)
 			if !ok {
 				return nil, fmt.Errorf("%s %s is not a network", e.Type, e.Name)
@@ -88,16 +88,16 @@ func hArgs(filters []string, path []PathElem, key string, nets map[string][]Netw
 				return nil, fmt.Errorf("no address reaches %s %s alone", e.Type, e.Name)
 			}
 			args = append(args, "-f", e.Type+"="+a)
-		case "local_name":
+		case blockLocalName:
 			name := e.Name
 			if rest, ok := strings.CutPrefix(name, "*."); ok {
 				name = "dovproxy-h." + rest
 			}
 			args = append(args, "-f", "local_name="+name)
-		case "protocol":
+		case blockProtocol:
 			p, neg := strings.CutPrefix(e.Name, "!")
 			if neg {
-				others := slices.DeleteFunc(slices.Clone(ProtocolOrder), func(q string) bool { return q == p })
+				others := slices.DeleteFunc(append(slices.Clone(ProtocolOrder), protoLMTP), func(q string) bool { return q == p })
 				if alt >= len(others) {
 					return nil, errNoMoreProtocols
 				}
@@ -174,18 +174,19 @@ func expands(raw string) bool {
 
 // treeKeys are the settings dovproxy reads from the -n dump and the listener query,
 // apart from dumpSettings.
-var treeKeys = map[string]bool{"ssl": true, "listen": true, "protocols": true, "port": true, "haproxy": true,
-	"login_trusted_networks":       true,
-	"managesieve_sieve_capability": true, "managesieve_notify_capability": true,
-	"managesieve_extlists_capability": true, "imap_capability": true, "imap_id_send": true}
+var treeKeys = map[string]bool{keySSL: true, keyListen: true, keyProtocols: true, "port": true, "haproxy": true,
+	keyLoginTrustedNetworks: true,
+	keySieveCapability:      true, keyNotifyCapability: true,
+	keyExtlistsCapability: true, keyIMAPCapability: true, keyIMAPIDSend: true}
 
 // listKeys print as one-line lists, which levelOf reads from Raw.
-var listKeys = map[string]bool{"listen": true, "protocols": true, "login_trusted_networks": true,
-	"managesieve_sieve_capability": true, "managesieve_notify_capability": true,
-	"managesieve_extlists_capability": true, "imap_capability": true, "login_source_ips": true, "login_plugins": true}
+var listKeys = map[string]bool{keyListen: true, keyProtocols: true, keyLoginTrustedNetworks: true,
+	keySieveCapability: true, keyNotifyCapability: true,
+	keyExtlistsCapability: true, keyIMAPCapability: true, keyLoginSourceIPs: true, keyLoginPlugins: true,
+	keyLMTPClientWorkarounds: true, keyMailPlugins: true}
 
 func readsKey(path []PathElem, key string) bool {
-	if n := len(path); n > 0 && path[n-1].Type == "imap_id_send" && path[n-1].Name == "" {
+	if n := len(path); n > 0 && path[n-1].Type == keyIMAPIDSend && path[n-1].Name == "" {
 		return true
 	}
 	prefix := ""
@@ -200,14 +201,14 @@ func readsKey(path []PathElem, key string) bool {
 // exactTree is x, a run with -x, when its block tree and key order match raw's, the
 // same run without -x, where each value prints on one line. Otherwise a value printed
 // over several lines made up settings, and the result is raw with each value dovproxy
-// reads that -x changes replaced by what doveconf -x -h prints for it.
-func (l *Loader) exactTree(ctx context.Context, x, raw *Block, o RunOpts) (*Block, error) {
+// reads that -x changes replaced by what doveconf -x -h prints for it, and true.
+func (l *Loader) exactTree(ctx context.Context, x, raw *Block, o RunOpts) (*Block, bool, error) {
 	if raw == nil || x != nil && sameShape(x, raw) {
-		return x, nil
+		return x, false, nil
 	}
 	nets := map[string][]Network{}
 	raw.Walk(func(_ []*Block, b *Block) {
-		if b.Type == "local" || b.Type == "remote" {
+		if b.Type == blockLocal || b.Type == blockRemote {
 			if n, ok := ParseNetRange(b.Name); ok {
 				nets[b.Type] = append(nets[b.Type], n)
 			}
@@ -234,13 +235,13 @@ func (l *Loader) exactTree(ctx context.Context, x, raw *Block, o RunOpts) (*Bloc
 		}
 		return nil
 	}
-	return out, walk(out, nil)
+	return out, true, walk(out, nil)
 }
 
 // hValue reads kv's value exactly: doveconf -h without -x must print kv's raw value,
 // which proves the filters reach that block, and then -x -h prints the value alone.
 func (l *Loader) hValue(ctx context.Context, o RunOpts, filters []string, path []PathElem, kv *KV, nets map[string][]Network) (string, string, error) {
-	var where []string
+	where := make([]string, 0, len(path)+1)
 	for _, e := range path {
 		where = append(where, strings.TrimSpace(e.Type+" "+e.Name))
 	}
@@ -252,7 +253,7 @@ func (l *Loader) hValue(ctx context.Context, o RunOpts, filters []string, path [
 			return "", "", fmt.Errorf("%s: dovproxy cannot read the value exactly: doveconf %s does not reach it", name, strings.Join(args, " "))
 		}
 		if err != nil {
-			return "", "", fmt.Errorf("%s: dovproxy cannot read the value exactly: %v", name, err)
+			return "", "", fmt.Errorf("%s: dovproxy cannot read the value exactly: %w", name, err)
 		}
 		args = append([]string{"-h", "-P"}, a...)
 		ro := o
@@ -264,7 +265,7 @@ func (l *Loader) hValue(ctx context.Context, o RunOpts, filters []string, path [
 		if string(r) == kv.Raw+"\n" {
 			break
 		}
-		if !slices.ContainsFunc(path, func(e PathElem) bool { return e.Type == "protocol" && strings.HasPrefix(e.Name, "!") }) {
+		if !slices.ContainsFunc(path, func(e PathElem) bool { return e.Type == blockProtocol && strings.HasPrefix(e.Name, "!") }) {
 			return "", "", fmt.Errorf("%s: dovproxy cannot read the value exactly: doveconf %s does not reach it", name, strings.Join(args, " "))
 		}
 	}
@@ -286,7 +287,7 @@ func (l *Loader) hValue(ctx context.Context, o RunOpts, filters []string, path [
 		}
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("%s: dovproxy cannot read the value exactly: %v", name, err)
+		return "", "", fmt.Errorf("%s: dovproxy cannot read the value exactly: %w", name, err)
 	}
 	return v, printed, nil
 }
@@ -308,7 +309,7 @@ func (l *Loader) knownValue(raw string) (string, bool) {
 			}
 			p = filepath.Join(filepath.Dir(cf), p)
 		}
-		b, err := os.ReadFile(p)
+		b, err := os.ReadFile(p) // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 		return string(b), err == nil
 	}
 	if strings.Contains(raw, "$SET:") || !strings.Contains(raw, "$ENV:") {
@@ -395,6 +396,9 @@ func namedOK(b *Block, asked []string) error {
 	}
 	for _, c := range b.Blocks {
 		if c.Name != "" {
+			if slices.Contains(asked, c.Type) {
+				continue
+			}
 			return fmt.Errorf("doveconf printed a %s %s block, which was not asked for", c.Type, c.Name)
 		}
 		if err := note("{" + c.Type); err != nil {
@@ -435,8 +439,7 @@ func (l *Loader) namedQuery(ctx context.Context, o RunOpts, filters, asked []str
 	}
 	for i := range rb.Settings {
 		kv := &rb.Settings[i]
-		rel := fileSettings[kv.Key] && kv.Value != "" && !strings.HasPrefix(kv.Value, "/") && !strings.HasPrefix(kv.Value, "inline:")
-		if kv.Heredoc || !expands(kv.Raw) && !rel {
+		if kv.Heredoc || !expands(kv.Raw) && !relativeFile(kv.Key, kv.Value) {
 			continue
 		}
 		v, r, err := l.hValue(ctx, o, filters, nil, kv, nil)

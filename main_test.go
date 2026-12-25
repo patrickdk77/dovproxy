@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"os/exec"
@@ -29,11 +31,13 @@ func TestSIGUSR1KeepsGoDefault(t *testing.T) {
 	}
 	if os.Getenv("DOVPROXY_TEST_SIGUSR1") == "1" {
 		labStats(nil)
-		syscall.Kill(os.Getpid(), syscall.SIGUSR1)
+		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(time.Second)
 		os.Exit(0)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSIGUSR1KeepsGoDefault$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSIGUSR1KeepsGoDefault$") // #nosec G204 G702 -- runs this test's own binary
 	cmd.Env = append(os.Environ(), "DOVPROXY_TEST_SIGUSR1=1")
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("SIGUSR1 did something in the product build: %v %q", err, out)
@@ -45,7 +49,9 @@ func TestReplicateSIGHUPReloads(t *testing.T) {
 	reloaded := make(chan struct{}, 1)
 	ctx, stop := replicateSignals(func() { reloaded <- struct{}{} })
 	defer stop()
-	syscall.Kill(os.Getpid(), syscall.SIGHUP)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-reloaded:
 	case <-time.After(5 * time.Second):
@@ -54,7 +60,9 @@ func TestReplicateSIGHUPReloads(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("SIGHUP ended the replicator")
 	}
-	syscall.Kill(os.Getpid(), syscall.SIGTERM)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
@@ -80,12 +88,20 @@ func TestReplicateSIGHUPDuringStart(t *testing.T) {
 	}
 	kd, _ := x509.MarshalECPrivateKey(key)
 	crt, keyFile, apiKey, state := filepath.Join(dir, "c.crt"), filepath.Join(dir, "c.key"), filepath.Join(dir, "api-key"), filepath.Join(dir, "state")
-	os.WriteFile(crt, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
-	os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd}), 0o600)
-	os.WriteFile(apiKey, []byte("k\n"), 0o600)
-	os.MkdirAll(state, 0o700)
+	if err = os.WriteFile(crt, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(apiKey, []byte("k\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	conf := filepath.Join(dir, "dovproxy.yaml")
-	os.WriteFile(conf, fmt.Appendf(nil, `replicate:
+	if err = os.WriteFile(conf, fmt.Appendf(nil, `replicate:
   id: store1
   state_dir: %s
   peer:
@@ -100,24 +116,46 @@ func TestReplicateSIGHUPDuringStart(t *testing.T) {
     api_key_file: %s
   events:
     file: %s
-`, state, crt, crt, keyFile, apiKey, filepath.Join(dir, "events", "replicate.jsonl")), 0o600)
-	db, err := os.OpenFile(filepath.Join(state, "state.db"), os.O_CREATE|os.O_RDWR, 0o600)
+`, state, crt, crt, keyFile, apiKey, filepath.Join(dir, "events", "replicate.jsonl")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := os.OpenFile(filepath.Clean(filepath.Join(state, "state.db")), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if err := syscall.Flock(int(db.Fd()), syscall.LOCK_EX); err != nil {
+	defer func() { _ = db.Close() }()
+	if err = syscall.Flock(int(db.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestReplicateSIGHUPDuringStart$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestReplicateSIGHUPDuringStart$") // #nosec G204 G702 -- runs this test's own binary
 	cmd.Env = append(os.Environ(), "DOVPROXY_TEST_REPLICATE_CONFIG="+conf)
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
+	pr, pw, err := os.Pipe()
+	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
-	cmd.Process.Signal(syscall.SIGHUP)
+	defer func() { _ = pr.Close() }()
+	cmd.Stdout, cmd.Stderr = pw, pw
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err = pw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	r := bufio.NewReader(pr)
+	for !strings.Contains(out.String(), "msg=OpenSSL") {
+		l, rerr := r.ReadString('\n')
+		out.WriteString(l)
+		if rerr != nil {
+			break
+		}
+	}
+	if err = cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.Copy(&out, r); err != nil {
+		t.Fatal(err)
+	}
 	err = cmd.Wait()
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 1 || !strings.Contains(out.String(), "state database") {

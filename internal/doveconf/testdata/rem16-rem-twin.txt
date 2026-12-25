@@ -1,3 +1,88 @@
+=== doveconf -P -f protocol=master listen protocols ssl service/imap-login service/pop3-login service/managesieve-login
+listen = * ::
+protocols = imap
+ssl = yes
+service imap-login {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SASL-IR = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+  }
+  chroot = login
+  drop_priv_before_exec = no
+  executable = imap-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  inet_listener imaps_haproxy {
+    haproxy = yes
+    port = 10993
+    ssl = yes
+  }
+  unix_listener "srv.imap-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+service pop3-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = pop3-login
+  group = 
+  privileged_group = 
+  protocol = pop3
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  unix_listener "srv.pop3-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener pop3 {
+    port = 110
+  }
+  inet_listener pop3s {
+    port = 995
+    ssl = yes
+  }
+}
+service managesieve-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = managesieve-login
+  group = 
+  privileged_group = 
+  protocol = sieve
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  unix_listener "srv.managesieve-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener sieve {
+    port = 4190
+  }
+}
 === doveconf -P -n
 # 2.4.5 (0cbb641e3e): /etc/dovecot/dovecot.conf
 # Pigeonhole version 2.4.5 (742bb892)
@@ -27,6 +112,136 @@ remote 198.51.100.4/30 {
 remote 198.51.100.0/24 {
   remote 198.51.100.4/30 {
     ssl_cipher_list = ECDHE-ECDSA-AES256-GCM-SHA384
+  }
+}
+=== doveconf -d -P listen protocols ssl service/imap-login login_trusted_networks managesieve_sieve_capability managesieve_notify_capability managesieve_extlists_capability imap_id_send
+listen = * ::
+protocols = 
+ssl = yes
+service imap-login {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SASL-IR = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+  }
+  chroot = login
+  drop_priv_before_exec = no
+  executable = imap-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = dovenull
+  unix_listener "srv.imap-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+login_trusted_networks = 
+managesieve_sieve_capability = fileinto reject envelope encoded-character vacation subaddress comparator-i;ascii-numeric relational regex imap4flags copy include body variables enotify environment mailbox date index ihave duplicate mime foreverypart extracttext
+managesieve_notify_capability = mailto
+managesieve_extlists_capability = 
+imap_id_send {
+  name = Dovecot
+}
+=== doveconf [raw] -P -f protocol=master listen protocols ssl service/imap-login service/pop3-login service/managesieve-login
+listen = * ::
+protocols = imap
+ssl = yes
+service imap-login {
+  imap_capability {
+    IMAP4rev1 = yes
+    IMAP4rev2 = yes
+    LOGIN-REFERRALS = yes
+    ID = yes
+    ENABLE = yes
+    IDLE = yes
+    SASL-IR = yes
+    LITERAL+ = yes
+    LITERAL- = yes
+  }
+  chroot = login
+  drop_priv_before_exec = no
+  executable = imap-login
+  group = 
+  privileged_group = 
+  protocol = imap
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  inet_listener imaps_haproxy {
+    haproxy = yes
+    port = 10993
+    ssl = yes
+  }
+  unix_listener "srv.imap-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+}
+service pop3-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = pop3-login
+  group = 
+  privileged_group = 
+  protocol = pop3
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  unix_listener "srv.pop3-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener pop3 {
+    port = 110
+  }
+  inet_listener pop3s {
+    port = 995
+    ssl = yes
+  }
+}
+service managesieve-login {
+  chroot = login
+  drop_priv_before_exec = no
+  executable = managesieve-login
+  group = 
+  privileged_group = 
+  protocol = sieve
+  restart_request_count = 1
+  reuse_port = no
+  type = login
+  user = $SET:default_login_user
+  unix_listener "srv.managesieve-login/%{pid}" {
+    mode = 0600
+    type = admin
+  }
+  inet_listener sieve {
+    port = 4190
   }
 }
 === doveconf [raw] -P -n

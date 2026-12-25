@@ -33,7 +33,7 @@ func TestChainFromStore(t *testing.T) {
 		t.Errorf("without a request: %v %v %v", b.Err, c, err)
 	}
 
-	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024) // #nosec G403 -- a weak key on purpose, to test its refusal
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,11 +63,13 @@ func TestChainFromStore(t *testing.T) {
 		t.Fatalf("RSA-1024 CA: %v", err)
 	}
 	cs, ss := tcpPair(t)
-	defer cs.Close()
-	defer ss.Close()
-	go tls.Server(ss, serverConfig(b)).Handshake()
-	cs.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := tls.Client(cs, &tls.Config{InsecureSkipVerify: true}).Handshake(); err == nil {
+	defer func() { _ = cs.Close() }()
+	defer func() { _ = ss.Close() }()
+	go func() { _ = tls.Server(ss, serverConfig(b)).HandshakeContext(t.Context()) }()
+	if err := cs.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tls.Client(cs, &tls.Config{InsecureSkipVerify: true}).HandshakeContext(t.Context()); err == nil { // #nosec G402 -- test client with no certificate name to check
 		t.Error("handshake on a chain with an RSA-1024 CA")
 	}
 }
@@ -91,12 +93,14 @@ func TestChainBuiltAtEachHandshake(t *testing.T) {
 	b := buildWith(t, p, func(st *doveconf.Settings) { st.CAFile = caFile })
 	serial := func() int64 {
 		cs, ss := tcpPair(t)
-		defer cs.Close()
-		defer ss.Close()
-		go tls.Server(ss, serverConfig(b)).Handshake()
-		cs.SetDeadline(time.Now().Add(5 * time.Second))
-		cl := tls.Client(cs, &tls.Config{InsecureSkipVerify: true})
-		if err := cl.Handshake(); err != nil {
+		defer func() { _ = cs.Close() }()
+		defer func() { _ = ss.Close() }()
+		go func() { _ = tls.Server(ss, serverConfig(b)).HandshakeContext(t.Context()) }()
+		if err := cs.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		cl := tls.Client(cs, &tls.Config{RootCAs: p.roots(), ServerName: "lab.test"})
+		if err := cl.HandshakeContext(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		pc := cl.ConnectionState().PeerCertificates

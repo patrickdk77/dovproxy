@@ -96,7 +96,7 @@ func TestDefaults(t *testing.T) {
 
 func TestRejects(t *testing.T) {
 	cases := map[string]string{
-		"unknown top key":      minimal + "cluster:\n  raft: {}\n",
+		"unknown top key":      minimal + "nosuch: 1\n",
 		"unknown nested key":   strings.Replace(minimal, "routing:\n", "routing:\n  dns: x\n", 1),
 		"flat prefixed key":    minimal + "backend_timeout_connect: 5s\n",
 		"no backends":          strings.Replace(minimal, "    - id: mail1\n      address: 192.0.2.11\n", "    []\n", 1),
@@ -120,12 +120,16 @@ func TestRejects(t *testing.T) {
 func TestReadSecret(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "s")
-	os.WriteFile(p, []byte(" lab secret \n"), 0o600)
+	if err := os.WriteFile(p, []byte(" lab secret \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	s, err := ReadSecret(p)
 	if err != nil || s != " lab secret " {
 		t.Fatalf("got %q %v", s, err)
 	}
-	os.WriteFile(p, []byte("\n"), 0o600)
+	if err := os.WriteFile(p, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ReadSecret(p); err == nil {
 		t.Fatal("empty secret accepted")
 	}

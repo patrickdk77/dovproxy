@@ -2,7 +2,7 @@ package ossl
 
 import "testing"
 
-// A client asked for when the package did not initialise fails with a
+// A client asked for when the package did not initialize fails with a
 // plain error.
 func TestNewClientNeedsInit(t *testing.T) {
 	defer func(ok bool) { initOK = ok }(initOK)

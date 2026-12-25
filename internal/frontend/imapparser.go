@@ -88,16 +88,11 @@ type imapParser struct {
 	eol        bool
 	err        *parseError
 	contErr    error
-	extraEOL   bool
 	openedList bool
 }
 
 func newIMAPParser(in input, literalMinus bool, cont func() error) *imapParser {
 	return &imapParser{in: in, maxLine: imapMaxLine, listLimit: maxLists, literalMinus: literalMinus, cont: cont}
-}
-
-func (p *imapParser) reset() {
-	*p = imapParser{in: p.in, maxLine: p.maxLine, listLimit: p.listLimit, literalMinus: p.literalMinus, cont: p.cont}
 }
 
 func (p *imapParser) fail(kind parseErrKind, msg string) bool {
@@ -187,7 +182,7 @@ func (p *imapParser) readAtom(d []byte) bool {
 }
 
 func (p *imapParser) saveAtom(b []byte) {
-	if strings.EqualFold(string(b), "NIL") {
+	if asciiUpper(string(b)) == kwNIL {
 		p.save(arg{kind: argNil, s: string(b)})
 		return
 	}
@@ -240,7 +235,7 @@ func (p *imapParser) literalEnd() bool {
 	if p.literalMinus && p.nonsync && p.literal > 4096 {
 		return p.fail(parseLiteralTooBig, "Non-synchronizing literal size too large")
 	}
-	if p.lineSize >= p.maxLine || p.literal > uint64(p.maxLine-p.lineSize) {
+	if room := p.maxLine - p.lineSize; room <= 0 || p.literal > uint64(room) {
 		return p.fail(parseLiteralTooBig, "Literal size too large")
 	}
 	if !p.nonsync && p.cont != nil {
@@ -306,8 +301,9 @@ func (p *imapParser) readLiteralData(d []byte) bool {
 	if uint64(len(d)) < p.literal {
 		return false
 	}
-	p.save(arg{kind: argString, s: string(d[:p.literal])})
-	p.curPos = int(p.literal)
+	lit := d[:p.literal]
+	p.save(arg{kind: argString, s: string(lit)})
+	p.curPos = len(lit)
 	return true
 }
 

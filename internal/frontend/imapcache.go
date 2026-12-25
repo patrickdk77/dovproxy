@@ -21,9 +21,6 @@ import (
 	"dovproxy/internal/route"
 )
 
-// sessionCacheField is the passdb extra field that turns the session cache off for a user.
-const sessionCacheField = "dovproxy_session_cache"
-
 // heldIdle is CLIENT_IDLE_TIMEOUT_MSECS of the imap process: how long a session that
 // logged in may wait for its first command.
 var heldIdle = 30 * time.Minute
@@ -55,12 +52,14 @@ func (s *Session) authCache() *cache.AuthCache {
 }
 
 // sessionCacheOn reports whether this IMAP login uses the session cache.
-func (s *Session) sessionCacheOn() bool { return !s.noSessionCache && s.sessionCacheApplies() }
+func (s *Session) sessionCacheOn(t *target, user string) bool {
+	return t.cacheable(user) && s.sessionCacheApplies()
+}
 
 // sessionCacheApplies reports whether this IMAP login would use the session cache
-// without its passdb's dovproxy_session_cache.
+// without the user's fields.
 func (s *Session) sessionCacheApplies() bool {
-	if s.ln.Proto != "imap" || s.d.Pool == nil || !s.d.Pool.Config().On() || !s.cacheSource() {
+	if s.ln.Proto != protoIMAP || s.d.Pool == nil || !s.d.Pool.Config().On() || !s.cacheSource() {
 		return false
 	}
 	_, ok := s.d.Router.(route.EpochRouter)
@@ -92,19 +91,23 @@ func (s *Session) cacheFields() []string {
 // initial response skips auth on a hit.
 func (s *Session) authCached(ctx context.Context, ac *cache.AuthCache, mech string, ir *string, io saslIO) (string, *authFail, error) {
 	need := 1
-	if mech == "LOGIN" {
+	if mech == mechLOGIN {
 		need = 2
 	}
 	var steps []string
 	// An empty initial response is no LOGIN step: the mechanism asks for the user.
-	if ir != nil && (mech != "LOGIN" || *ir != "") {
+	if ir != nil && (mech != mechLOGIN || *ir != "") {
 		steps = append(steps, *ir)
 	}
 	cached := func() (authclient.Reply, bool) {
-		rep, ok := ac.Get(ac.Key(mech, s.cacheFields(), steps))
+		rep, udb, ok := ac.GetLogin(ac.Key(mech, s.cacheFields(), steps))
+		// An entry stored before a reload that added or removed the sockets holds
+		// another userdb reply than a miss now gets.
+		ok = ok && (udb.User != "") == (s.d.Master != nil || s.d.Userdb != nil)
 		if ok {
 			s.d.Stats.AuthHit()
 			s.authFromCache = true
+			s.cachedUserdb = udb
 			s.answered("OK")
 		} else {
 			s.d.Stats.AuthMiss()
@@ -114,7 +117,7 @@ func (s *Session) authCached(ctx context.Context, ac *cache.AuthCache, mech stri
 	}
 	if len(steps) == need {
 		if rep, ok := cached(); ok {
-			user, f := s.authOK(rep)
+			user, f := s.authOK(rep, nil)
 			return user, f, nil
 		}
 	}
@@ -126,13 +129,18 @@ func (s *Session) authCached(ctx context.Context, ac *cache.AuthCache, mech stri
 		return "", tempFail(), nil
 	}
 	for {
+		rep = withoutPass(rep)
 		switch rep.Kind {
 		case "OK":
 			s.answered("OK")
-			user, f := s.authOK(rep)
-			// Only a reply to the whole credential is cached.
-			if f == nil && len(steps) == need && rep.Data == "" && !rep.Has("nologin") {
-				ac.Put(ac.Key(mech, s.cacheFields(), steps), user, rep)
+			user, f := s.authOK(rep, req)
+			// Only a reply to the whole credential is cached, with the userdb reply
+			// the login's lookup gets, unless a failed login dropped the user since
+			// this OK. A reply with proxy is never cached, since whether its host is
+			// a backend can change before the next login.
+			if f == nil && len(steps) == need && rep.Data == "" && !rep.Has("nologin") && !rep.Has("proxy") {
+				k, okRep, m := ac.Key(mech, s.cacheFields(), steps), rep, ac.Mark()
+				s.cachePut = func(udb cache.Userdb) { ac.PutLogin(k, user, okRep, udb, m) }
 			}
 			return user, f, nil
 		case "FAIL":
@@ -166,9 +174,9 @@ func (s *Session) authCached(ctx context.Context, ac *cache.AuthCache, mech stri
 		}
 		steps = append(steps, resp)
 		if len(steps) == need {
-			if rep, ok := cached(); ok {
+			if crep, ok := cached(); ok {
 				req.Cancel()
-				user, f := s.authOK(rep)
+				user, f := s.authOK(crep, nil)
 				return user, f, nil
 			}
 		}
@@ -202,31 +210,41 @@ func (s *Session) loginSource() cache.Source {
 // imapCachedLogin follows a cache-source IMAP login. With a connection parked for the
 // user it answers the login with that connection's login reply and holds the backend
 // pick until the first command; without one it dials at once.
-func (s *Session) imapCachedLogin(ctx context.Context, tag, user string) bool {
-	key := route.NormalizeUser(user)
-	er := s.d.Router.(route.EpochRouter)
-	b, epoch, rerr := er.RouteEpoch(key)
-	if s.proxyTTL > 1 && rerr == nil {
-		if reply, ok := s.d.Pool.LoginReply(user, b.ID, epoch, s.loginSource()); ok {
-			return s.imapHold(ctx, tag, user, key, b, epoch, reply)
+func (s *Session) imapCachedLogin(ctx context.Context, tag, user string, tg *target) bool {
+	key, b, epoch := tg.key, tg.b, tg.epoch
+	if s.proxyTTL > 1 {
+		if reply, ok := s.d.Pool.LoginReply(user, b.ID, b.Address, epoch, s.loginSource()); ok {
+			tg.done()
+			return s.imapHold(ctx, tag, user, key, b, epoch, reply, tg)
 		}
 	}
 	pc := s.d.Pool.Reserve(s.id, user, derefOr(s.virtualUserOrig), b.ID, epoch)
-	res, nb, err := s.connectBackend(ctx, user)
+	res, nb, err := s.connectBackend(ctx, user, tg)
 	if err != nil {
 		pc.Close()
 		return s.imapBackendFail(tag, err)
 	}
-	pc.Attach(res.Reply, s.loginSource(), res.Conn, res.Reader)
+	if s.direct {
+		// A redirect led to a host outside the backends, which the session cache keeps
+		// nothing for.
+		pc.Close()
+		if err := s.imapLoginReply(tag, res.Reply, res.Caps); err != nil {
+			_ = res.Conn.Close()
+			return true
+		}
+		s.splice(res, nb, user, newTracker(true))
+		return true
+	}
+	pc.Attach(cachedReply(res), s.loginSource(), res.Conn, res.Reader)
 	s.d.Stats.SessionMiss()
 	s.d.Metrics.Checkout(nb.ID, "none")
-	if err := s.imapLoginReply(tag, res.Reply); err != nil {
+	if err := s.imapLoginReply(tag, res.Reply, res.Caps); err != nil {
 		pc.Close()
 		s.d.Metrics.Park(nb.ID, "other")
 		return true
 	}
 	t := newIMAPTrack()
-	t.parkable = rerr == nil && s.sameRoute(key, nb, b, epoch)
+	t.parkable = s.sameRoute(key, nb, b, epoch)
 	t.firstPending = true
 	s.cachedSplice(pc, res, nb, user, key, t, "miss")
 	return true
@@ -241,7 +259,7 @@ func (s *Session) sameRoute(key string, got, b route.Backend, epoch uint64) bool
 
 // imapHold is a login that a parked connection may serve. The client already has the
 // login reply; its first command picks the connection by ENABLE set.
-func (s *Session) imapHold(ctx context.Context, tag, user, key string, b route.Backend, epoch uint64, reply string) bool {
+func (s *Session) imapHold(ctx context.Context, tag, user, key string, b route.Backend, epoch uint64, reply string, tg *target) bool {
 	s.mu.Lock()
 	if s.kicked || s.bye.Load() {
 		s.mu.Unlock()
@@ -249,37 +267,39 @@ func (s *Session) imapHold(ctx context.Context, tag, user, key string, b route.B
 	}
 	s.user, s.route, s.phase = key, b, phaseHeld
 	s.mu.Unlock()
-	if err := s.imapLoginReply(tag, reply); err != nil {
+	if err := s.heldLoginReply(tag, reply); err != nil {
 		return true
 	}
 	defer s.loggedIn(user, b, "cache", "held", "auth_cache", s.authFromCache)()
 	s.out.setProgress(clientOutputTimeout)
-	s.conn.SetWriteDeadline(time.Time{})
-	s.conn.SetReadDeadline(time.Now().Add(heldIdle))
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	if err := s.conn.SetReadDeadline(time.Now().Add(heldIdle)); err != nil {
+		return true
+	}
 	line, err := peekLine(s.r)
 	if err != nil {
 		if errors.Is(err, os.ErrDeadlineExceeded) {
-			s.writeBy("* BYE Disconnected for inactivity.\r\n", time.Now().Add(noticeWait))
+			_ = s.writeBy("* BYE Disconnected for inactivity.\r\n", time.Now().Add(noticeWait))
 		}
 		return true
 	}
 	came := time.Now()
 	line = bytes.Clone(line)
-	s.conn.SetReadDeadline(time.Time{})
+	_ = s.conn.SetReadDeadline(time.Time{})
 	ctag, name, args, simple := splitCommand(line)
-	if name == "LOGOUT" && simple && args == "" {
-		s.r.Discard(len(line))
+	if name == kwLOGOUT && simple && args == "" {
+		_, _ = s.r.Discard(len(line))
 		s.d.Stats.SessionHit()
 		s.d.Metrics.Checkout(b.ID, "hit")
-		s.writeBy("* BYE Logging out\r\n"+ctag+" "+timed("OK Logout completed.", came), time.Now().Add(ownWrite))
 		s.d.Metrics.IMAPCommand("LOGOUT", "answered")
+		_ = s.writeBy("* BYE Logging out\r\n"+ctag+" "+timed("OK Logout completed.", came), time.Now().Add(ownWrite))
 		return true
 	}
 	t := newIMAPTrack()
 	want := ""
 	var enableArgs []string
-	miss := "none"
-	if name == "ENABLE" {
+	miss := missNone
+	if name == kwENABLE {
 		if simple && args != "" {
 			enableArgs = strings.Split(args, " ")
 			want = enableKey(enableArgs)
@@ -293,81 +313,110 @@ func (s *Session) imapHold(ctx context.Context, tag, user, key string, b route.B
 	// closed as failed checkouts.
 	end := time.Now().Add(s.d.Pool.Config().CheckoutTimeout)
 	for t.parkable {
-		c := s.d.Pool.Take(user, derefOr(s.virtualUserOrig), b.ID, epoch, want, reply, s.loginSource())
+		c := s.d.Pool.Take(user, derefOr(s.virtualUserOrig), b.ID, b.Address, epoch, want, reply, s.loginSource())
 		if c == nil {
 			break
 		}
-		if err := c.Checkout(time.Until(end)); err != nil {
-			s.log.Info("a parked backend connection failed its checkout", "conn", c.ID, "user", user, "backend", b.ID, "err", err)
+		if cerr := c.Checkout(time.Until(end)); cerr != nil {
+			s.log.Info("a parked backend connection failed its checkout", "conn", c.ID, "user", user, "backend", b.ID, "err", cerr)
 			continue
 		}
 		pc = c
 		break
 	}
-	if pc == nil && t.parkable && s.d.Pool.EnableMismatch(user, b.ID, epoch, want, reply, s.loginSource()) {
+	if pc == nil && t.parkable && s.d.Pool.EnableMismatch(user, b.ID, b.Address, epoch, want, reply, s.loginSource()) {
 		miss = "enable"
 	}
 	if pc != nil {
-		cur, ep, err := s.d.Router.(route.EpochRouter).RouteEpoch(key)
-		if err != nil || cur != b {
+		cur, ep, routeErr := s.d.Router.(route.EpochRouter).RouteEpoch(key)
+		if routeErr != nil || cur.ID != b.ID {
 			pc.Close()
 			s.d.Metrics.Park(b.ID, "other")
-			s.d.Metrics.Checkout(b.ID, "epoch")
-			s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
+			if routeErr != nil {
+				s.d.Metrics.Checkout(b.ID, "none")
+			} else {
+				s.d.Metrics.Checkout(b.ID, "epoch")
+			}
+			_ = s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
 			return true
 		}
-		if ep != epoch {
-			// Only the generation moved: the parked connection goes, and a fresh dial to the
-			// same backend serves the client.
+		if cur != b || ep != epoch {
+			// The backend has a new address, or only the generation moved: the parked
+			// connection goes, and a fresh dial to the same backend serves the client.
 			pc.Close()
 			pc = nil
-			miss = "epoch"
+			miss = "address"
+			if ep != epoch {
+				miss = "epoch"
+			}
 		}
 	}
 	if pc != nil {
 		s.d.Stats.SessionHit()
 		s.d.Metrics.Checkout(b.ID, "hit")
+		s.d.Metrics.Reused(b.ID, pc.ParkedFor())
 		res := &backend.Result{Conn: pc.NetConn(), Reader: pc.Reader(), Reply: pc.Reply, Trusted: true}
 		t.firstPending = false
 		t.enableArgs = enableArgs
 		t.enableKey, t.enabled = pc.EnableKey, pc.Enabled
-		if name == "ENABLE" {
+		if name == kwENABLE {
 			// The connection already ran this ENABLE: answer it as a fresh one would.
-			s.r.Discard(len(line))
+			_, _ = s.r.Discard(len(line))
 			out := ""
 			if en := enabledReply(enableArgs, pc.Enabled); en != "" {
 				out = "* ENABLED " + en + "\r\n"
 			}
+			s.d.Metrics.IMAPCommand("ENABLE", "answered")
 			if s.writeBy(out+ctag+" "+timed("OK Enabled.", came), time.Now().Add(ownWrite)) != nil {
 				pc.Close()
 				s.d.Metrics.Park(b.ID, "other")
 				return true
 			}
-			s.d.Metrics.IMAPCommand("ENABLE", "answered")
 		}
 		s.cachedSplice(pc, res, b, user, key, t, "hit")
 		return true
 	}
-	b0, ep0, rerr := s.d.Router.(route.EpochRouter).RouteEpoch(key)
-	pc = s.d.Pool.Reserve(s.id, user, derefOr(s.virtualUserOrig), b0.ID, ep0)
-	res, nb, err := s.connectBackend(ctx, user)
-	if err != nil {
-		pc.Close()
-		s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
+	b0, ep0, rerr := s.routeWant(ctx, key, tg.f.Want)
+	var done func()
+	if rerr == nil {
+		var ok bool
+		if done, ok = s.d.Logins.HoldAt(s.d.Router, key, b0); !ok {
+			rerr = route.ErrMoving
+		}
+	}
+	if rerr != nil {
+		s.log.Warn("closed the session: no usable route for the held login", "user", user, "err", rerr)
+		_ = s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
 		return true
 	}
-	pc.Attach(res.Reply, s.loginSource(), res.Conn, res.Reader)
-	if res.Reply != reply {
+	pc = s.d.Pool.Reserve(s.id, user, derefOr(s.virtualUserOrig), b0.ID, ep0)
+	nt := *tg
+	nt.b, nt.epoch, nt.done = b0, ep0, done
+	res, nb, err := s.connectBackend(ctx, user, &nt)
+	if err != nil {
+		pc.Close()
+		_ = s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
+		return true
+	}
+	if s.direct {
+		s.log.Warn("closed the session: the backend redirected the login to a host outside the backends, after the client got a parked connection's login reply", "user", user, "addr", nb.Address)
+		_ = res.Conn.Close()
+		pc.Close()
+		_ = s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
+		return true
+	}
+	pc.Attach(cachedReply(res), s.loginSource(), res.Conn, res.Reader)
+	if cachedReply(res) != reply {
 		s.log.Warn("closed the session: the backend's login reply differs from the parked one the client got", "user", user, "backend", nb.ID)
 		pc.Close()
 		s.d.Metrics.Park(nb.ID, "other")
 		s.d.Pool.DropUser(user, cache.KillReply)
-		s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
+		_ = s.writeBy(internalErrorBye, time.Now().Add(ownWrite))
 		return true
 	}
 	s.d.Stats.SessionMiss()
 	s.d.Metrics.Checkout(nb.ID, miss)
-	if rerr != nil || !s.sameRoute(key, nb, b0, ep0) {
+	if !s.sameRoute(key, nb, b0, ep0) {
 		t.parkable = false
 	}
 	t.firstPending = true
@@ -456,7 +505,7 @@ func isAtom(a string) bool {
 
 // enableKey is an ENABLE set: the capabilities in upper case, sorted, once each.
 func enableKey(args []string) string {
-	var u []string
+	u := make([]string, 0, len(args))
 	for _, a := range args {
 		u = append(u, asciiUpper(a))
 	}
@@ -556,7 +605,7 @@ func (t *imapTrack) onCommand(head []byte, literal, truncated, bareCR bool) (cmd
 	}
 	if t.expectDone {
 		t.expectDone = false
-		if strings.EqualFold(line, "DONE") && !literal {
+		if asciiUpper(line) == "DONE" && !literal {
 			return cmdForward, false
 		}
 		t.parkable = false
@@ -578,7 +627,7 @@ func (t *imapTrack) onCommand(head []byte, literal, truncated, bareCR bool) (cmd
 	}
 	first := t.firstPending
 	t.firstPending = false
-	if name == "LOGOUT" && !literal && args == "" && t.parkable && !t.clientRaw.Load() {
+	if name == kwLOGOUT && !literal && args == "" && t.parkable && !t.clientRaw.Load() {
 		t.logout, t.logoutTag, t.logoutAt, t.logoutLine = true, tag, time.Now(), bytes.Clone(head)
 		return cmdLogout, false
 	}
@@ -601,7 +650,7 @@ func (t *imapTrack) onCommand(head []byte, literal, truncated, bareCR bool) (cmd
 		t.pending[tag] = pSelect
 	case "UNSELECT", "CLOSE":
 		t.pending[tag] = pUnselect
-	case "ENABLE":
+	case kwENABLE:
 		isEnable = true
 		simple := !literal && !truncated && args != ""
 		for _, a := range strings.Split(args, " ") {
@@ -618,7 +667,7 @@ func (t *imapTrack) onCommand(head []byte, literal, truncated, bareCR bool) (cmd
 		t.pending[tag] = pCompress
 		t.refuse("compress_notify")
 		return cmdRawAfter, false
-	case "NOTIFY":
+	case kwNOTIFY:
 		t.refuse("compress_notify")
 	case "IDLE":
 		t.expectDone = true
@@ -655,7 +704,7 @@ var modseqWords = [][]byte{[]byte("CONDSTORE"), []byte("QRESYNC"), []byte("CHANG
 // scanModseq keeps a connection out of the cache when a command may have turned on
 // CONDSTORE that its ENABLE set does not have.
 func (t *imapTrack) scanModseq(b []byte) {
-	u := bytes.ToUpper(b)
+	u := []byte(asciiUpper(string(b)))
 	for _, w := range modseqWords {
 		if bytes.Contains(u, w) {
 			t.mu.Lock()
@@ -842,7 +891,7 @@ func (s *Session) cacheCommands(t *imapTrack, r *bufio.Reader, w io.Writer) (boo
 		seg, err := r.ReadSlice('\n')
 		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
 			if len(seg) > 0 {
-				w.Write(seg)
+				_, _ = w.Write(seg)
 			}
 			return false, err
 		}
@@ -924,9 +973,9 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 	s.backend = res.Conn
 	s.mu.Unlock()
 	s.out.setProgress(clientOutputTimeout)
-	s.conn.SetDeadline(time.Time{})
+	_ = s.conn.SetDeadline(time.Time{})
 	toBackend := &progressConn{Conn: res.Conn, d: s.d.Dialer.Keepalive.UserTimeout}
-	toBackend.Conn.SetWriteDeadline(time.Time{})
+	_ = toBackend.Conn.SetWriteDeadline(time.Time{})
 	done := make(chan struct{})
 	// decided closes when the response side answers the held LOGOUT, sends it to the
 	// backend, or stops.
@@ -936,13 +985,13 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 		defer close(done)
 		logout, _ := s.cacheCommands(t, s.r, toBackend)
 		if !logout {
-			res.Conn.Close()
+			_ = res.Conn.Close()
 			return
 		}
 		t.mu.Lock()
 		if !t.parking && !t.passed {
 			// Wake the response side, which may sit in a read with nothing outstanding.
-			res.Conn.SetReadDeadline(time.Unix(1, 0))
+			_ = res.Conn.SetReadDeadline(time.Unix(1, 0))
 		}
 		t.mu.Unlock()
 		// What the client sends after the LOGOUT stays in s.r until the response side
@@ -962,7 +1011,7 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 				t.mu.Lock()
 				if !t.parking && !t.passed {
 					t.parkable, t.logout, t.passed = false, false, true
-					toBackend.Write(t.logoutLine)
+					_, _ = toBackend.Write(t.logoutLine)
 				}
 				passed := t.passed
 				t.mu.Unlock()
@@ -987,13 +1036,13 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 		t.mu.Unlock()
 		switch {
 		case passed:
-			s.raw.SetReadDeadline(time.Time{})
-			io.Copy(toBackend, s.r)
-			res.Conn.Close()
+			_ = s.raw.SetReadDeadline(time.Time{})
+			_, _ = io.Copy(toBackend, s.r)
+			_ = res.Conn.Close()
 		case answered:
-			io.Copy(io.Discard, s.r)
+			_, _ = io.Copy(io.Discard, s.r)
 		default:
-			res.Conn.Close()
+			_ = res.Conn.Close()
 		}
 	}()
 	rp := &respParser{t: t, lineStart: true}
@@ -1002,6 +1051,7 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 	defer ctr.close()
 	buf := make([]byte, 32*1024)
 	sendBye, park := false, false
+read:
 	for {
 		n, err := res.Reader.Read(buf)
 		if n > 0 {
@@ -1011,20 +1061,21 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 				break
 			}
 		}
-		if s.bye.Load() {
+		switch {
+		case s.bye.Load():
 			if !ctr.deflating() && rp.safe() || ctr.deflating() && ctr.safe() {
 				sendBye = true
-				break
+				break read
 			}
 			end := time.Unix(0, s.byeAt.Load()).Add(byeFollow)
 			if !time.Now().Before(end) {
-				break
+				break read
 			}
-			res.Conn.SetReadDeadline(end)
+			_ = res.Conn.SetReadDeadline(end)
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				continue
 			}
-		} else if rp.safe() && t.logoutReady() {
+		case rp.safe() && t.logoutReady():
 			t.mu.Lock()
 			switch {
 			case t.clientGone:
@@ -1037,8 +1088,8 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 				// the client side's wait, which may hold bytes that follow the LOGOUT.
 				t.logout = false
 				t.passed = true
-				toBackend.Write(t.logoutLine)
-				s.raw.SetReadDeadline(time.Unix(1, 0))
+				_, _ = toBackend.Write(t.logoutLine)
+				_ = s.raw.SetReadDeadline(time.Unix(1, 0))
 			}
 			passed := t.passed
 			t.mu.Unlock()
@@ -1046,19 +1097,19 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 				decide()
 			}
 			if park {
-				break
+				break read
 			}
 			if passed && errors.Is(err, os.ErrDeadlineExceeded) {
-				res.Conn.SetReadDeadline(time.Time{})
+				_ = res.Conn.SetReadDeadline(time.Time{})
 				if s.bye.Load() {
-					res.Conn.SetReadDeadline(time.Unix(1, 0))
+					_ = res.Conn.SetReadDeadline(time.Unix(1, 0))
 				}
 				continue
 			}
-		} else if errors.Is(err, os.ErrDeadlineExceeded) {
-			res.Conn.SetReadDeadline(time.Time{})
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			_ = res.Conn.SetReadDeadline(time.Time{})
 			if s.bye.Load() || rp.safe() && t.logoutReady() {
-				res.Conn.SetReadDeadline(time.Unix(1, 0))
+				_ = res.Conn.SetReadDeadline(time.Unix(1, 0))
 			}
 			continue
 		}
@@ -1068,18 +1119,18 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 	}
 	decide()
 	if park {
-		res.Conn.SetReadDeadline(time.Time{})
+		_ = res.Conn.SetReadDeadline(time.Time{})
 		t.mu.Lock()
 		tag, parkable, selected, came := t.logoutTag, t.parkable, t.selected, t.logoutAt
 		pc.EnableKey, pc.Enabled = t.enableKey, slices.Clone(t.enabled)
 		t.mu.Unlock()
+		s.d.Metrics.IMAPCommand("LOGOUT", "answered")
 		// The client gets its LOGOUT reply even when a drain began since, as Bye writes.
 		s.wmu.Lock()
-		s.conn.SetWriteDeadline(time.Now().Add(ownWrite))
-		io.WriteString(s.conn, "* BYE Logging out\r\n"+tag+" "+timed("OK Logout completed.", came))
+		_ = s.conn.SetWriteDeadline(time.Now().Add(ownWrite))
+		_, _ = io.WriteString(s.conn, "* BYE Logging out\r\n"+tag+" "+timed("OK Logout completed.", came))
 		s.wmu.Unlock()
-		s.d.Metrics.IMAPCommand("LOGOUT", "answered")
-		s.raw.Close()
+		_ = s.raw.Close()
 		<-done
 		s.mu.Lock()
 		kicked := s.kicked
@@ -1089,6 +1140,7 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 		cur, ep, err := s.d.Router.(route.EpochRouter).RouteEpoch(key)
 		parked := false
 		if parkable && !kicked && !s.bye.Load() && err == nil && cur == b && ep == pc.Epoch {
+			pc.Address = b.Address
 			parked = s.d.Pool.Park(pc, selected)
 		} else {
 			pc.Close()
@@ -1098,11 +1150,11 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 		return
 	}
 	if sendBye {
-		s.conn.SetWriteDeadline(time.Now().Add(ownWrite))
-		s.conn.Write(ctr.bye(byeLine(s.ln.Proto, true)))
+		_ = s.conn.SetWriteDeadline(time.Now().Add(ownWrite))
+		_, _ = s.conn.Write(ctr.bye(byeLine(s.ln.Proto, true)))
 	}
-	res.Conn.Close()
-	s.raw.Close()
+	_ = res.Conn.Close()
+	_ = s.raw.Close()
 	<-done
 	pc.Close()
 	s.d.Metrics.Park(b.ID, t.refusal())

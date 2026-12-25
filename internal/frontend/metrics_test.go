@@ -17,6 +17,7 @@ import (
 	"dovproxy/internal/cache"
 	"dovproxy/internal/metrics"
 	"dovproxy/internal/ossl"
+	"dovproxy/internal/porttest"
 	"dovproxy/internal/route"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -66,7 +67,7 @@ func TestMetricsLoginAndSessionEnd(t *testing.T) {
 	if n := metrics.SampleCount(m.BackendLoginSeconds.WithLabelValues("b1", "imap")); n != 1 {
 		t.Errorf("backend login observations %d, want 1", n)
 	}
-	c.c.Close()
+	testClose(t, c.c)
 	waitUntil(t, func() bool { return testutil.ToFloat64(m.SessionsFinished.WithLabelValues("imap")) == 1 })
 	if v := testutil.ToFloat64(m.Sessions.WithLabelValues("imap", "")); v != 0 {
 		t.Errorf("logged-in sessions %v after the end, want 0", v)
@@ -109,7 +110,7 @@ func TestMetricsRefusedLogins(t *testing.T) {
 	if v := testutil.ToFloat64(m.Logins.WithLabelValues("imap", "secured", "", "")); v != 0 {
 		t.Errorf("refused logins counted %v logins", v)
 	}
-	c.c.Close()
+	testClose(t, c.c)
 	waitUntil(t, func() bool {
 		return testutil.ToFloat64(m.ClosedBeforeLogin.WithLabelValues("imap", "auth_failed")) == 1
 	})
@@ -139,7 +140,9 @@ func TestMetricsClosedBeforeLogin(t *testing.T) {
 
 	hp := newListenerHarness(t, Listener{Proto: "imap", Name: "imap_haproxy", HAProxy: true}, labUsers, withMetrics(m))
 	cp := hp.dial()
-	cp.c.Write(proxyV2With())
+	if _, err := cp.c.Write(proxyV2With()); err != nil {
+		t.Fatal(err)
+	}
 	waitUntil(t, func() bool { return testutil.ToFloat64(m.ClosedBeforeLogin.WithLabelValues("imap", "other")) == 1 })
 	if v := testutil.ToFloat64(m.ProxyHeaders.WithLabelValues("imap", "refused")); v != 1 {
 		t.Errorf("refused PROXY headers %v from an untrusted source, want 1", v)
@@ -160,12 +163,14 @@ func TestMetricsTLSLogins(t *testing.T) {
 		max  uint16
 		name string
 	}{{tls.VersionTLS13, "TLSv1.3"}, {tls.VersionTLS12, "TLSv1.2"}} {
-		nc, err := net.Dial("tcp", h.addr)
+		nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tc := tls.Client(nc, &tls.Config{InsecureSkipVerify: true, MaxVersion: v.max})
-		tc.SetDeadline(time.Now().Add(10 * time.Second))
+		tc := tls.Client(nc, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI, MaxVersion: v.max})
+		if err := tc.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		c := &client{t: t, c: tc, r: bufio.NewReader(tc)}
 		c.line()
 		c.send("a LOGIN alice@example.com lab-alice-pass\r\n")
@@ -179,7 +184,7 @@ func TestMetricsTLSLogins(t *testing.T) {
 		if got := testutil.ToFloat64(m.Sessions.WithLabelValues("imap", v.name)); got != 1 {
 			t.Errorf("logged-in sessions over %s %v, want 1", v.name, got)
 		}
-		tc.Close()
+		testClose(t, tc)
 	}
 	if got := testutil.ToFloat64(m.TLSHandshakes.WithLabelValues("imap", "implicit")); got != 2 {
 		t.Errorf("implicit handshakes %v, want 2", got)
@@ -192,8 +197,8 @@ func TestMetricsTLSLogins(t *testing.T) {
 	if l := c.line(); l != "s OK Begin TLS negotiation now." {
 		t.Fatalf("STARTTLS: %q", l)
 	}
-	tc := tls.Client(c.c, &tls.Config{InsecureSkipVerify: true})
-	if err := tc.Handshake(); err != nil {
+	tc := tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI})
+	if err := tc.HandshakeContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, func() bool { return testutil.ToFloat64(m.TLSHandshakes.WithLabelValues("imap", "starttls")) == 1 })
@@ -210,7 +215,9 @@ func TestMetricsProxyHeaderTLS(t *testing.T) {
 		{proxyV2With(sslTLV(1, 0)), "unknown", "unknown"},
 	} {
 		c := h.dial()
-		c.c.Write(tc.hdr)
+		if _, err := c.c.Write(tc.hdr); err != nil {
+			t.Fatal(err)
+		}
 		c.line()
 		c.send("a LOGIN alice@example.com lab-alice-pass\r\n")
 		if l := c.line(); !strings.HasPrefix(l, "a OK ") {
@@ -219,7 +226,7 @@ func TestMetricsProxyHeaderTLS(t *testing.T) {
 		waitUntil(t, func() bool {
 			return testutil.ToFloat64(m.Logins.WithLabelValues("imap", "TLS", tc.version, tc.cipher)) == 1
 		})
-		c.c.Close()
+		testClose(t, c.c)
 	}
 	if v := testutil.ToFloat64(m.ProxyHeaders.WithLabelValues("imap", "accepted")); v != 2 {
 		t.Errorf("accepted PROXY headers %v, want 2", v)
@@ -230,24 +237,19 @@ func TestMetricsProxyHeaderTLS(t *testing.T) {
 }
 
 func TestMetricsBackendFailures(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	closedPort := porttest.Free(t)
+	hangup, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	closedPort := closed.Addr().(*net.TCPAddr).Port
-	closed.Close()
-	hangup, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { hangup.Close() })
+	t.Cleanup(func() { _ = hangup.Close() })
 	go func() {
 		for {
 			c, err := hangup.Accept()
 			if err != nil {
 				return
 			}
-			c.Close()
+			_ = c.Close()
 		}
 	}()
 	missing := filepath.Join(t.TempDir(), "none")
@@ -262,7 +264,7 @@ func TestMetricsBackendFailures(t *testing.T) {
 		{"limit", "limit@example.com", nil},
 	} {
 		m := metrics.New()
-		opts := []func(*Deps, *Config){withMetrics(m)}
+		opts := []func(*Deps, *Config){withMetrics(m), noReconnects}
 		if tc.opt != nil {
 			opts = append(opts, tc.opt)
 		}
@@ -312,6 +314,8 @@ func TestMetricsSessionCache(t *testing.T) {
 	if v := testutil.ToFloat64(m.Checkouts.WithLabelValues("b1", "none")); v != 1 {
 		t.Errorf("checkouts{none} %v, want 1", v)
 	}
+	// Park counts the connection after the pool holds it, and parkOne waits for the pool.
+	waitUntil(t, func() bool { return testutil.ToFloat64(m.Parks.WithLabelValues("b1", "parked")) >= 1 })
 	if v := testutil.ToFloat64(m.Parks.WithLabelValues("b1", "parked")); v != 1 {
 		t.Errorf("parks{parked} %v, want 1", v)
 	}
@@ -345,6 +349,9 @@ func TestMetricsSessionCache(t *testing.T) {
 	c.cmd("2 ENABLE qresync", "2")
 	if v := testutil.ToFloat64(m.Checkouts.WithLabelValues("b1", "hit")); v != 1 {
 		t.Errorf("checkouts{hit} %v, want 1", v)
+	}
+	if n := metrics.SampleCount(m.ParkedSeconds.WithLabelValues("b1")); n != 1 {
+		t.Errorf("parked duration observations %d after a hit, want 1", n)
 	}
 	if v := testutil.ToFloat64(m.IMAPCommands.WithLabelValues("ENABLE", "answered")); v != 1 {
 		t.Errorf("ENABLE answered %v, want 1", v)
@@ -382,6 +389,9 @@ func TestMetricsCheckoutEpoch(t *testing.T) {
 	if v := testutil.ToFloat64(m.Checkouts.WithLabelValues("b1", "epoch")); v != 1 {
 		t.Errorf("checkouts{epoch} %v, want 1", v)
 	}
+	if n := metrics.SampleCount(m.ParkedSeconds.WithLabelValues("b1")); n != 0 {
+		t.Errorf("parked duration observations %d, want 0", n)
+	}
 }
 
 func TestMetricsParkRefusals(t *testing.T) {
@@ -390,10 +400,10 @@ func TestMetricsParkRefusals(t *testing.T) {
 		user   string
 		run    func(c *client)
 	}{
-		{"compress_notify", "alice@example.com", func(c *client) { c.cmd("2 COMPRESS DEFLATE", "2"); c.c.Close() }},
+		{"compress_notify", "alice@example.com", func(c *client) { c.cmd("2 COMPRESS DEFLATE", "2"); testClose(c.t, c.c) }},
 		{"compress_notify", "alice@example.com", func(c *client) { c.cmd("2 NOTIFY SET (selected MessageNew)", "2"); c.cmd("3 LOGOUT", "3") }},
 		{"raw_cr", "alice@example.com", func(c *client) { c.send("2 NO\rOP\r\n"); c.line(); c.cmd("3 LOGOUT", "3") }},
-		{"other", "alice@example.com", func(c *client) { c.cmd("2 NOOP", "2"); c.c.Close() }},
+		{"other", "alice@example.com", func(c *client) { c.cmd("2 NOOP", "2"); testClose(c.t, c.c) }},
 		{"passdb", "nocache@example.com", func(c *client) { c.cmd("2 LOGOUT", "2") }},
 	}
 	for _, tc := range cases {
@@ -413,7 +423,7 @@ func TestMetricsParkRefusals(t *testing.T) {
 func TestMetricsAuthCacheDrops(t *testing.T) {
 	e, m := meteredCacheEnv(t)
 	c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
-	c.c.Close()
+	testClose(t, c.c)
 	waitUntil(t, func() bool { return e.ac.Len() == 1 })
 	c = e.h.dialFrom("127.0.0.1")
 	c.line()
@@ -452,7 +462,7 @@ func TestMetricsPOP3SieveRefusals(t *testing.T) {
 		if v := testutil.ToFloat64(m.TempFailures.WithLabelValues(c.proto, "backend")); v != 1 {
 			t.Errorf("%s backend temp failures %v, want 1", c.proto, v)
 		}
-		cl.c.Close()
+		testClose(t, cl.c)
 		waitUntil(t, func() bool {
 			return testutil.ToFloat64(m.ClosedBeforeLogin.WithLabelValues(c.proto, "auth_failed")) == 1
 		})
@@ -472,7 +482,7 @@ func TestMetricsPlaintextRefusal(t *testing.T) {
 	c.line()
 	c.send("a LOGIN alice@example.com lab-alice-pass\r\n")
 	c.until("a ")
-	c.c.Close()
+	testClose(t, c.c)
 	waitUntil(t, func() bool {
 		return testutil.ToFloat64(m.ClosedBeforeLogin.WithLabelValues("imap", "auth_failed")) == 1
 	})
@@ -562,6 +572,28 @@ func TestMetricsCheckoutRouteMoved(t *testing.T) {
 	if v := testutil.ToFloat64(m.Parks.WithLabelValues("b1", "other")); v != 1 {
 		t.Errorf("parks{other} %v, want 1", v)
 	}
+	if n := metrics.SampleCount(m.ParkedSeconds.WithLabelValues("b1")); n != 0 {
+		t.Errorf("parked duration observations %d, want 0", n)
+	}
+}
+
+// A held login whose route fails after its checkout, as when a reload dropped its
+// backend, counts none: no parked connection served it, and its epoch did not move.
+func TestMetricsCheckoutRouteFails(t *testing.T) {
+	e, m := meteredCacheEnv(t)
+	e.parkOne(t)
+	e.be.slowDone.Store(int64(150 * time.Millisecond))
+	c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
+	c.send("2 ENABLE QRESYNC\r\n")
+	waitUntil(t, func() bool { return e.be.has(1, "DONE") == 1 })
+	e.router.Set(cacheUsers, nil)
+	if l := c.line(); l != strings.TrimSuffix(internalErrorBye, "\r\n") {
+		t.Fatalf("after the backend went: %q", l)
+	}
+	none, epoch := testutil.ToFloat64(m.Checkouts.WithLabelValues("b1", "none")), testutil.ToFloat64(m.Checkouts.WithLabelValues("b1", "epoch"))
+	if none != 2 || epoch != 0 {
+		t.Errorf("checkouts{none} %v and checkouts{epoch} %v, want 2 and 0", none, epoch)
+	}
 }
 
 // A session whose route changed since its login answers the LOGOUT and closes
@@ -624,7 +656,7 @@ func TestMetricsUnsupportedMechanism(t *testing.T) {
 		}
 		cl.send(c.cmd + "\r\n")
 		cl.line()
-		cl.c.Close()
+		testClose(t, cl.c)
 		waitUntil(t, func() bool { return testutil.CollectAndCount(m.ClosedBeforeLogin) == 1 })
 		if v := testutil.ToFloat64(m.ClosedBeforeLogin.WithLabelValues(c.proto, "auth_failed")); v != 1 {
 			t.Errorf("%s closed before login{auth_failed} %v, want 1", c.proto, v)
@@ -648,7 +680,7 @@ func TestMetricsPOP3PlaintextRefusal(t *testing.T) {
 		if l := c.line(); !strings.HasPrefix(l, "-ERR ") {
 			t.Fatalf("%s: %q", cmd, l)
 		}
-		c.c.Close()
+		testClose(t, c.c)
 		waitUntil(t, func() bool { return testutil.CollectAndCount(m.ClosedBeforeLogin) == 1 })
 		if v := testutil.ToFloat64(m.ClosedBeforeLogin.WithLabelValues("pop3", "auth_failed")); v != 1 {
 			t.Errorf("%s: closed before login{auth_failed} %v, want 1", cmd, v)
@@ -710,7 +742,7 @@ func TestMetricsHeldDisconnect(t *testing.T) {
 	if v := testutil.ToFloat64(m.Sessions.WithLabelValues("imap", "")); v != 1 {
 		t.Errorf("logged-in sessions %v while the login is held, want 1", v)
 	}
-	c.c.Close()
+	testClose(t, c.c)
 	waitUntil(t, func() bool { return testutil.ToFloat64(m.ListenerConns.WithLabelValues(port(e.h.addr), "imap")) == 0 })
 	if v := testutil.ToFloat64(m.Logins.WithLabelValues("imap", "secured", "", "")); v != 2 {
 		t.Errorf("logins %v after a parked session and a held one, want 2", v)
@@ -767,7 +799,7 @@ func TestMetricsCachedSpliceEarlyReturn(t *testing.T) {
 	s.d = &Deps{Metrics: m, Pool: pool}
 	s.bye.Store(true)
 	nc, peer := net.Pipe()
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	pc := pool.Reserve("c1", "alice@example.com", "", "b1", 0)
 	pc.Attach("", cache.Source{}, nc, bufio.NewReader(nc))
 	s.cachedSplice(pc, &backend.Result{Conn: nc}, route.Backend{ID: "b1"}, "alice@example.com", "alice@example.com", newIMAPTrack(), "miss")
@@ -790,7 +822,7 @@ func TestMetricsSpliceEarlyReturn(t *testing.T) {
 	s.d = &Deps{Metrics: m}
 	s.bye.Store(true)
 	nc, peer := net.Pipe()
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	s.splice(&backend.Result{Conn: nc}, route.Backend{ID: "b1"}, "alice@example.com", newTracker(true))
 	if v := testutil.ToFloat64(m.Logins.WithLabelValues("imap", "insecure", "", "")); v != 1 {
 		t.Errorf("logins %v, want 1", v)

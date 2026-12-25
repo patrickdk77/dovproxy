@@ -1,6 +1,9 @@
 package frontend
 
-import "net"
+import (
+	"bytes"
+	"net"
+)
 
 // IOSTREAM_MULTIPLEX_CHANNEL_SWITCH_PREFIX, and the stream format's header.
 const muxPrefix = "\x03\xfe"
@@ -39,18 +42,12 @@ func muxEscape(data []byte) []byte {
 			skip = 0
 		}
 		for skip < len(data) {
-			i := -1
-			for j := skip; j < len(data); j++ {
-				if data[j] == muxPrefix[0] {
-					i = j
-					break
-				}
-			}
+			i := bytes.IndexByte(data[skip:], muxPrefix[0])
 			if i < 0 {
 				skip = len(data)
 				break
 			}
-			skip = i
+			skip += i
 			if skip+1 == len(data) || data[skip+1] == muxPrefix[1] {
 				break
 			}

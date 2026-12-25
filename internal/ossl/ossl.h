@@ -92,6 +92,7 @@ struct dp_client_settings {
 	const char *cert, *key, *key_password;
 	const char *min_protocol, *cipher_list, *ciphersuites, *curve_list, *cert_hash_algo;
 	int compression, tickets;
+	int no_alpn;
 };
 
 struct dp_client;
@@ -105,7 +106,9 @@ int dp_client_handshake(struct dp_client *c, char **error_r);
 int dp_client_write(struct dp_client *c, const unsigned char *data, int n, char **error_r);
 int dp_client_read(struct dp_client *c, unsigned char *buf, int n, char **error_r);
 void dp_client_shutdown(struct dp_client *c);
-int dp_provider_load(const char *name);
+int dp_client_key_update(struct dp_client *c, char **error_r);
+OSSL_PROVIDER *dp_provider_load(const char *name);
+int dp_provider_available(const char *name);
 int dp_cipher_info(uint16_t id, char *name, int name_size, int *bits, int *alg_bits);
 
 enum { DP_PROBE_MORE, DP_PROBE_NAME, DP_PROBE_ACCEPT, DP_PROBE_REFUSE, DP_PROBE_RETRY };

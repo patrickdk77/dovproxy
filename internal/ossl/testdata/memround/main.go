@@ -10,8 +10,10 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"runtime"
@@ -64,18 +66,35 @@ func rss() int {
 	return n * os.Getpagesize() / 1024
 }
 
+func be16(n int) []byte {
+	if n < 0 || n > math.MaxUint16 {
+		panic(fmt.Sprintf("%d does not fit in 16 bits", n))
+	}
+	return binary.BigEndian.AppendUint16(nil, uint16(n))
+}
+
+func record(typ byte, body []byte) []byte {
+	hs := append([]byte{typ, 0}, be16(len(body))...)
+	hs = append(hs, body...)
+	rec := append([]byte{0x16, 3, 1}, be16(len(hs))...)
+	return append(rec, hs...)
+}
+
 // hello is a TLS 1.2 ClientHello for ECDHE-ECDSA-AES128-GCM-SHA256 with a session ID
 // of sid bytes; OpenSSL refuses one above 32.
 func hello(sid int) []byte {
+	if sid < 0 || sid > math.MaxUint8 {
+		panic(fmt.Sprintf("session ID length %d does not fit in a byte", sid))
+	}
 	exts := []byte{0, 10, 0, 4, 0, 2, 0, 0x17, 0, 11, 0, 2, 1, 0, 0, 13, 0, 4, 0, 2, 4, 3}
 	body := []byte{3, 3}
 	body = append(body, make([]byte, 32)...)
 	body = append(body, byte(sid))
 	body = append(body, make([]byte, sid)...)
-	body = append(body, 0, 2, 0xc0, 0x2b, 1, 0, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, 0, 2, 0xc0, 0x2b, 1, 0)
+	body = append(body, be16(len(exts))...)
 	body = append(body, exts...)
-	hs := append([]byte{1, 0, byte(len(body) >> 8), byte(len(body))}, body...)
-	return append([]byte{0x16, 3, 1, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+	return record(1, body)
 }
 
 // hello13 is a TLS 1.3 ClientHello for TLS_AES_128_GCM_SHA256 and X25519, with an
@@ -83,16 +102,19 @@ func hello(sid int) []byte {
 func hello13(share []byte) []byte {
 	ks := []byte{0, 0}
 	if share != nil {
-		ks = append([]byte{0, byte(4 + len(share)), 0, 0x1d, 0, byte(len(share))}, share...)
+		ks = append(be16(4+len(share)), 0, 0x1d)
+		ks = append(ks, be16(len(share))...)
+		ks = append(ks, share...)
 	}
-	exts := []byte{0, 10, 0, 4, 0, 2, 0, 0x1d, 0, 13, 0, 4, 0, 2, 4, 3, 0, 43, 0, 3, 2, 3, 4, 0, 51, 0, byte(len(ks))}
+	exts := []byte{0, 10, 0, 4, 0, 2, 0, 0x1d, 0, 13, 0, 4, 0, 2, 4, 3, 0, 43, 0, 3, 2, 3, 4, 0, 51}
+	exts = append(exts, be16(len(ks))...)
 	exts = append(exts, ks...)
 	body := []byte{3, 3}
 	body = append(body, make([]byte, 33)...)
-	body = append(body, 0, 2, 0x13, 0x01, 1, 0, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, 0, 2, 0x13, 0x01, 1, 0)
+	body = append(body, be16(len(exts))...)
 	body = append(body, exts...)
-	hs := append([]byte{1, 0, byte(len(body) >> 8), byte(len(body))}, body...)
-	return append([]byte{0x16, 3, 1, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+	return record(1, body)
 }
 
 func fail(v ...any) {

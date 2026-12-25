@@ -24,13 +24,13 @@ func plantPeerGen(t *testing.T, a, b *side) string {
 		t.Fatal(err)
 	}
 	id := sa.id
-	sa.close()
+	mustCloseStore(t, sa)
 	sb, err := openStore(b.cfg.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = sb.commit(&batch{peerGens: map[string]uint64{id: 1 << 40}})
-	sb.close()
+	err = sb.commit(&batch{peerGens: map[string]peerGen{id: {Gen: 1 << 40}}})
+	mustCloseStore(t, sb)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,15 +132,13 @@ func TestReceiverRollbackTakesNewID(t *testing.T) {
 	oldID := sb.id
 	err = sb.commit(&batch{local: map[string]*storedEntry{"v": {Queued: time.Now(), SieveBy: []sieveMark{{Side: "b", Kind: markDelete, Name: "z", DB: oldID, Seq: 3}}}}})
 	backupGen := sb.gen.Load()
-	sb.close()
+	mustCloseStore(t, sb)
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(b.cfg.StateDir, "state.db")
-	backup, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	backup := filepath.Join(t.TempDir(), "state.db")
+	copyFile(t, path, backup)
 	b.start()
 	waitLinked(t, a, b)
 	for i := range 8 {
@@ -151,12 +149,10 @@ func TestReceiverRollbackTakesNewID(t *testing.T) {
 	waitUntil(t, 5*time.Second, "a saw b's later commits", func() bool {
 		a.r.mu.Lock()
 		defer a.r.mu.Unlock()
-		return a.r.peerGens[oldID] > backupGen+8
+		return a.r.peerGens[oldID].Gen > backupGen+8
 	})
 	b.stop()
-	if err := os.WriteFile(path, backup, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	copyFile(t, backup, path)
 	b.start()
 	waitUntil(t, 10*time.Second, "b linked again with a new ID", func() bool { return b.linked() && dbIDOf(b) != oldID })
 	a.r.mu.Lock()
@@ -197,7 +193,7 @@ func TestExpectedEventMatchesStartTime(t *testing.T) {
 // After a timeout the window stays open, so the
 // event of a command Dovecot ran only after the call gave up is still taken.
 func TestExpectedEventOfSlowCommand(t *testing.T) {
-	defer func(d time.Duration) { callTimeout = d }(callTimeout)
+	restoreAfterPair(t, &callTimeout)
 	callTimeout = 300 * time.Millisecond
 	_, b, w := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	w.mu.Lock()
@@ -239,7 +235,7 @@ func TestExpectedEventMargin(t *testing.T) {
 			at = before.Add(-500 * time.Millisecond)
 		}
 		r.mu.Lock()
-		ok := r.takeExpectedLocked("u", markDelete, at)
+		ok := r.takeExpectedLocked("u", markDelete, at, false)
 		r.mu.Unlock()
 		if !ok {
 			t.Errorf("an event half a second %s the call was not taken", map[bool]string{true: "before", false: "after"}[early])
@@ -259,7 +255,7 @@ func TestExpectedEventAfterLongStop(t *testing.T) {
 	}
 	x := &expectation{User: "u", Kind: markDelete, Start: then.Add(-expectMargin), End: then.Add(expectMargin)}
 	err = s.commit(&batch{expect: map[string]*expectation{"k": x}})
-	s.close()
+	mustCloseStore(t, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +322,9 @@ func TestReloadDuringDoveconf(t *testing.T) {
 	r := b.build()
 	fakeDoveconf(t, r, map[string]string{"ssl_client_ca_file": b.cfg.TLS.CAFile})
 	slow := filepath.Join(t.TempDir(), "doveconf")
-	os.WriteFile(slow, fmt.Appendf(nil, "#!/bin/sh\nsleep 0.3\nexec %s \"$@\"\n", r.cfg.Dovecot.Doveconf), 0o700)
+	if err := os.WriteFile(slow, fmt.Appendf(nil, "#!/bin/sh\nsleep 0.3\nexec %s \"$@\"\n", r.cfg.Dovecot.Doveconf), 0o700); err != nil { // #nosec G306 -- the code under test runs this script
+		t.Fatal(err)
+	}
 	r.cfg.Dovecot.Doveconf = slow
 	done := make(chan error)
 	go func() {
@@ -373,7 +371,8 @@ func TestProbeErrorAddsCertificateError(t *testing.T) {
 	other := t.TempDir()
 	testCA(t, other, "rogue")
 	dest := tlsListener(t, filepath.Join(other, "rogue.crt"), filepath.Join(other, "rogue.key"), func(c *tls.Config) {
-		c.MaxVersion, c.ClientAuth = tls.VersionTLS12, tls.RequireAnyClientCert
+		c.MinVersion = tls.VersionTLS12
+		c.MaxVersion, c.ClientAuth = tls.VersionTLS12, tls.RequireAnyClientCert // #nosec G402 -- the test needs a TLS 1.2 peer
 	})
 	r := b.build()
 	fakeDoveconf(t, r, map[string]string{"ssl_client_ca_file": b.cfg.TLS.CAFile})

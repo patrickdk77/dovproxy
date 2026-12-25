@@ -65,6 +65,10 @@ type PeekError struct{ error }
 
 func (e PeekError) Unwrap() error { return e.error }
 
+type shortHeaderError struct{}
+
+func (shortHeaderError) Error() string { return "Failed to read full header" }
+
 // Read follows master_service_haproxy_read, which decides on what one recv with
 // MSG_PEEK returns: a v1 line must be complete in it, and a whole v2 header, which
 // its next recv on the non-blocking socket takes. r must hold ReadSize bytes.
@@ -93,7 +97,9 @@ func readV1(r *bufio.Reader, data []byte) (*Header, error) {
 		return nil, errors.New("PROXY v1 line too long or not CRLF terminated")
 	}
 	line := append([]byte(nil), data[:end+2]...)
-	r.Discard(end + 2)
+	if _, err := r.Discard(end + 2); err != nil {
+		return nil, err
+	}
 	// t_strsplit reads the line as a C string.
 	text, _, _ := strings.Cut(string(line[:len(line)-2]), "\x00")
 	f := strings.Split(text, " ")
@@ -117,10 +123,10 @@ func readV1(r *bufio.Reader, data []byte) (*Header, error) {
 	sp, err3 := parsePort(f[4])
 	dp, err4 := parsePort(f[5])
 	if err := errors.Join(err1, err2, err3, err4); err != nil {
-		return nil, fmt.Errorf("PROXY v1: %v", err)
+		return nil, fmt.Errorf("PROXY v1: %w", err)
 	}
 	// net_addr2ip gives each address a family, which must be the protocol's.
-	if f[1] == "TCP4" && !(src.Is4() && dst.Is4()) || f[1] == "TCP6" && !(src.Is6() && dst.Is6()) {
+	if f[1] == "TCP4" && (!src.Is4() || !dst.Is4()) || f[1] == "TCP6" && (!src.Is6() || !dst.Is6()) {
 		return nil, errors.New("PROXY v1: address family does not match")
 	}
 	h.Src = netip.AddrPortFrom(src, sp)
@@ -160,13 +166,17 @@ func readV2(r *bufio.Reader) (*Header, error) {
 	}
 	// recv(MSG_WAITALL) on the non-blocking socket takes what has arrived.
 	if r.Buffered() < 16+n {
-		r.Discard(r.Buffered())
-		return nil, errors.New("Failed to read full header")
+		_, _ = r.Discard(r.Buffered())
+		return nil, shortHeaderError{}
 	}
 	hdr = make([]byte, 16)
-	io.ReadFull(r, hdr)
+	if _, err := io.ReadFull(r, hdr); err != nil {
+		return nil, err
+	}
 	body := make([]byte, n)
-	io.ReadFull(r, body)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
 	// Dovecot checks the rest after it has read the whole header.
 	if hdr[12]>>4 != 2 {
 		return nil, fmt.Errorf("PROXY v2: version %d", hdr[12]>>4)
@@ -278,7 +288,7 @@ func ValidDNSName(n string) bool {
 	}
 	for i := 0; i < len(n); i++ {
 		c := n[i]
-		if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '.' || c == '-' || c == '_' || c == ':') {
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '.' && c != '-' && c != '_' && c != ':' {
 			return false
 		}
 	}

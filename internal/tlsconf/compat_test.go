@@ -12,6 +12,8 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -45,7 +47,7 @@ func serverConfig(b *Built) *tls.Config {
 		cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return b.Certificate(b.certs[0].Certificate[0]) }
 	}
 	if cfg.ClientAuth != tls.NoClientCert {
-		cfg.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
+		cfg.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error { // #nosec G123 -- copies the frontend's check, which is what the test compares
 			if len(raw) == 0 {
 				return nil
 			}
@@ -57,7 +59,7 @@ func serverConfig(b *Built) *tls.Config {
 }
 
 func raws(chain []*x509.Certificate) [][]byte {
-	var out [][]byte
+	out := make([][]byte, 0, len(chain))
 	for _, c := range chain {
 		out = append(out, c.Raw)
 	}
@@ -88,13 +90,24 @@ func (b *Built) Fingerprints(c *x509.Certificate) (cert, pubkey string, ok bool)
 
 var inlinePair = sync.OnceValues(func() (string, string) {
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "inline"},
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "inline"}, DNSNames: []string{"lab.test"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour)}
 	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
 	kd, _ := x509.MarshalPKCS8PrivateKey(k)
 	return "inline:" + string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
 		"inline:" + string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}))
 })
+
+// inlineRoots is a pool with inlinePair's certificate, for a client that checks it.
+func inlineRoots(t *testing.T) *x509.CertPool {
+	t.Helper()
+	crt, _ := inlinePair()
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(strings.TrimPrefix(crt, "inline:"))) {
+		t.Fatal("inlinePair's certificate does not parse")
+	}
+	return pool
+}
 
 func readBack(st doveconf.Settings) (*tls.Config, *Built, error) {
 	st.SSL = "yes"
@@ -152,17 +165,17 @@ var (
 // tcpPair is a connected loopback pair. Unlike net.Pipe it buffers, so a server that
 // fails the handshake with an alert cannot deadlock against a client still writing.
 func tcpPair(t *testing.T) (client, server net.Conn) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Close()
+	defer func() { _ = l.Close() }()
 	ch := make(chan net.Conn, 1)
 	go func() {
 		c, _ := l.Accept()
 		ch <- c
 	}()
-	client, err = net.Dial("tcp", l.Addr().String())
+	client, err = new(net.Dialer).DialContext(t.Context(), "tcp", l.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +189,7 @@ func writeFile(t *testing.T, path string, data []byte) {
 }
 
 func readFileT(t *testing.T, path string) []byte {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		t.Fatal(err)
 	}

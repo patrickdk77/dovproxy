@@ -14,11 +14,11 @@ import (
 // the current client.
 func TestDialFailsAfterClose(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -27,7 +27,9 @@ func TestDialFailsAfterClose(t *testing.T) {
 			}
 			go func() {
 				time.Sleep(300 * time.Millisecond)
-				c.Close()
+				if err := c.Close(); err != nil {
+					t.Error(err)
+				}
 			}()
 		}
 	}()

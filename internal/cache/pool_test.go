@@ -3,6 +3,7 @@ package cache
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -34,7 +35,24 @@ type fakeSide struct {
 	closed  chan struct{}
 }
 
-func (f *fakeSide) send(s string) { io.WriteString(f.c, s+"\r\n") }
+func (f *fakeSide) reply(s string) error {
+	_, err := io.WriteString(f.c, s+"\r\n")
+	return err
+}
+
+func (f *fakeSide) send(t *testing.T, s string) {
+	t.Helper()
+	if err := f.reply(s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fakeSide) close(t *testing.T) {
+	t.Helper()
+	if err := f.c.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func (f *fakeSide) got() []string {
 	f.mu.Lock()
@@ -73,7 +91,7 @@ func (f *fakeSide) run() {
 		tag, cmd, _ := strings.Cut(l, " ")
 		switch {
 		case l == "DONE":
-			f.send(f.idleTag + " OK Idle completed.")
+			err = f.reply(f.idleTag + " OK Idle completed.")
 		case cmd == "IDLE":
 			f.idleTag = tag
 			if f.idleGate != nil {
@@ -81,16 +99,20 @@ func (f *fakeSide) run() {
 			}
 			time.Sleep(time.Duration(f.slow.Load()))
 			if !f.noIdle.Load() {
-				f.send("+ idling")
+				err = f.reply("+ idling")
 			}
 		case cmd == "UNSELECT" && f.badUnselect.Load():
-			f.send(tag + " BAD No mailbox selected.")
+			err = f.reply(tag + " BAD No mailbox selected.")
 		case cmd == "UNSELECT":
 			time.Sleep(time.Duration(f.slow.Load()))
-			f.send("* 3 EXISTS")
-			f.send(tag + " OK Unselect completed.")
+			if err = f.reply("* 3 EXISTS"); err == nil {
+				err = f.reply(tag + " OK Unselect completed.")
+			}
 		default:
-			f.send(tag + " BAD unknown")
+			err = f.reply(tag + " BAD unknown")
+		}
+		if err != nil {
+			return
 		}
 	}
 }
@@ -98,24 +120,24 @@ func (f *fakeSide) run() {
 // newParkable returns a logged-in connection for user and its backend end.
 func newParkable(t *testing.T, p *Pool, user, backend string) (*Conn, *fakeSide) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	acc := make(chan net.Conn, 1)
 	go func() {
 		c, _ := ln.Accept()
 		acc <- c
 	}()
-	cc, err := net.Dial("tcp", ln.Addr().String())
+	cc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	sc := <-acc
 	f := &fakeSide{c: sc, closed: make(chan struct{})}
 	go f.run()
-	t.Cleanup(func() { cc.Close(); sc.Close() })
+	t.Cleanup(func() { _ = cc.Close(); _ = sc.Close() })
 	c := p.Reserve("s-"+user, user, "", backend, 1)
 	c.Attach("OK [CAPABILITY IMAP4rev1 IDLE] Logged in", Source{}, cc, bufio.NewReaderSize(cc, 16*1024))
 	return c, f
@@ -168,7 +190,7 @@ func TestParkAndCheckout(t *testing.T) {
 	if p.Len() != 1 || st.Snapshot().Parked != 1 {
 		t.Fatal("not counted as parked")
 	}
-	if r, ok := p.LoginReply("alice@example.com", "b1", 1, Source{}); !ok || r != c.Reply {
+	if r, ok := p.LoginReply("alice@example.com", "b1", "", 1, Source{}); !ok || r != c.Reply {
 		t.Fatal("no login reply for the parked user")
 	}
 	for _, miss := range []struct {
@@ -176,11 +198,11 @@ func TestParkAndCheckout(t *testing.T) {
 		e   uint64
 		key string
 	}{{"b2", 1, "QRESYNC"}, {"b1", 2, "QRESYNC"}, {"b1", 1, ""}} {
-		if p.Take("alice@example.com", "", miss.b, miss.e, miss.key, c.Reply, Source{}) != nil {
+		if p.Take("alice@example.com", "", miss.b, "", miss.e, miss.key, c.Reply, Source{}) != nil {
 			t.Fatalf("Take matched %v", miss)
 		}
 	}
-	got1 := p.Take("alice@example.com", "", "b1", 1, "QRESYNC", c.Reply, Source{})
+	got1 := p.Take("alice@example.com", "", "b1", "", 1, "QRESYNC", c.Reply, Source{})
 	if got1 != c {
 		t.Fatal("Take did not return the parked connection")
 	}
@@ -194,7 +216,9 @@ func TestParkAndCheckout(t *testing.T) {
 		t.Fatal("checkout sent no DONE")
 	}
 	// The session owns it now: a plain command goes through.
-	io.WriteString(c.NetConn(), "x1 NOOP\r\n")
+	if _, err := io.WriteString(c.NetConn(), "x1 NOOP\r\n"); err != nil {
+		t.Fatal(err)
+	}
 	l, err := c.Reader().ReadString('\n')
 	if err != nil || !strings.HasPrefix(l, "x1 ") {
 		t.Fatalf("after checkout: %q %v", l, err)
@@ -213,13 +237,13 @@ func TestStillHereIsNormalTraffic(t *testing.T) {
 	c, f := newParkable(t, p, "alice@example.com", "b1")
 	p.Park(c, false)
 	for range 3 {
-		f.send(stillHere)
+		f.send(t, stillHere)
 	}
 	time.Sleep(100 * time.Millisecond)
 	if p.Len() != 1 || len(st.Snapshot().Kills) != 0 {
 		t.Fatal("Still here killed the connection")
 	}
-	if p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{}) == nil || c.Checkout(time.Second) != nil {
+	if p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{}) == nil || c.Checkout(time.Second) != nil {
 		t.Fatal("checkout after Still here failed")
 	}
 }
@@ -227,21 +251,26 @@ func TestStillHereIsNormalTraffic(t *testing.T) {
 func TestBackendSignalsKill(t *testing.T) {
 	cases := []struct {
 		name   string
-		act    func(f *fakeSide)
+		act    func(t *testing.T, f *fakeSide)
 		reason string
 	}{
-		{"bye", func(f *fakeSide) { f.send("* BYE Server shutting down.") }, KillBye},
-		{"close", func(f *fakeSide) { f.c.Close() }, KillClosed},
-		{"reset", func(f *fakeSide) { f.c.(*net.TCPConn).SetLinger(0); f.c.Close() }, KillClosed},
-		{"unexpected", func(f *fakeSide) { f.send("* 1 EXISTS") }, KillProtocol},
-		{"tagged", func(f *fakeSide) { f.send("DP9 OK what") }, KillProtocol},
+		{"bye", func(t *testing.T, f *fakeSide) { f.send(t, "* BYE Server shutting down.") }, KillBye},
+		{"close", func(t *testing.T, f *fakeSide) { f.close(t) }, KillClosed},
+		{"reset", func(t *testing.T, f *fakeSide) {
+			if err := f.c.(*net.TCPConn).SetLinger(0); err != nil {
+				t.Fatal(err)
+			}
+			f.close(t)
+		}, KillClosed},
+		{"unexpected", func(t *testing.T, f *fakeSide) { f.send(t, "* 1 EXISTS") }, KillProtocol},
+		{"tagged", func(t *testing.T, f *fakeSide) { f.send(t, "DP9 OK what") }, KillProtocol},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, st, _ := testPool(baseCfg)
 			c, f := newParkable(t, p, "alice@example.com", "b1")
 			p.Park(c, false)
-			tc.act(f)
+			tc.act(t, f)
 			waitFor(t, "the kill", func() bool { return killed(st, tc.reason) == 1 })
 			if p.Len() != 0 || st.Snapshot().Parked != 0 {
 				t.Fatal("killed connection still parked")
@@ -303,7 +332,7 @@ func TestCheckoutProbeFails(t *testing.T) {
 	c, f := newParkable(t, p, "alice@example.com", "b1")
 	p.Park(c, false)
 	f.stalled.Store(true)
-	got := p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{})
+	got := p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{})
 	start := time.Now()
 	if err := got.Checkout(200 * time.Millisecond); err == nil {
 		t.Fatal("checkout of a stuck connection succeeded")
@@ -369,7 +398,7 @@ func TestLimits(t *testing.T) {
 	cfg.MaxIdlePerUser = 2
 	cfg.MaxIdle = 3
 	p, st, _ := testPool(cfg)
-	var conns []*Conn
+	conns := make([]*Conn, 0, 3)
 	for range 3 {
 		c, _ := newParkable(t, p, "alice@example.com", "b1")
 		conns = append(conns, c)
@@ -465,18 +494,24 @@ func TestKillNeverBlocks(t *testing.T) {
 	c, f := newParkable(t, p, "alice@example.com", "b1")
 	p.Park(c, false)
 	f.deaf.Store(true)
-	io.WriteString(c.NetConn(), "x NOOP\r\n")
+	if _, err := io.WriteString(c.NetConn(), "x NOOP\r\n"); err != nil {
+		t.Fatal(err)
+	}
 	<-f.closed
 	buf := make([]byte, 64*1024)
 	for _, n := range []int{len(buf), 1} {
 		for {
-			c.NetConn().SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+			if err := c.NetConn().SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := c.NetConn().Write(buf[:n]); err != nil {
 				break
 			}
 		}
 	}
-	c.NetConn().SetWriteDeadline(time.Time{})
+	if err := c.NetConn().SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan time.Duration, 1)
 	go func() {
 		start := time.Now()
@@ -503,16 +538,16 @@ func TestTakeMatchesUserAndReply(t *testing.T) {
 	p, _, _ := testPool(baseCfg)
 	upper, _ := newParkable(t, p, "Alice@example.com", "b1")
 	p.Park(upper, false)
-	if _, ok := p.LoginReply("alice@example.com", "b1", 1, Source{}); ok {
+	if _, ok := p.LoginReply("alice@example.com", "b1", "", 1, Source{}); ok {
 		t.Fatal("LoginReply gave alice the parked connection of Alice")
 	}
-	if p.Take("alice@example.com", "", "b1", 1, "", upper.Reply, Source{}) != nil {
+	if p.Take("alice@example.com", "", "b1", "", 1, "", upper.Reply, Source{}) != nil {
 		t.Fatal("Take gave alice the parked connection of Alice")
 	}
-	if p.Take("Alice@example.com", "", "b1", 1, "", "OK [CAPABILITY IMAP4rev1 IDLE XNEW] Logged in", Source{}) != nil {
+	if p.Take("Alice@example.com", "", "b1", "", 1, "", "OK [CAPABILITY IMAP4rev1 IDLE XNEW] Logged in", Source{}) != nil {
 		t.Fatal("Take ignored the login reply the client got")
 	}
-	if p.Take("Alice@example.com", "", "b1", 1, "", upper.Reply, Source{}) != upper {
+	if p.Take("Alice@example.com", "", "b1", "", 1, "", upper.Reply, Source{}) != upper {
 		t.Fatal("Take did not find the exact user's connection")
 	}
 	c, _ := newParkable(t, p, "Alice@example.com", "b1")
@@ -564,7 +599,7 @@ func TestTimerKillsSpareTakenConnections(t *testing.T) {
 	p, st, _ := testPool(baseCfg)
 	c, _ := newParkable(t, p, "alice@example.com", "b1")
 	p.Park(c, false)
-	if p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{}) != c || c.Checkout(time.Second) != nil {
+	if p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{}) != c || c.Checkout(time.Second) != nil {
 		t.Fatal("checkout failed")
 	}
 	c.expire()
@@ -605,7 +640,7 @@ func TestDropReachesConnectionsOutOfThePool(t *testing.T) {
 			c, _ := newParkable(t, p, "alice@example.com", "b1")
 			if tc.taken {
 				p.Park(c, false)
-				if p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{}) != c || c.Checkout(time.Second) != nil {
+				if p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{}) != c || c.Checkout(time.Second) != nil {
 					t.Fatal("checkout failed")
 				}
 			}
@@ -659,7 +694,7 @@ func TestOutSetEmptiesInThePool(t *testing.T) {
 		}},
 		{"taken and closed", func(t *testing.T, p *Pool, c *Conn, f *fakeSide) {
 			p.Park(c, false)
-			p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{})
+			p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{})
 			if c.Checkout(time.Second) != nil {
 				t.Fatal("checkout failed")
 			}
@@ -667,7 +702,7 @@ func TestOutSetEmptiesInThePool(t *testing.T) {
 		}},
 		{"taken and parked again", func(t *testing.T, p *Pool, c *Conn, f *fakeSide) {
 			p.Park(c, false)
-			p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{})
+			p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{})
 			if c.Checkout(time.Second) != nil || !p.Park(c, false) {
 				t.Fatal("checkout or park failed")
 			}
@@ -675,13 +710,15 @@ func TestOutSetEmptiesInThePool(t *testing.T) {
 		{"failed checkout", func(t *testing.T, p *Pool, c *Conn, f *fakeSide) {
 			p.Park(c, false)
 			f.stalled.Store(true)
-			p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{})
-			c.Checkout(100 * time.Millisecond)
+			p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{})
+			if c.Checkout(100*time.Millisecond) == nil {
+				t.Fatal("checkout of a stalled connection succeeded")
+			}
 		}},
 		{"killed while taken", func(t *testing.T, p *Pool, c *Conn, f *fakeSide) {
 			p.Park(c, false)
-			p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{})
-			f.send("* BYE going away")
+			p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{})
+			f.send(t, "* BYE going away")
 			waitFor(t, "the kill", func() bool { return p.Stats.Snapshot().Kills[KillBye] == 1 })
 		}},
 	}
@@ -720,7 +757,7 @@ func (h hookHandler) WithGroup(name string) slog.Handler {
 	return hookHandler{h.Handler.WithGroup(name), h.hook}
 }
 
-// P6F2-5: a flush that kills a connection after put let go of the pool lock, but
+// A flush that kills a connection after put let go of the pool lock, but
 // before put started its watcher, makes Park return false, and the log has the
 // "parked" line before the kill's. The flush runs from the log line of the limit kill
 // put does there.
@@ -822,7 +859,7 @@ func TestFlushBefore(t *testing.T) {
 	}
 }
 
-// P6F2-4: UNSELECT and IDLE each get probe.timeout when parking.
+// UNSELECT and IDLE each get probe.timeout when parking.
 func TestParkGivesEachStepTheTimeout(t *testing.T) {
 	cfg := baseCfg
 	cfg.ProbeTimeout = 300 * time.Millisecond
@@ -858,7 +895,7 @@ func TestProbeDeadlineKillsOnlyItsStep(t *testing.T) {
 	}
 }
 
-// P6F2-1: LoginReply and Take match the source the backend login sent.
+// LoginReply and Take match the source the backend login sent.
 func TestTakeMatchesSource(t *testing.T) {
 	p, _, _ := testPool(baseCfg)
 	src := Source{Client: netip.MustParseAddr("192.0.2.1"), Local: netip.MustParseAddrPort("192.0.2.9:143"), LocalName: "mail.example.com", TLS: true,
@@ -874,15 +911,55 @@ func TestTakeMatchesSource(t *testing.T) {
 	others[5].ProxyTTL = 4
 	others[6].ClientID = `"name" "b"`
 	for _, o := range others {
-		if _, ok := p.LoginReply("alice@example.com", "b1", 1, o); ok {
+		if _, ok := p.LoginReply("alice@example.com", "b1", "", 1, o); ok {
 			t.Fatalf("LoginReply matched %+v", o)
 		}
-		if p.Take("alice@example.com", "", "b1", 1, "", c.Reply, o) != nil {
+		if p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, o) != nil {
 			t.Fatalf("Take matched %+v", o)
 		}
 	}
-	if _, ok := p.LoginReply("alice@example.com", "b1", 1, src); !ok || p.Take("alice@example.com", "", "b1", 1, "", c.Reply, src) != c {
+	if _, ok := p.LoginReply("alice@example.com", "b1", "", 1, src); !ok || p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, src) != c {
 		t.Fatal("the same source did not match")
+	}
+}
+
+// Take hands out a parked connection only for the address it was made to, so a backend
+// that moved keeps its old connections out of new sessions.
+func TestTakeMatchesAddress(t *testing.T) {
+	p, _, _ := testPool(baseCfg)
+	c, _ := newParkable(t, p, "alice@example.com", "b1")
+	c.Address = "192.0.2.11"
+	p.Park(c, false)
+	for _, addr := range []string{"", "192.0.2.12"} {
+		if p.Take("alice@example.com", "", "b1", addr, 1, "", c.Reply, Source{}) != nil {
+			t.Fatalf("Take matched address %q", addr)
+		}
+	}
+	if p.Take("alice@example.com", "", "b1", "192.0.2.11", 1, "", c.Reply, Source{}) != c {
+		t.Fatal("the same address did not match")
+	}
+}
+
+// LoginReply and EnableMismatch also look only at connections made to the address they
+// are given.
+func TestLoginReplyAndEnableMismatchMatchAddress(t *testing.T) {
+	p, _, _ := testPool(baseCfg)
+	c, _ := newParkable(t, p, "alice@example.com", "b1")
+	c.Address = "192.0.2.11"
+	p.Park(c, false)
+	for _, addr := range []string{"", "192.0.2.12"} {
+		if _, ok := p.LoginReply("alice@example.com", "b1", addr, 1, Source{}); ok {
+			t.Fatalf("LoginReply matched address %q", addr)
+		}
+		if p.EnableMismatch("alice@example.com", "b1", addr, 1, "QRESYNC", c.Reply, Source{}) {
+			t.Fatalf("EnableMismatch matched address %q", addr)
+		}
+	}
+	if r, ok := p.LoginReply("alice@example.com", "b1", "192.0.2.11", 1, Source{}); !ok || r != c.Reply {
+		t.Fatalf("LoginReply for the same address: %q %v", r, ok)
+	}
+	if !p.EnableMismatch("alice@example.com", "b1", "192.0.2.11", 1, "QRESYNC", c.Reply, Source{}) {
+		t.Fatal("EnableMismatch for the same address found nothing")
 	}
 }
 
@@ -902,21 +979,21 @@ func TestCheckoutDeadlineRaceEndsWatcher(t *testing.T) {
 			t.Fatal("park failed")
 		}
 		f.stalled.Store(true)
-		if p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{}) != c {
+		if p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{}) != c {
 			t.Fatal("Take did not return the parked connection")
 		}
 		res := make(chan error, 1)
 		go func() { res <- c.Checkout(200 * time.Millisecond) }()
 		waitFor(t, "DONE", func() bool { return f.count("DONE") == 1 })
 		c.mu.Lock()
-		f.send(c.tag + " OK Idle completed.")
+		f.send(t, c.tag+" OK Idle completed.")
 		time.Sleep(350 * time.Millisecond)
 		c.mu.Unlock()
 		c.mu.Lock()
 		time.Sleep(20 * time.Millisecond)
 		got, exited := c.got, c.exited
 		c.mu.Unlock()
-		if err := <-res; err != errTimeout {
+		if err := <-res; !errors.Is(err, errTimeout) {
 			t.Fatalf("checkout: %v, want the timeout", err)
 		}
 		select {
@@ -924,7 +1001,8 @@ func TestCheckoutDeadlineRaceEndsWatcher(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("the watcher never returned")
 		}
-		if _, ok := (<-got).(deadError); ok {
+		var de deadError
+		if errors.As(<-got, &de) {
 			return
 		}
 	}
@@ -952,7 +1030,7 @@ func TestDropUserMatchesTakerOriginalUser(t *testing.T) {
 	if !p.Park(c, false) {
 		t.Fatal("park failed")
 	}
-	if p.Take("bob@example.net", "bob", "b1", 1, "", c.Reply, Source{}) != c || c.Checkout(time.Second) != nil {
+	if p.Take("bob@example.net", "bob", "b1", "", 1, "", c.Reply, Source{}) != c || c.Checkout(time.Second) != nil {
 		t.Fatal("checkout failed")
 	}
 	if !p.Park(c, false) {

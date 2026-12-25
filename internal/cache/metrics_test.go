@@ -35,7 +35,7 @@ func TestMetricsParkCheckoutAndCommands(t *testing.T) {
 		t.Errorf("IDLE sent %v, want 1", v)
 	}
 	time.Sleep(20 * time.Millisecond)
-	got := p.Take("alice@example.com", "", "b1", 1, "", c.Reply, Source{})
+	got := p.Take("alice@example.com", "", "b1", "", 1, "", c.Reply, Source{})
 	if got != c {
 		t.Fatal("Take did not return the parked connection")
 	}
@@ -51,8 +51,11 @@ func TestMetricsParkCheckoutAndCommands(t *testing.T) {
 	if n := metrics.SampleCount(m.ProbeSeconds.WithLabelValues("b1", "checkout")); n != 1 {
 		t.Errorf("checkout probe observations %d, want 1", n)
 	}
-	if n := metrics.SampleCount(m.ParkedSeconds.WithLabelValues("b1")); n != 1 {
-		t.Errorf("parked duration observations %d, want 1", n)
+	if n := metrics.SampleCount(m.ParkedSeconds.WithLabelValues("b1")); n != 0 {
+		t.Errorf("parked duration observations %d after a checkout, want 0: the login that reuses it counts it", n)
+	}
+	if d := c.ParkedFor(); d < 20*time.Millisecond || d > 10*time.Second {
+		t.Errorf("parked for %s, want the 20ms the test waited", d)
 	}
 }
 
@@ -100,7 +103,7 @@ func TestMetricsParkResultsAndKills(t *testing.T) {
 
 	c3, f3 := newParkable(t, p, "carol@example.com", "b3")
 	p.Park(c3, false)
-	f3.send("* BYE going away")
+	f3.send(t, "* BYE going away")
 	waitFor(t, "the BYE kill", func() bool { return testutil.ToFloat64(m.Kills.WithLabelValues("b3", KillBye)) == 1 })
 	if v := testutil.ToFloat64(m.Parked.WithLabelValues("b3")); v != 0 {
 		t.Errorf("parked gauge %v after the kill, want 0", v)

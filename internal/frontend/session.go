@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -34,6 +35,8 @@ import (
 	"dovproxy/internal/proxyproto"
 	"dovproxy/internal/route"
 	"dovproxy/internal/tlsconf"
+	"dovproxy/internal/userdb"
+	"dovproxy/internal/userfields"
 	"dovproxy/internal/zlib"
 )
 
@@ -65,10 +68,26 @@ type Deps struct {
 	Pool         *cache.Pool
 	Stats        *cache.Stats
 	Metrics      *metrics.Proxy
+	// Userdb looks a user up after auth accepted the login; nil skips the lookup.
+	Userdb *userdb.Client
+	// Master answers the master REQUEST for a login's own auth request, nil without
+	// a master socket.
+	Master *userdb.Client
+	// Backends are the backends a host field can name and a redirect may not lead to.
+	Backends func() []route.Backend
+	// DirectHosts records connects to direct hosts for proxy_host_immediate_failure_after.
+	DirectHosts *DirectHosts
+	// LMTP runs an LMTP connection once its PROXY header is done.
+	LMTP func(ctx context.Context, c *LMTPConn)
+	// Logins counts each user's logins from their route to the end of the backend login
+	// and the route check after it.
+	Logins *route.InFlight
 }
 
 type Config struct {
 	Snap *doveconf.Snapshot
+	// Submission is nil with submission off.
+	Submission *SubmissionConfig
 	// HAProxyNets are haproxy_trusted_networks for each protocol, expanded at load.
 	HAProxyNets map[string][]doveconf.Network
 	// HAProxyTimeout is haproxy_timeout for each protocol, where a variable made the
@@ -82,6 +101,13 @@ type Config struct {
 	SSLErr map[*doveconf.Settings]error
 	// SSLSet are the settings with their ssl settings expanded at load (TLSAtLoad).
 	SSLSet map[*doveconf.Settings]*doveconf.Settings
+	// ProxySelf are the addresses of auth_proxy_self for each protocol.
+	ProxySelf map[string][]netip.Addr
+	// DirectTLS has the settings of TLS to a direct host.
+	DirectTLS *DirectTLS
+	// LMTPSSLDisabled is what each lmtp process logs at its start where its base ssl
+	// settings fail to expand or their context fails to load.
+	LMTPSSLDisabled string
 }
 
 // tlsVarField is a setting of Dovecot's ssl or ssl_server parser, which each settings
@@ -94,38 +120,38 @@ type tlsVarField struct {
 }
 
 var tlsVarFieldList = []tlsVarField{
-	{"ssl_client_ca_file", "ssl", true, func(s *doveconf.Settings) *string { return &s.ClientCAFile }},
-	{"ssl_client_ca_dir", "ssl", false, func(s *doveconf.Settings) *string { return &s.ClientCADir }},
-	{"ssl_client_cert_file", "ssl", true, func(s *doveconf.Settings) *string { return &s.ClientCertFile }},
-	{"ssl_client_key_file", "ssl", true, func(s *doveconf.Settings) *string { return &s.ClientKeyFile }},
-	{"ssl_client_key_password", "ssl", false, func(s *doveconf.Settings) *string { return &s.ClientKeyPassword }},
-	{"ssl_cipher_list", "ssl", false, func(s *doveconf.Settings) *string { return &s.CipherList }},
-	{"ssl_cipher_suites", "ssl", false, func(s *doveconf.Settings) *string { return &s.CipherSuites }},
-	{"ssl_curve_list", "ssl", false, func(s *doveconf.Settings) *string { return &s.CurveList }},
-	{"ssl_min_protocol", "ssl", false, func(s *doveconf.Settings) *string { return &s.MinProtocol }},
-	{"ssl_crypto_device", "ssl", false, func(s *doveconf.Settings) *string { return &s.CryptoDevice }},
-	{"ssl_client_require_valid_cert", "ssl", false, func(s *doveconf.Settings) *string { return &s.ClientRequireValidCert }},
-	{"ssl_options", "ssl", false, func(s *doveconf.Settings) *string { return &s.SSLOptions }},
-	{"ssl_peer_certificate_fingerprint_hash", "ssl", false, func(s *doveconf.Settings) *string { return &s.FingerprintHash }},
-	{"ssl_server_ca_file", "ssl_server", true, func(s *doveconf.Settings) *string { return &s.CAFile }},
-	{"ssl_server_cert_file", "ssl_server", true, func(s *doveconf.Settings) *string { return &s.CertFile }},
-	{"ssl_server_key_file", "ssl_server", true, func(s *doveconf.Settings) *string { return &s.KeyFile }},
-	{"ssl_server_alt_cert_file", "ssl_server", true, func(s *doveconf.Settings) *string { return &s.AltCertFile }},
-	{"ssl_server_alt_key_file", "ssl_server", true, func(s *doveconf.Settings) *string { return &s.AltKeyFile }},
-	{"ssl_server_key_password", "ssl_server", false, func(s *doveconf.Settings) *string { return &s.KeyPassword }},
-	{"ssl_server_dh_file", "ssl_server", true, func(s *doveconf.Settings) *string { return &s.DHFile }},
-	{"ssl_server_cert_username_field", "ssl_server", false, func(s *doveconf.Settings) *string { return &s.CertUsernameField }},
-	{"ssl_server_prefer_ciphers", "ssl_server", false, func(s *doveconf.Settings) *string { return &s.PreferCiphers }},
-	{"ssl_server_require_crl", "ssl_server", false, func(s *doveconf.Settings) *string { return &s.RequireCRLRaw }},
-	{"ssl_server_request_client_cert", "ssl_server", false, func(s *doveconf.Settings) *string { return &s.RequestClientCert }},
+	{setSSLClientCAFile, parserSSL, true, func(s *doveconf.Settings) *string { return &s.ClientCAFile }},
+	{"ssl_client_ca_dir", parserSSL, false, func(s *doveconf.Settings) *string { return &s.ClientCADir }},
+	{setSSLClientCertFile, parserSSL, true, func(s *doveconf.Settings) *string { return &s.ClientCertFile }},
+	{setSSLClientKeyFile, parserSSL, true, func(s *doveconf.Settings) *string { return &s.ClientKeyFile }},
+	{"ssl_client_key_password", parserSSL, false, func(s *doveconf.Settings) *string { return &s.ClientKeyPassword }},
+	{"ssl_cipher_list", parserSSL, false, func(s *doveconf.Settings) *string { return &s.CipherList }},
+	{"ssl_cipher_suites", parserSSL, false, func(s *doveconf.Settings) *string { return &s.CipherSuites }},
+	{"ssl_curve_list", parserSSL, false, func(s *doveconf.Settings) *string { return &s.CurveList }},
+	{"ssl_min_protocol", parserSSL, false, func(s *doveconf.Settings) *string { return &s.MinProtocol }},
+	{"ssl_crypto_device", parserSSL, false, func(s *doveconf.Settings) *string { return &s.CryptoDevice }},
+	{setSSLClientRequireValidCert, parserSSL, false, func(s *doveconf.Settings) *string { return &s.ClientRequireValidCert }},
+	{"ssl_options", parserSSL, false, func(s *doveconf.Settings) *string { return &s.SSLOptions }},
+	{"ssl_peer_certificate_fingerprint_hash", parserSSL, false, func(s *doveconf.Settings) *string { return &s.FingerprintHash }},
+	{"ssl_server_ca_file", parserSSLServer, true, func(s *doveconf.Settings) *string { return &s.CAFile }},
+	{"ssl_server_cert_file", parserSSLServer, true, func(s *doveconf.Settings) *string { return &s.CertFile }},
+	{"ssl_server_key_file", parserSSLServer, true, func(s *doveconf.Settings) *string { return &s.KeyFile }},
+	{"ssl_server_alt_cert_file", parserSSLServer, true, func(s *doveconf.Settings) *string { return &s.AltCertFile }},
+	{"ssl_server_alt_key_file", parserSSLServer, true, func(s *doveconf.Settings) *string { return &s.AltKeyFile }},
+	{"ssl_server_key_password", parserSSLServer, false, func(s *doveconf.Settings) *string { return &s.KeyPassword }},
+	{"ssl_server_dh_file", parserSSLServer, true, func(s *doveconf.Settings) *string { return &s.DHFile }},
+	{"ssl_server_cert_username_field", parserSSLServer, false, func(s *doveconf.Settings) *string { return &s.CertUsernameField }},
+	{"ssl_server_prefer_ciphers", parserSSLServer, false, func(s *doveconf.Settings) *string { return &s.PreferCiphers }},
+	{setSSLServerRequireCRL, parserSSLServer, false, func(s *doveconf.Settings) *string { return &s.RequireCRLRaw }},
+	{"ssl_server_request_client_cert", parserSSLServer, false, func(s *doveconf.Settings) *string { return &s.RequestClientCert }},
 }
 
 // tlsVarParse parses an enum or bool ssl setting after its expansion, as the settings
 // parser does.
 var tlsVarParse = map[string]func(string) error{
-	"ssl_client_require_valid_cert":  func(v string) error { _, err := doveconf.ParseBool(v); return err },
+	setSSLClientRequireValidCert:     func(v string) error { _, err := doveconf.ParseBool(v); return err },
 	"ssl_server_prefer_ciphers":      tlsEnum("client", "server"),
-	"ssl_server_require_crl":         func(v string) error { _, err := doveconf.ParseBool(v); return err },
+	setSSLServerRequireCRL:           func(v string) error { _, err := doveconf.ParseBool(v); return err },
 	"ssl_server_request_client_cert": tlsEnum("no", "yes", "any-cert"),
 }
 
@@ -147,6 +173,17 @@ func hasVars(v string) bool { return strings.Contains(v, "%") && !strings.HasPre
 // between connections, fails the load. The rest are expanded here. expErr is the error
 // each lookup would then give.
 func TLSAtLoad(st *doveconf.Settings) (out *doveconf.Settings, expErr, err error) {
+	return tlsAt(st, true)
+}
+
+// TLSAtStart is TLSAtLoad for settings a process expands once when it starts, with no
+// connection: a variable whose value can differ between connections has no value then,
+// so it fails the expansion, and expErr says so.
+func TLSAtStart(st *doveconf.Settings) (out *doveconf.Settings, expErr, err error) {
+	return tlsAt(st, false)
+}
+
+func tlsAt(st *doveconf.Settings, perConn bool) (out *doveconf.Settings, expErr, err error) {
 	out = st
 	for _, f := range tlsVarFieldList {
 		v := *f.get(st)
@@ -165,7 +202,7 @@ func TLSAtLoad(st *doveconf.Settings) (out *doveconf.Settings, expErr, err error
 			if !vxKnownName(n) {
 				continue
 			}
-			if !vxLoadTime(n) {
+			if !vxLoadTime(n) && perConn {
 				return nil, nil, fmt.Errorf("%s = %s: %%{%s} can differ between connections, which dovproxy does not support in ssl settings", f.name, v, n)
 			}
 		}
@@ -183,19 +220,19 @@ func TLSAtLoad(st *doveconf.Settings) (out *doveconf.Settings, expErr, err error
 				if x != v {
 					before = fmt.Sprintf(" (before expansion: %s)", v)
 				}
-				xerr = fmt.Errorf("Invalid setting %s=%s%s: %v", f.name, x, before, perr)
+				xerr = &wrapError{text: fmt.Sprintf("Invalid setting %s=%s%s", f.name, x, before), err: perr}
 			}
 		} else if xerr != nil {
-			xerr = fmt.Errorf("Failed to expand %s setting variables: %v", f.name, xerr)
+			xerr = &wrapError{text: fmt.Sprintf("Failed to expand %s setting variables", f.name), err: xerr}
 		}
 		if xerr != nil {
 			if expErr == nil {
-				expErr = fmt.Errorf("%s settings: Failed to parse configuration: %v", f.parser, xerr)
+				expErr = fmt.Errorf("%s settings: Failed to parse configuration: %w", f.parser, xerr)
 			}
 			continue
 		}
 		*f.get(out) = x
-		if f.name == "ssl_server_require_crl" {
+		if f.name == setSSLServerRequireCRL {
 			out.RequireCRL, _ = doveconf.ParseBool(x)
 		}
 	}
@@ -289,6 +326,8 @@ type Session struct {
 	// sieveSkip and sieveRespAlloc are managesieve-login's skip_line and auth_response.
 	sieveSkip      bool
 	sieveRespAlloc bool
+	// smtp is a submission connection's state before login.
+	smtp *smtpState
 
 	deadline time.Time
 
@@ -306,10 +345,20 @@ type Session struct {
 	eventUser *string
 	// eventLocalName is the client event's local_name field once something set it.
 	eventLocalName *string
-	// noSessionCache is dovproxy_session_cache = no from the passdb extra fields.
+	// noSessionCache is dovproxy_session_cache = no from the user's fields.
 	noSessionCache bool
-	// authFromCache is a login the auth cache accepted.
+	// passdbFields are the fields of auth's OK reply.
+	passdbFields []authclient.Param
+	// destUser is the name the backend login uses, as the fields gave it.
+	destUser string
+	// authFromCache is a login the auth cache accepted, and cachedUserdb the userdb
+	// reply its entry holds.
 	authFromCache bool
+	cachedUserdb  cache.Userdb
+	// authReq is the request auth keeps after its OK for the master REQUEST.
+	authReq *authclient.Request
+	// cachePut stores the login in the auth cache once its userdb reply is known.
+	cachePut func(userdb cache.Userdb)
 	// source is the client that connected, the PROXY header's source on a listener
 	// that takes one, which cache.sources matches.
 	source netip.Addr
@@ -343,6 +392,18 @@ type Session struct {
 	user    string
 	route   route.Backend
 	kicked  bool
+	// direct is a session on a host outside the backends, which routes never move.
+	direct bool
+	// lmtpBye ends an LMTP session at a drain; haproxyName is the PROXY header's
+	// authority.
+	lmtpBye     func()
+	haproxyName string
+	// lmtpHeld is the time in Unix nanoseconds until which a drain waits for the
+	// session, 0 for none.
+	lmtpHeld atomic.Int64
+	// lmtpLocal and lmtpRemote are the addresses of the event Dovecot's lmtp reads its
+	// TLS settings through: no local address until XCLIENT, and the client's.
+	lmtpLocal, lmtpRemote netip.Addr
 }
 
 func newSessionID() string {
@@ -375,7 +436,7 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 	}
 	s.deadline = time.Now().Add(timeout)
 	s.proxyTTL = loginProxyTTL
-	defer raw.Close()
+	defer func() { _ = raw.Close() }()
 	// client_disconnect shuts a login client's socket down before closing it.
 	defer func() {
 		if s.allocated.Load() && s.phase == phasePreLogin {
@@ -387,16 +448,21 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 	defer d.Metrics.Accepted(strconv.Itoa(int(s.realLocal.Port())), ln.Proto)()
 	greeted := false
 	defer func() {
-		if !s.loggedInOnce {
+		if !s.loggedInOnce && ln.Proto != protoLMTP {
 			d.Metrics.ClosedBefore(ln.Proto, s.closedReason(greeted))
 		}
 	}()
 	s.log = d.Log.With("session", s.id, "proto", ln.Proto, "listener", ln.Name, "rip", doveconf.IPString(s.realClient.Addr()))
+	// An lmtp process serves one connection.
+	if ln.Proto == protoLMTP && cfg.LMTPSSLDisabled != "" {
+		s.log.Error(cfg.LMTPSSLDisabled)
+	}
 	if untrack := d.Track(s); untrack != nil {
 		defer untrack()
 	}
 	s.r = bufio.NewReaderSize(out, loginInbufSize)
-	s.st = cfg.Snap.Settings(ln.Proto, s.realLocal.Addr(), s.realClient.Addr(), "")
+	s.lmtpRemote = s.client.Addr()
+	s.st = s.settingsFor("")
 	if s.st == nil {
 		s.log.Error("no settings for this protocol and address")
 		return
@@ -422,8 +488,12 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 			hpTimeout = t
 		}
 		// timeout_add(haproxy_timeout*1000): the product wraps as an unsigned int.
-		ms := uint32(uint64(hpTimeout/time.Second) * 1000)
-		raw.SetReadDeadline(time.Now().Add(time.Duration(ms) * time.Millisecond))
+		ms := (hpTimeout / time.Second * 1000) & 0xffffffff
+		if err := raw.SetReadDeadline(time.Now().Add(ms * time.Millisecond)); err != nil {
+			s.log.Warn("bad PROXY header", "err", err)
+			d.Metrics.ProxyHeader(ln.Proto, false)
+			return
+		}
 		hr := bufio.NewReaderSize(out, proxyproto.ReadSize)
 		h, err := proxyproto.Read(hr)
 		if err != nil {
@@ -440,7 +510,7 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 			rest, _ := hr.Peek(n)
 			s.r = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(append([]byte(nil), rest...)), out), loginInbufSize)
 		}
-		raw.SetReadDeadline(time.Time{})
+		_ = raw.SetReadDeadline(time.Time{})
 		d.Metrics.ProxyHeader(ln.Proto, true)
 		// The login client, and with it the pre-login timer, starts after the header.
 		s.deadline = time.Now().Add(timeout)
@@ -460,19 +530,30 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 		if n := cleanName(h.Authority); n != "" {
 			s.localName = n
 			s.eventLocalName = &n
+			s.haproxyName = n
 		}
-		s.st = cfg.Snap.Settings(ln.Proto, s.local.Addr(), s.client.Addr(), s.localName)
+		s.lmtpRemote = s.client.Addr()
+		// lmtp keeps the authority out of its events.
+		name := s.localName
+		if ln.Proto == protoLMTP {
+			name = ""
+		}
+		s.st = s.settingsFor(name)
 		if s.st == nil {
 			s.log.Error("no settings for this protocol and address")
 			return
 		}
 		// client_alloc compares the ALPN TLV with the login binary's protocols.
-		if h.ALPNSet && h.ALPN != appProtocols[ln.Proto] {
+		if ln.Proto != protoLMTP && h.ALPNSet && h.ALPN != appProtocols[ln.Proto] {
 			s.log.Error(fmt.Sprintf("HAproxy application protocol mismatch (requested '%s')", h.ALPN))
 			return
 		}
 	}
 	s.source = s.client.Addr()
+	if ln.Proto == protoLMTP {
+		s.serveLMTP(ctx)
+		return
+	}
 	if err := checkSettings(s.st); err != nil {
 		s.log.Error("login settings: Invalid settings: " + err.Error())
 		return
@@ -483,7 +564,7 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 		return
 	}
 	s.trusted = doveconf.ContainsIP(nets, s.client.Addr())
-	required := s.st.SSL == "required"
+	required := s.st.SSL == sslModeRequired
 	switch {
 	case s.haproxied:
 		s.connSecured = s.proxyTLS || s.client.Addr() == s.local.Addr() || !required
@@ -525,12 +606,14 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 	}
 	greeted = true
 	switch ln.Proto {
-	case "imap":
+	case protoIMAP:
 		s.imap(ctx)
-	case "pop3":
+	case protoPOP3:
 		s.pop3(ctx)
-	case "sieve":
+	case protoSieve:
 		s.sieve(ctx)
+	case protoSubmission:
+		s.submission(ctx)
 	}
 }
 
@@ -574,7 +657,7 @@ func (s *Session) waitAuth(ctx context.Context, onInput bool) bool {
 			return
 		}
 	}()
-	imap := s.ln.Proto == "imap"
+	imap := s.ln.Proto == protoIMAP
 	var timer <-chan time.Time
 	if onInput {
 		if imap && s.write(authWaitingMsg) != nil {
@@ -587,22 +670,23 @@ func (s *Session) waitAuth(ctx context.Context, onInput bool) bool {
 	}
 	// client_read keeps reading while input is blocked; each read is another notice.
 	input := make(chan error, 1)
+	var watcher sync.WaitGroup
 	watching := false
 	watch := func() {
 		watching = true
 		n := s.r.Buffered()
-		go func() {
+		watcher.Go(func() {
 			_, err := s.r.Peek(n + 1)
 			input <- err
-		}()
+		})
 	}
 	stopWatch := func() {
 		if !watching {
 			return
 		}
-		s.raw.SetReadDeadline(time.Unix(1, 0))
-		<-input
-		s.raw.SetReadDeadline(s.deadline)
+		_ = s.raw.SetReadDeadline(time.Unix(1, 0))
+		watcher.Wait()
+		_ = s.raw.SetReadDeadline(s.deadline)
 		watching = false
 	}
 	defer stopWatch()
@@ -616,7 +700,7 @@ func (s *Session) waitAuth(ctx context.Context, onInput bool) bool {
 			}
 			if errors.Is(err, authclient.ErrBroken) {
 				s.log.Error("Auth process broken")
-				s.write(loginBye(s.ln.Proto, "Auth process broken"))
+				_ = s.write(s.loginBye("Auth process broken"))
 				return false
 			}
 			s.inactive(os.ErrDeadlineExceeded, false)
@@ -644,12 +728,14 @@ func (s *Session) waitAuth(ctx context.Context, onInput bool) bool {
 }
 
 // loginBye is clients_destroy_all_reason's notice from each login process.
-func loginBye(proto, text string) string {
-	switch proto {
-	case "imap":
+func (s *Session) loginBye(text string) string {
+	switch s.ln.Proto {
+	case protoIMAP:
 		return "* BYE " + text + "\r\n"
-	case "pop3":
+	case protoPOP3:
 		return "-ERR " + text + "\r\n"
+	case protoSubmission:
+		return s.smtpBye("4.3.2", text)
 	}
 	return sieveReply("BYE", "TRYLATER", text)
 }
@@ -679,7 +765,7 @@ func (s *Session) vars(localName string, mode expandMode) map[string]string {
 	// from the PROXY header before the settings lookup.
 	event := map[string]string{"event:local_ip": doveconf.IPString(s.local.Addr()), "event:local_port": strconv.Itoa(int(s.local.Port())),
 		"event:remote_ip": doveconf.IPString(s.client.Addr()), "event:remote_port": strconv.Itoa(int(s.client.Port())),
-		"event:protocol": s.ln.Proto, "event:service": doveconf.LoginServices[s.ln.Proto]}
+		varEventProtocol: s.ln.Proto, "event:service": doveconf.LoginServices[s.ln.Proto]}
 	if s.eventLocalName != nil {
 		event["event:local_name"] = *s.eventLocalName
 	}
@@ -690,13 +776,13 @@ func (s *Session) vars(localName string, mode expandMode) map[string]string {
 	case mode == expandAlloc:
 		localName = ""
 	case s.proxyTLS:
-		secured, security = "TLS", "(proxied)"
+		secured, security = securedTLS, "(proxied)"
 	case mode == expandHandshake:
 		secured, ja3, ja3h = "TLS handshaking", s.ja3, ja3Hash(s.ja3)
 	case s.tls != nil:
-		secured, security, ja3, ja3h = "TLS", tlsconf.SecurityString(*s.tls), s.ja3, ja3Hash(s.ja3)
+		secured, security, ja3, ja3h = securedTLS, tlsconf.SecurityString(*s.tls), s.ja3, ja3Hash(s.ja3)
 	case s.connSecured:
-		secured = "secured"
+		secured = securedConn
 	}
 	fp, pubFP := "", ""
 	fpErr := ""
@@ -720,12 +806,12 @@ func (s *Session) vars(localName string, mode expandMode) map[string]string {
 		authUser = strSanitize(*s.virtualAuthUser, 80)
 	}
 	vars := map[string]string{vxPassdb: "1",
-		"user": user, "protocol": s.ln.Proto, "local_ip": doveconf.IPString(s.local.Addr()), "remote_ip": doveconf.IPString(s.client.Addr()),
-		"mechanism": mech, "local_port": strconv.Itoa(int(s.local.Port())), "remote_port": strconv.Itoa(int(s.client.Port())),
-		"secured": secured, "ssl_security": security, "mail_pid": "", "session": s.id,
+		varUser: user, varProtocol: s.ln.Proto, varLocalIP: doveconf.IPString(s.local.Addr()), varRemoteIP: doveconf.IPString(s.client.Addr()),
+		"mechanism": mech, varLocalPort: strconv.Itoa(int(s.local.Port())), varRemotePort: strconv.Itoa(int(s.client.Port())),
+		varSecured: secured, "ssl_security": security, "mail_pid": "", varSession: s.id,
 		"real_local_ip": doveconf.IPString(s.realLocal.Addr()), "real_remote_ip": doveconf.IPString(s.realClient.Addr()),
 		"real_local_port": strconv.Itoa(int(s.realLocal.Port())), "real_remote_port": strconv.Itoa(int(s.realClient.Port())),
-		"original_user": origUser, "auth_user": authUser, "listener": s.ln.NameSetting, "local_name": strSanitize(localName, 256),
+		varOriginalUser: origUser, varAuthUser: authUser, "listener": s.ln.NameSetting, varLocalName: strSanitize(localName, 256),
 		"ssl_ja3": ja3, "ssl_ja3_hash": ja3h, "ssl_client_cert_fp": fp, "ssl_client_cert_pubkey_fp": pubFP,
 	}
 	for _, a := range s.passdbArgs {
@@ -761,21 +847,21 @@ func (s *Session) expandSettings(st *doveconf.Settings, localName string, mode e
 		// client_alloc set the trusted networks once; a reload expands them again.
 		for _, e := range st.LoginTrustedNetworksRaw {
 			if _, err := varExpand(e, vars); err != nil {
-				return fmt.Errorf("Failed to parse configuration: Failed to expand login_trusted_networks list key variables: %v", err)
+				return &wrapError{text: "Failed to parse configuration: Failed to expand login_trusted_networks list key variables", err: err}
 			}
 		}
 	}
 	greeting, err := varExpand(st.LoginGreeting, vars)
 	if err != nil {
-		return fmt.Errorf("login_greeting: %v", err)
+		return fmt.Errorf("login_greeting: %w", err)
 	}
 	for _, u := range st.LoginUnused {
-		if _, err := varExpand(u[1], vars); err != nil {
+		if _, err = varExpand(u[1], vars); err != nil {
 			kind := "setting"
 			if u[0] == "login_source_ips" || u[0] == "login_plugins" {
 				kind = "list key"
 			}
-			return fmt.Errorf("Failed to parse configuration: Failed to expand %s %s variables: %v", u[0], kind, err)
+			return &wrapError{text: fmt.Sprintf("Failed to parse configuration: Failed to expand %s %s variables", u[0], kind), err: err}
 		}
 	}
 	if mode == expandAlloc {
@@ -783,19 +869,19 @@ func (s *Session) expandSettings(st *doveconf.Settings, localName string, mode e
 	}
 	impl, err := varExpand(st.ImplementationString, vars)
 	if err != nil {
-		return fmt.Errorf("managesieve_implementation_string: %v", err)
+		return fmt.Errorf("managesieve_implementation_string: %w", err)
 	}
 	var id [][2]string
 	for _, kv := range st.IMAPIDSend {
-		k, err := varExpand(kv[0], vars)
-		if err == nil {
+		k, xerr := varExpand(kv[0], vars)
+		if xerr == nil {
 			var v string
-			if v, err = varExpand(kv[1], vars); err == nil {
+			if v, xerr = varExpand(kv[1], vars); xerr == nil {
 				id = append(id, [2]string{k, v})
 				continue
 			}
 		}
-		return fmt.Errorf("imap_id_send: %v", err)
+		return fmt.Errorf("imap_id_send: %w", xerr)
 	}
 	// settings_var_expand expands the keys of every boollist and strlist too.
 	var lists [5]string
@@ -805,7 +891,7 @@ func (s *Session) expandSettings(st *doveconf.Settings, localName string, mode e
 		{"managesieve_extlists_capability", st.ExtlistsCapability},
 	} {
 		if lists[i], err = expandList(l.v, vars); err != nil {
-			return fmt.Errorf("%s: %v", l.name, err)
+			return fmt.Errorf("%s: %w", l.name, err)
 		}
 	}
 	s.greeting, s.impl, s.idSend, s.lists = greeting, impl, id, lists
@@ -839,7 +925,7 @@ func (s *Session) trustedNetworks(st *doveconf.Settings) ([]doveconf.Network, er
 	for _, e := range st.LoginTrustedNetworksRaw {
 		v, err := varExpand(e, vars)
 		if err != nil {
-			return nil, fmt.Errorf("login_trusted_networks: %v", err)
+			return nil, fmt.Errorf("login_trusted_networks: %w", err)
 		}
 		entries = append(entries, v)
 	}
@@ -855,7 +941,7 @@ func (s *Session) trustedNetworks(st *doveconf.Settings) ([]doveconf.Network, er
 func shutdownConn(c net.Conn) {
 	if sc, ok := c.(syscall.Conn); ok {
 		if rc, err := sc.SyscallConn(); err == nil {
-			rc.Control(func(fd uintptr) { syscall.Shutdown(int(fd), syscall.SHUT_RDWR) })
+			_ = rc.Control(func(fd uintptr) { _ = syscall.Shutdown(int(fd), syscall.SHUT_RDWR) })
 		}
 	}
 }
@@ -863,13 +949,13 @@ func shutdownConn(c net.Conn) {
 // resetConn makes the close send a reset, as a close with unread input does.
 func resetConn(c net.Conn) {
 	if tc, ok := c.(*net.TCPConn); ok {
-		tc.SetLinger(0)
+		_ = tc.SetLinger(0)
 	}
 }
 
 // login_settings_check in Dovecot 2.4.5 refuses this pair, and its login process drops the connection.
 func checkSettings(st *doveconf.Settings) error {
-	if st.SSL == "required" && st.AllowCleartext {
+	if st.SSL == sslModeRequired && st.AllowCleartext {
 		return errors.New("auth_allow_cleartext=yes has no effect with ssl=required")
 	}
 	return nil
@@ -888,6 +974,16 @@ func tlsErr(b *tlsconf.Built) string {
 		return "TLS is not configured for these settings"
 	}
 	return b.Err.Error()
+}
+
+// settingsFor is the context of the server name name for the connection's addresses,
+// as client_sni_callback looks it up. lmtp reads its TLS settings with the addresses of
+// its event (LMTPTLSSettings).
+func (s *Session) settingsFor(name string) *doveconf.Settings {
+	if s.ln.Proto == protoLMTP {
+		return s.cfg.Snap.LMTPTLSSettings(s.lmtpLocal, s.lmtpRemote, name)
+	}
+	return s.cfg.Snap.Settings(s.ln.Proto, s.local.Addr(), s.client.Addr(), name)
 }
 
 // tlsBuilt is the context before SNI, which client_init_ssl looks up.
@@ -955,8 +1051,8 @@ func (c *alertConn) Read(b []byte) (int, error) {
 	if len(c.held) == 0 && c.second != nil {
 		f := c.second
 		c.second = nil
-		if err := f(); err != nil {
-			return 0, err
+		if ferr := f(); ferr != nil {
+			return 0, ferr
 		}
 	}
 	if len(c.held) > 0 {
@@ -1000,7 +1096,7 @@ func (c *alertConn) Write(b []byte) (int, error) {
 			v = min(l, tls.VersionTLS12)
 		}
 		b = append([]byte(nil), b...)
-		b[1], b[2] = byte(v>>8), byte(v)
+		b[1], b[2] = byte(v>>8), byte(v&0xff)
 	}
 	return c.bufConn.Write(b)
 }
@@ -1015,7 +1111,7 @@ func (s *Session) sniContext(pre *tlsconf.Built, host string, ok bool) (*tlsconf
 	if ok && !proxyproto.ValidDNSName(host) {
 		return nil, nil, 112, errors.New("TLS SNI servername sent by client is not a valid DNS name")
 	}
-	st := s.cfg.Snap.Settings(s.ln.Proto, s.local.Addr(), s.client.Addr(), cleanName(host))
+	st := s.settingsFor(cleanName(host))
 	if st == nil {
 		return nil, nil, 80, errors.New("no settings for this protocol and address")
 	}
@@ -1108,7 +1204,8 @@ func (s *Session) decide(pre *tlsconf.Built, p *ossl.Probe, c *alertConn, hc *he
 			host, ok := p.Host()
 			s.ja3 = p.JA3()
 			hc.calls++
-			if hc.calls == 1 {
+			switch {
+			case hc.calls == 1:
 				var alert byte
 				hc.b, hc.tmpl, alert, hc.refused = s.sniContext(pre, host, ok)
 				if alert != 0 {
@@ -1116,11 +1213,11 @@ func (s *Session) decide(pre *tlsconf.Built, p *ossl.Probe, c *alertConn, hc *he
 				} else {
 					hc.b.Use(p)
 				}
-			} else if ok && !proxyproto.ValidDNSName(host) {
+			case ok && !proxyproto.ValidDNSName(host):
 				// The second ClientHello: client_sni_callback returns at once.
 				hc.refused = errors.New("TLS SNI servername sent by client is not a valid DNS name")
 				p.Answer(nil, 112)
-			} else {
+			default:
 				p.Answer(nil, 0)
 			}
 		case ossl.ProbeAccept:
@@ -1130,7 +1227,7 @@ func (s *Session) decide(pre *tlsconf.Built, p *ossl.Probe, c *alertConn, hc *he
 			return r, nil
 		default:
 			if out := p.Output(); len(out) > 0 {
-				s.raw.Write(out)
+				_, _ = s.raw.Write(out)
 			}
 			reason := p.Reason()
 			if hc.refused != nil {
@@ -1158,7 +1255,9 @@ func (s *Session) startTLS(ctx context.Context, pre *tlsconf.Built) (err error) 
 		s.wmu.Unlock()
 	}()
 	// Only the pre-login timer bounds the handshake, as in Dovecot's login processes.
-	s.raw.SetDeadline(s.deadline)
+	if err = s.raw.SetDeadline(s.deadline); err != nil {
+		return err
+	}
 	b, tmpl, free, err := s.checkHello(pre, base)
 	if err != nil {
 		return err
@@ -1197,7 +1296,7 @@ func (s *Session) startTLS(ctx context.Context, pre *tlsconf.Built) (err error) 
 					return nil
 				}
 				cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-					var raw [][]byte
+					raw := make([][]byte, 0, len(cs.PeerCertificates))
 					for _, c := range cs.PeerCertificates {
 						raw = append(raw, c.Raw)
 					}
@@ -1217,13 +1316,13 @@ func (s *Session) startTLS(ctx context.Context, pre *tlsconf.Built) (err error) 
 	if err := base.handshakeDone(tc.HandshakeContext(ctx)); err != nil {
 		return err
 	}
-	tc.SetDeadline(time.Time{})
+	_ = tc.SetDeadline(time.Time{})
 	cs := tc.ConnectionState()
 	s.tls = &cs
 	s.connSecured = true
 	// client_sni_callback replaces local_name with the SNI name, or clears it.
 	s.localName = cleanName(cs.ServerName)
-	s.st = s.cfg.Snap.Settings(s.ln.Proto, s.local.Addr(), s.client.Addr(), s.localName)
+	s.st = s.settingsFor(s.localName)
 	if verified != nil {
 		s.validCert, s.certUser = verified.Valid(), verified.Username
 		if verified.FPResult < 0 {
@@ -1241,9 +1340,9 @@ func (s *Session) startTLS(ctx context.Context, pre *tlsconf.Built) (err error) 
 	s.handshaking = false
 	s.wmu.Unlock()
 	s.r = bufio.NewReaderSize(tc, loginInbufSize)
-	mode := "starttls"
+	mode := handshakeStartTLS
 	if s.ln.SSL {
-		mode = "implicit"
+		mode = handshakeImplicit
 	}
 	s.d.Metrics.TLSHandshake(s.ln.Proto, mode)
 	return nil
@@ -1258,12 +1357,14 @@ func (s *Session) starttlsFailed() (*tlsconf.Built, bool) {
 	}
 	s.log.Error("Failed to initialize SSL connection: " + tlsErr(b))
 	switch s.ln.Proto {
-	case "imap":
-		s.write("* BYE [UNAVAILABLE] TLS initialization failed.\r\n")
-	case "pop3":
-		s.write("-ERR [SYS/TEMP] TLS initialization failed.\r\n")
+	case protoIMAP:
+		_ = s.write("* BYE [UNAVAILABLE] TLS initialization failed.\r\n")
+	case protoPOP3:
+		_ = s.write("-ERR [SYS/TEMP] TLS initialization failed.\r\n")
+	case protoSubmission:
+		_ = s.write(s.smtpBye("4.0.0", "TLS initialization failed."))
 	default:
-		s.write(sieveReply("BYE", "", "TLS initialization failed."))
+		_ = s.write(sieveReply("BYE", "", "TLS initialization failed."))
 	}
 	return nil, true
 }
@@ -1273,14 +1374,14 @@ func (s *Session) secured() bool { return s.tls != nil || s.connSecured }
 
 func (s *Session) cleartextOK() bool { return s.st.AllowCleartext || s.secured() }
 
-func (s *Session) sslRequiredBlocks() bool { return s.st.SSL == "required" && !s.secured() }
+func (s *Session) sslRequiredBlocks() bool { return s.st.SSL == sslModeRequired && !s.secured() }
 
 func (s *Session) loginDisabled(ctx context.Context) bool {
 	if s.secured() {
 		_, ok := findMech(s.offered(s.allMechs(ctx)), "PLAIN")
 		return !ok
 	}
-	return !s.st.AllowCleartext || s.st.SSL == "required"
+	return !s.st.AllowCleartext || s.st.SSL == sslModeRequired
 }
 
 func (s *Session) auth() *authclient.Client {
@@ -1320,7 +1421,7 @@ func (s *Session) mechs(ctx context.Context) []authclient.Mech {
 func (s *Session) offered(all []authclient.Mech) []authclient.Mech {
 	var out []authclient.Mech
 	for _, m := range all {
-		if m.Has("private") || m.Has("anonymous") && s.ln.Proto == "sieve" {
+		if m.Has("private") || m.Has("anonymous") && s.noAnonymous() {
 			continue
 		}
 		if (m.Has("channel-binding") || strings.HasSuffix(asciiUpper(m.Name), "-PLUS")) && s.tls == nil {
@@ -1343,7 +1444,7 @@ func (s *Session) pickMech(ctx context.Context, name string, private bool) (auth
 		return authclient.Mech{}, tempFail()
 	}
 	m, ok := findMech(all, name)
-	if !ok || m.Has("private") && !private || m.Has("anonymous") && s.ln.Proto == "sieve" ||
+	if !ok || m.Has("private") && !private || m.Has("anonymous") && s.noAnonymous() ||
 		(m.Has("channel-binding") || strings.HasSuffix(asciiUpper(m.Name), "-PLUS")) && s.tls == nil {
 		return authclient.Mech{}, &authFail{res: resMechInvalid, text: "Unsupported authentication mechanism."}
 	}
@@ -1367,12 +1468,14 @@ func (s *Session) writeBy(str string, deadline time.Time) error {
 	if s.bye.Load() {
 		return net.ErrClosed
 	}
-	s.conn.SetWriteDeadline(deadline)
+	if err := s.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	_, err := io.WriteString(s.conn, str)
 	return err
 }
 
-func (s *Session) readDeadline() { s.conn.SetReadDeadline(s.deadline) }
+func (s *Session) readDeadline() { _ = s.conn.SetReadDeadline(s.deadline) }
 
 // inactive sends client_idle_disconnect_timeout's notice when the deadline passed.
 func (s *Session) inactive(err error, duringAuth bool) {
@@ -1387,12 +1490,14 @@ func (s *Session) inactive(err error, duringAuth bool) {
 	// The notice comes after the pre-login deadline, so it gets a short one of its own.
 	until := time.Now().Add(noticeWait)
 	switch s.ln.Proto {
-	case "imap":
-		s.writeBy("* BYE "+text+"\r\n", until)
-	case "pop3":
-		s.writeBy("-ERR "+text+"\r\n", until)
+	case protoIMAP:
+		_ = s.writeBy("* BYE "+text+"\r\n", until)
+	case protoPOP3:
+		_ = s.writeBy("-ERR "+text+"\r\n", until)
+	case protoSubmission:
+		_ = s.writeBy(s.smtpBye("4.4.2", text), until)
 	default:
-		s.writeBy("BYE \""+text+"\"\r\n", until)
+		_ = s.writeBy("BYE \""+text+"\"\r\n", until)
 	}
 }
 
@@ -1444,7 +1549,7 @@ func (s *Session) authParams() []authclient.Param {
 		p = append(p, authclient.KV("ssl_client_cert_fp", s.certFP), authclient.KV("ssl_client_cert_pubkey_fp", s.certPubFP))
 	}
 	if len(s.forward) > 0 {
-		var fw []string
+		fw := make([]string, 0, len(s.forward))
 		for _, f := range s.forward {
 			fw = append(fw, authclient.Escape(f))
 		}
@@ -1478,8 +1583,8 @@ func (s *Session) plaintextRefusal(passSent bool) *authFail {
 	if s.st.AllowCleartext || s.secured() {
 		return nil
 	}
-	f := &authFail{res: resMechSSLRequired, text: cleartextDisabled, alert: passSent && s.ln.Proto == "imap"}
-	if s.st.SSL == "required" {
+	f := &authFail{res: resMechSSLRequired, text: cleartextDisabled, alert: passSent && s.ln.Proto == protoIMAP}
+	if s.st.SSL == sslModeRequired {
 		f.res = resSSLRequired
 	}
 	return f
@@ -1488,7 +1593,7 @@ func (s *Session) plaintextRefusal(passSent bool) *authFail {
 // authBegin follows client_auth_begin_common and sasl_proxy_auth_begin up to the request.
 // It returns the mechanism's name as auth spells it.
 func (s *Session) authBegin(ctx context.Context, name string, private bool) (string, *authFail) {
-	if !s.secured() && s.st.SSL == "required" {
+	if !s.secured() && s.st.SSL == sslModeRequired {
 		return "", &authFail{res: resSSLRequired, text: sslRequired}
 	}
 	s.authMech = asciiUpper(name)
@@ -1497,7 +1602,7 @@ func (s *Session) authBegin(ctx context.Context, name string, private bool) (str
 		return "", f
 	}
 	if m.Has("plaintext") && !s.secured() && !s.st.AllowCleartext {
-		return "", &authFail{res: resMechSSLRequired, text: cleartextDisabled, alert: s.ln.Proto == "imap"}
+		return "", &authFail{res: resMechSSLRequired, text: cleartextDisabled, alert: s.ln.Proto == protoIMAP}
 	}
 	if u := s.certUsername(); s.haproxyCN == nil && s.tls != nil && s.validCert && (u == nil || *u == "") && s.st.AuthUsernameFromCert && s.st.AuthRequireClientCert {
 		s.log.Error("Cannot get username from certificate: Missing username in certificate")
@@ -1511,7 +1616,7 @@ func (s *Session) authBegin(ctx context.Context, name string, private bool) (str
 }
 
 func (s *Session) authenticate(ctx context.Context, mech string, ir *string, io saslIO) (string, *authFail, error) {
-	s.authFromCache = false
+	s.authFromCache, s.cachedUserdb, s.authReq, s.cachePut = false, cache.Userdb{}, nil, nil
 	s.authAnswer = ""
 	defer func() {
 		if s.authAnswer != "" {
@@ -1531,10 +1636,11 @@ func (s *Session) authenticate(ctx context.Context, mech string, ir *string, io 
 	// auth_client_request_continue sends the binding once, with the response after it is made.
 	var cb []authclient.Param
 	for {
+		rep = withoutPass(rep)
 		switch rep.Kind {
 		case "OK":
 			s.answered("OK")
-			user, f := s.authOK(rep)
+			user, f := s.authOK(rep, req)
 			return user, f, nil
 		case "FAIL":
 			s.answered("FAIL")
@@ -1618,9 +1724,9 @@ func (s *Session) closedReason(greeted bool) string {
 func (s *Session) transport() string {
 	switch {
 	case s.tls != nil || s.proxyTLS:
-		return "TLS"
+		return transportTLS
 	case s.secured():
-		return "secured"
+		return transportSecured
 	}
 	return "insecure"
 }
@@ -1646,6 +1752,12 @@ func (s *Session) tlsLabels() (string, string) {
 // pick in cachedSplice, writes the cache pick line instead and returns a no-op.
 func (s *Session) loggedIn(user string, b route.Backend, extra ...any) func() {
 	args := append([]any{"user", user, "backend", b.ID, "client", s.client.String()}, extra...)
+	if s.direct {
+		args = append(args, "host", b.Address)
+	}
+	if s.destUser != "" && s.destUser != user {
+		args = append(args, "destuser", s.destUser)
+	}
 	if s.loggedInOnce {
 		s.log.Info("cache pick", args...)
 		return func() {}
@@ -1656,10 +1768,27 @@ func (s *Session) loggedIn(user string, b route.Backend, extra ...any) func() {
 	return s.d.Metrics.Login(s.ln.Proto, s.transport(), tp, tc)
 }
 
-// authOK takes auth's OK reply, from auth or from the auth cache.
-func (s *Session) authOK(rep authclient.Reply) (string, *authFail) {
+// withoutPass drops the pass field, the client's password that auth adds to a proxy
+// login's reply. dovproxy logs in with its own master user, so it never logs, stores or
+// forwards the field.
+func withoutPass(rep authclient.Reply) authclient.Reply {
+	if !rep.Has("pass") {
+		return rep
+	}
+	rep.Fields = slices.DeleteFunc(slices.Clone(rep.Fields), func(p authclient.Param) bool { return p.Key == "pass" })
+	return rep
+}
+
+// authOK takes auth's OK reply, from auth with its request or from the auth cache. Auth
+// keeps the request for a master REQUEST unless the reply has nologin or proxy
+// (auth_request_handler_reply_success_finish); a login refused here drops it.
+func (s *Session) authOK(rep authclient.Reply, req *authclient.Request) (string, *authFail) {
+	if req != nil && !rep.Has("nologin") && !rep.Has("proxy") {
+		s.authReq = req
+	}
 	s.parseUserArgs(rep)
 	s.passdbArgs = nil
+	s.passdbFields = rep.Fields
 	for _, f := range rep.Fields {
 		a := f.Key
 		if !f.Flag {
@@ -1668,39 +1797,36 @@ func (s *Session) authOK(rep authclient.Reply) (string, *authFail) {
 		s.passdbArgs = append(s.passdbArgs, a)
 	}
 	user, _ := rep.Get("user")
-	if rep.Has("nologin") {
+	// client_auth_handle_reply proxies a reply with proxy before it looks at nologin.
+	if rep.Has("nologin") && !rep.Has("proxy") {
 		f := mapFail(rep)
 		f.user = user
 		s.dropCached(user)
 		s.d.Metrics.Nologin(s.ln.Proto)
 		return "", f
 	}
-	// sasl_proxy_check_login: managesieve-login takes no anonymous login,
-	// whatever the mechanism.
-	if rep.Has("anonymous") && s.ln.Proto == "sieve" {
+	// sasl_proxy_check_login: managesieve-login and submission-login take no
+	// anonymous login, whatever the mechanism.
+	if rep.Has("anonymous") && s.noAnonymous() {
 		s.log.Info("Authenticate " + s.authMech + " failed: Anonymous login denied")
+		s.dropAuthReq()
 		return "", &authFail{res: resAnonymousDenied, text: "Anonymous login denied", user: user}
 	}
 	if user == "" {
+		s.dropAuthReq()
 		return "", tempFail()
 	}
 	s.noSessionCache = false
-	for _, f := range rep.Fields {
-		if f.Key != sessionCacheField {
-			continue
-		}
-		// A bare flag means yes, as with Dovecot's other extra fields; anything but yes
-		// and no turns the session cache off too.
-		switch v := strings.ToLower(f.Value); {
-		case f.Flag || v == "yes":
-		case v == "no":
-			s.noSessionCache = true
-		default:
-			s.noSessionCache = true
-			s.log.Warn("passdb field "+sessionCacheField+" is neither yes nor no; the session cache is off for this login", "value", f.Value)
-		}
-	}
 	return user, nil
+}
+
+// dropAuthReq tells auth to forget the request it keeps for a login that gets no
+// master REQUEST, as sasl_proxy_auth_cancel does.
+func (s *Session) dropAuthReq() {
+	if s.authReq != nil {
+		s.authReq.Drop()
+		s.authReq = nil
+	}
 }
 
 // authFAIL takes auth's FAIL reply. A failed login for a user drops the user's auth
@@ -1710,9 +1836,8 @@ func (s *Session) authFAIL(rep authclient.Reply) *authFail {
 	f := mapFail(rep)
 	f.user, _ = rep.Get("user")
 	s.dropCached(f.user)
-	if orig, _ := rep.Get("original_user"); !strings.EqualFold(orig, f.user) {
-		s.dropCached(orig)
-	}
+	orig, _ := rep.Get("original_user")
+	s.dropCached(orig)
 	return f
 }
 
@@ -1721,24 +1846,24 @@ func (s *Session) authFAIL(rep authclient.Reply) *authFail {
 func (s *Session) channelBinding(typ string) ([]byte, error) {
 	// ssl_iostream_get_channel_binding with no TLS stream.
 	if s.tls == nil {
-		return nil, errors.New("Channel binding not available for insecure channel")
+		return nil, textError("Channel binding not available for insecure channel")
 	}
 	switch typ {
 	case "tls-unique":
 		if s.tls.Version >= tls.VersionTLS13 {
-			return nil, fmt.Errorf("Channel binding type 'tls-unique' not defined: TLS version is %s", tlsVersionName(s.tls.Version))
+			return nil, textError(fmt.Sprintf("Channel binding type 'tls-unique' not defined: TLS version is %s", tlsVersionName(s.tls.Version)))
 		}
 		if len(s.tls.TLSUnique) == 0 {
-			return nil, errors.New("Failed to compose channel binding 'tls-unique'")
+			return nil, textError("Failed to compose channel binding 'tls-unique'")
 		}
 		return s.tls.TLSUnique, nil
 	case "tls-exporter":
 		if s.tls.Version < tls.VersionTLS13 {
-			return nil, fmt.Errorf("Channel binding type 'tls-exporter' not available: TLS renegotiation is enabled for %s", tlsVersionName(s.tls.Version))
+			return nil, textError(fmt.Sprintf("Channel binding type 'tls-exporter' not available: TLS renegotiation is enabled for %s", tlsVersionName(s.tls.Version)))
 		}
 		return s.tls.ExportKeyingMaterial("EXPORTER-Channel-Binding", nil, 32)
 	}
-	return nil, fmt.Errorf("Unsupported channel binding type '%s'", typ)
+	return nil, textError(fmt.Sprintf("Unsupported channel binding type '%s'", typ))
 }
 
 // parseUserArgs is args_parse_user over a FAIL or OK reply.
@@ -1746,11 +1871,11 @@ func (s *Session) parseUserArgs(rep authclient.Reply) {
 	for _, f := range rep.Fields {
 		v := f.Value
 		switch f.Key {
-		case "user":
+		case varUser:
 			s.virtualUser, s.virtualUserOrig, s.virtualAuthUser, s.eventUser = &v, nil, nil, &v
-		case "original_user":
+		case varOriginalUser:
 			s.virtualUserOrig = &v
-		case "auth_user":
+		case varAuthUser:
 			s.virtualAuthUser = &v
 		}
 	}
@@ -1777,15 +1902,15 @@ func (e *limitError) Error() string { return e.line }
 // the backend command's tag.
 func limitLine(proto, line string) (string, bool) {
 	switch proto {
-	case "imap":
+	case protoIMAP:
 		if rest, ok := strings.CutPrefix(line, "P2 "); ok && strings.HasPrefix(rest, "NO [LIMIT] ") {
 			return rest, true
 		}
-	case "pop3":
+	case protoPOP3:
 		if strings.HasPrefix(line, "-ERR [IN-USE] ") {
 			return line, true
 		}
-	case "sieve":
+	case protoSieve:
 		if strings.HasPrefix(line, "NO (LIMIT/CONNECTIONS) ") {
 			return line, true
 		}
@@ -1803,103 +1928,233 @@ const loginProxyTTL = 7
 // errProxyLoop is login_proxy_connect's "TTL reached zero", a REMOTE_CONFIG failure.
 var errProxyLoop = errors.New("TTL reached zero - proxies appear to be looping?")
 
-func (s *Session) connectBackend(ctx context.Context, user string) (*backend.Result, route.Backend, error) {
+// connectBackend dials t's backend or direct host and logs in there as the destuser,
+// trying again as the login proxy does. user is the canonical user, for the logs.
+func (s *Session) connectBackend(ctx context.Context, user string, t *target) (*backend.Result, route.Backend, error) {
+	if t.done != nil {
+		defer t.done()
+	}
 	if s.proxyTTL <= 1 {
 		s.log.Error("login refused: " + errProxyLoop.Error())
 		return nil, route.Backend{}, errProxyLoop
 	}
-	key := route.NormalizeUser(user)
-	b, err := s.d.Router.Route(key)
-	if err != nil {
-		s.log.Warn("login refused: no usable route", "user", user, "err", err)
-		return nil, b, &tempError{"no route"}
-	}
-	port := s.cfg.BackendPorts[s.ln.Proto]
-	if port == 0 {
-		s.log.Error("login refused: no plaintext backend listener for this protocol", "user", user)
-		return nil, b, &tempError{"no backend port"}
-	}
-	addr := net.JoinHostPort(b.Address, strconv.Itoa(port))
-	start := time.Now()
-	c, err := s.d.Dialer.Dial(ctx, addr)
-	if err != nil {
-		if s.d.OnBackend != nil {
-			s.d.OnBackend(b.ID, false)
+	b := t.b
+	var lt loginTarget
+	if t.direct() {
+		lt = loginTarget{b: route.Backend{Address: t.f.Direct.Addr().String()}, addr: t.f.Direct.String(), ap: t.f.Direct, port: t.f.Direct.Port(), direct: true}
+	} else {
+		port := s.cfg.BackendPorts[s.ln.Proto]
+		if port <= 0 || port > math.MaxUint16 {
+			s.log.Error("login refused: no plaintext backend listener for this protocol", "user", user)
+			return nil, b, &tempError{"no backend port"}
 		}
-		s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "connect")
-		s.log.Warn("login refused: backend unreachable", "user", user, "backend", b.ID, "addr", addr, "err", err)
-		return nil, b, &tempError{"backend unreachable"}
+		lt = loginTarget{b: b, addr: net.JoinHostPort(b.Address, strconv.Itoa(port)), port: uint16(port)}
+		if ip, ok := doveconf.NetAddr2IP(b.Address); ok {
+			lt.ap = netip.AddrPortFrom(ip.Unmap(), lt.port)
+		}
 	}
-	s.d.Metrics.BackendDial(b.ID, time.Since(start))
-	c = s.d.Metrics.BackendConn(c, b.ID, s.ln.Proto)
-	if s.d.OnBackend != nil {
-		s.d.OnBackend(b.ID, true)
+	// client_auth_parse_args: proxy_timeout, else login_proxy_timeout.
+	timeout := cmp.Or(t.f.Timeout, s.st.LoginProxyTimeout)
+	res, lt, err := s.reconnect(ctx, timeout, s.st.LoginProxyMaxReconnects, lt, func(lt loginTarget) (*backend.Result, error) {
+		return s.backendLogin(ctx, user, t, lt, timeout)
+	})
+	if err != nil {
+		if te := (*tempError)(nil); !errors.As(err, &te) {
+			s.log.Warn("login refused", "user", user, "backend", lt.b.ID, "addr", lt.addr, "err", err)
+		}
+		return nil, lt.b, err
+	}
+	if !res.Trusted && !t.f.NotTrusted {
+		s.log.Warn("backend does not trust this proxy; it logs the proxy address instead of the client", "backend", lt.b.ID, "addr", lt.addr)
+	}
+	s.mu.Lock()
+	if !lt.direct {
+		cur, err := route.Now(s.d.Router, t.key)
+		if s.kicked || err != nil || cur != b {
+			s.mu.Unlock()
+			_ = res.Conn.Close()
+			s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "route_changed")
+			s.log.Warn("login refused: the route changed during the login", "user", user, "backend", b.ID)
+			return nil, b, &tempError{"route changed"}
+		}
+	} else if s.kicked {
+		s.mu.Unlock()
+		_ = res.Conn.Close()
+		s.log.Warn("login refused: the session was closed during the login", "user", user, "addr", lt.addr)
+		return nil, lt.b, &tempError{"session closed"}
+	}
+	s.user, s.route, s.backend, s.direct = t.key, lt.b, res.Conn, lt.direct
+	s.mu.Unlock()
+	return res, lt.b, nil
+}
+
+// backendLogin is one connect and login to lt under one timer of timeout, as
+// login_proxy_connect's connect timeout covers the whole login; 0 sets none. A failure
+// of the backend is a proxyError, or a limitError for the user's connection limit. A
+// direct host that login_proxy_state holds as down fails at once and gets no reconnect.
+func (s *Session) backendLogin(ctx context.Context, user string, t *target, lt loginTarget, timeout time.Duration) (*backend.Result, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	b := lt.b
+	var dc *directConnect
+	if lt.direct && s.d.DirectHosts != nil {
+		var err error
+		if dc, err = s.d.DirectHosts.begin(lt.ap, t.f.HostFailureAfter()); err != nil {
+			s.log.Info("backend unreachable", "user", user, "addr", lt.addr, "err", err)
+			return nil, &proxyError{kind: failConnect, noReconnect: true, err: err}
+		}
+	}
+	start := time.Now()
+	d := *s.d.Dialer
+	d.Connect = 0
+	d.Source = t.f.Source
+	c, err := d.Dial(ctx, lt.addr)
+	if err != nil {
+		if dc != nil {
+			dc.failed()
+		}
+		// A host outside the backends, a connect from one user's source_ip, or one that
+		// one user's short proxy_timeout cut, says nothing about a backend's health. A
+		// dial that runs into the context's deadline returns either error.
+		short := t.f.Timeout != 0 && (s.st.LoginProxyTimeout == 0 || t.f.Timeout < s.st.LoginProxyTimeout)
+		cut := short && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded))
+		if !lt.direct && !cut && !t.f.Source.IsValid() {
+			if s.d.OnBackend != nil {
+				s.d.OnBackend(b.ID, false)
+			}
+			s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "connect")
+		}
+		s.log.Info("backend unreachable", "user", user, "backend", b.ID, "addr", lt.addr, "err", err)
+		return nil, &proxyError{kind: failConnect, err: err}
+	}
+	if dc != nil {
+		dc.connected()
+	}
+	var startTLS func(net.Conn, io.Reader) (net.Conn, error)
+	if t.direct() {
+		switch t.f.TLS {
+		case userfields.TLSSSL:
+			stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Unix(1, 0)) })
+			tc, terr := s.directTLS(ctx, c, c, t)
+			stop()
+			if terr != nil {
+				_ = c.Close()
+				if te := (*tempError)(nil); errors.As(terr, &te) {
+					s.log.Warn("login refused: TLS to the host failed", "user", user, "addr", lt.addr, "err", terr)
+				} else {
+					s.log.Info("TLS to the host failed", "user", user, "addr", lt.addr, "err", terr)
+				}
+				return nil, terr
+			}
+			c = tc
+		case userfields.TLSStartTLS:
+			startTLS = func(c net.Conn, r io.Reader) (net.Conn, error) { return s.directTLS(ctx, c, r, t) }
+		}
+	}
+	if !lt.direct {
+		s.d.Metrics.BackendDial(b.ID, time.Since(start))
+		c = s.d.Metrics.BackendConn(c, b.ID, s.ln.Proto)
+		if s.d.OnBackend != nil {
+			s.d.OnBackend(b.ID, true)
+		}
 	}
 	pass, err := config.ReadSecret(s.d.MasterPassFile)
 	if err != nil {
-		c.Close()
-		s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "password")
+		_ = c.Close()
+		if !lt.direct {
+			s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "password")
+		}
 		s.log.Error("login refused: master password unreadable", "err", err)
-		return nil, b, &tempError{"no master password"}
+		return nil, &tempError{"no master password"}
 	}
 	l := &backend.Login{
 		Proto:      s.ln.Proto,
-		User:       user,
+		User:       t.f.DestUser,
 		MasterUser: s.d.MasterUser,
 		MasterPass: pass,
+		SieveArgs:  sieveGreetingArgs,
 		Info: backend.ClientInfo{
-			Client:    s.client,
-			Local:     s.local,
-			Session:   s.id,
-			LocalName: s.localName,
-			TLS:       s.endClientTLS(),
-			ClientID:  derefOr(s.clientID),
-			ProxyTTL:  s.proxyTTL - 1,
+			Client:         s.client,
+			Local:          s.local,
+			Session:        s.id,
+			LocalName:      s.localName,
+			TLS:            s.endClientTLS(),
+			ClientID:       derefOr(s.clientID),
+			ProxyTTL:       s.proxyTTL - 1,
+			IgnoresCapResp: s.ignoresCapResp,
 		},
-		Timeout: s.d.LoginTimeout,
+		NotTrusted: t.f.NotTrusted,
+		StartTLS:   startTLS,
+	}
+	if s.ln.Proto == protoSubmission {
+		l.SMTP = s.smtpLogin()
 	}
 	start = time.Now()
 	res, err := l.Do(ctx, c)
 	if err != nil {
-		c.Close()
-		s.log.Warn("login refused: backend login failed", "user", user, "backend", b.ID, "err", err)
-		if be := (*backend.Error)(nil); errors.As(err, &be) && be.Stage == "login" {
-			if s.d.Pool != nil {
-				s.d.Pool.DropUser(user, cache.KillLogin)
+		_ = c.Close()
+		s.log.Info("backend login failed", "user", user, "backend", b.ID, "addr", lt.addr, "err", err)
+		if ce := (*configError)(nil); errors.As(err, &ce) {
+			return nil, ce
+		}
+		if te := (*tempError)(nil); errors.As(err, &te) {
+			s.log.Warn("login refused: "+te.Error(), "user", user, "addr", lt.addr)
+			return nil, te
+		}
+		if be := (*backend.Error)(nil); errors.As(err, &be) {
+			s.forwardUntagged(be.Untagged)
+			if be.Stage == "login" {
+				if s.d.Pool != nil {
+					s.d.Pool.DropUser(user, cache.KillLogin)
+				}
+				if line, ok := limitLine(s.ln.Proto, be.Line); ok {
+					if !lt.direct {
+						s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "limit")
+					}
+					return nil, &limitError{line}
+				}
+				pe := proxyFailure(s.ln.Proto, err)
+				if pe.kind == failAuthRedirect {
+					pe.deadline, _ = ctx.Deadline()
+				}
+				reason := "refused"
+				if pe.limit {
+					reason = "limit"
+				}
+				if !lt.direct {
+					s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, reason)
+				}
+				return nil, pe
 			}
-			if line, ok := limitLine(s.ln.Proto, be.Line); ok {
-				s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "limit")
-				return nil, b, &limitError{line}
-			}
-			s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "refused")
-		} else {
+		}
+		if !lt.direct {
 			s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "error")
 		}
-		return nil, b, &tempError{"backend login failed"}
+		return nil, proxyFailure(s.ln.Proto, err)
 	}
-	s.d.Metrics.BackendLogin(b.ID, s.ln.Proto, time.Since(start))
-	if !res.Trusted {
-		s.log.Warn("backend does not trust this proxy; it logs the proxy address instead of the client", "backend", b.ID)
+	s.forwardUntagged(res.Untagged)
+	if !lt.direct {
+		s.d.Metrics.BackendLogin(b.ID, s.ln.Proto, time.Since(start))
 	}
-	s.mu.Lock()
-	cur, err := s.d.Router.Route(key)
-	if s.kicked || err != nil || cur != b {
-		s.mu.Unlock()
-		res.Conn.Close()
-		s.d.Metrics.BackendLoginFailure(b.ID, s.ln.Proto, "route_changed")
-		s.log.Warn("login refused: the route changed during the login", "user", user, "backend", b.ID)
-		return nil, b, &tempError{"route changed"}
+	return res, nil
+}
+
+// forwardUntagged writes the untagged lines a backend sent during an IMAP login to the
+// client, as imap_proxy_parse_line does while the client waits for its login reply.
+func (s *Session) forwardUntagged(lines []string) {
+	if len(lines) > 0 && s.phase == phasePreLogin {
+		_ = s.write(strings.Join(lines, "\r\n") + "\r\n")
 	}
-	s.user, s.route, s.backend = key, b, res.Conn
-	s.mu.Unlock()
-	return res, b, nil
 }
 
 // CheckRoute closes the session if r moves its user; a user with no route stays.
 func (s *Session) CheckRoute(r route.Router) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.user == "" || s.kicked {
+	if s.user == "" || s.kicked || s.direct {
 		return false
 	}
 	b, err := r.Route(s.user)
@@ -1908,9 +2163,9 @@ func (s *Session) CheckRoute(r route.Router) bool {
 	}
 	s.kicked = true
 	if s.backend != nil {
-		s.backend.Close()
+		_ = s.backend.Close()
 	}
-	s.raw.Close()
+	_ = s.raw.Close()
 	s.log.Info("closed the session: the user's route changed", "user", s.user, "backend", s.route.ID, "new_backend", b.ID)
 	return true
 }
@@ -1920,26 +2175,26 @@ func (s *Session) splice(res *backend.Result, b route.Backend, user string, tr *
 	s.mu.Lock()
 	if s.bye.Load() || s.kicked {
 		s.mu.Unlock()
-		res.Conn.Close()
+		_ = res.Conn.Close()
 		return
 	}
 	s.phase = phaseSpliced
 	s.backend = res.Conn
 	s.mu.Unlock()
 	s.out.setProgress(clientOutputTimeout)
-	s.conn.SetDeadline(time.Time{})
+	_ = s.conn.SetDeadline(time.Time{})
 	toBackend := &progressConn{Conn: res.Conn, d: s.d.Dialer.Keepalive.UserTimeout}
-	toBackend.Conn.SetWriteDeadline(time.Time{})
+	_ = toBackend.Conn.SetWriteDeadline(time.Time{})
 	done := make(chan struct{})
-	tr.imap = s.ln.Proto == "imap"
+	tr.imap = s.ln.Proto == protoIMAP
 	defer tr.close()
 	go func() {
 		var src io.Reader = s.r
-		if tr.pop3 {
+		if tr.pop3 || tr.smtp != nil {
 			src = io.TeeReader(s.r, clientFeed{tr})
 		}
-		io.Copy(toBackend, src)
-		res.Conn.Close()
+		_, _ = io.Copy(toBackend, src)
+		_ = res.Conn.Close()
 		close(done)
 	}()
 	toClient := s.conn
@@ -1962,7 +2217,7 @@ func (s *Session) splice(res *backend.Result, b route.Backend, user string, tr *
 			if !time.Now().Before(end) {
 				break
 			}
-			res.Conn.SetReadDeadline(end)
+			_ = res.Conn.SetReadDeadline(end)
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				continue
 			}
@@ -1972,11 +2227,11 @@ func (s *Session) splice(res *backend.Result, b route.Backend, user string, tr *
 		}
 	}
 	if sendBye {
-		s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		s.conn.Write(tr.bye(byeLine(s.ln.Proto, true)))
+		_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, _ = s.conn.Write(tr.bye(s.byeLine(true)))
 	}
-	res.Conn.Close()
-	s.raw.Close()
+	_ = res.Conn.Close()
+	_ = s.raw.Close()
 	<-done
 	s.log.Info("disconnected", "user", user, "backend", b.ID)
 }
@@ -1984,13 +2239,13 @@ func (s *Session) splice(res *backend.Result, b route.Backend, user string, tr *
 // The texts of Dovecot 2.4.5's mail processes after login and its login processes before.
 func byeLine(proto string, spliced bool) string {
 	switch {
-	case proto == "imap" && spliced:
+	case proto == protoIMAP && spliced:
 		return "* BYE Server shutting down.\r\n"
-	case proto == "imap":
+	case proto == protoIMAP:
 		return "* BYE Server shutting down\r\n"
-	case proto == "pop3" && spliced:
+	case proto == protoPOP3 && spliced:
 		return "-ERR [SYS/TEMP] Server shutting down.\r\n"
-	case proto == "pop3":
+	case proto == protoPOP3:
 		return "-ERR Server shutting down\r\n"
 	case spliced:
 		return "BYE \"Server shutting down.\"\r\n"
@@ -2009,6 +2264,11 @@ func (s *Session) LoggedIn() bool {
 // A spliced session gets its BYE at the next response boundary within byeFollow.
 func (s *Session) Bye() {
 	s.mu.Lock()
+	if f := s.lmtpBye; f != nil {
+		s.mu.Unlock()
+		f()
+		return
+	}
 	defer s.mu.Unlock()
 	if s.bye.Load() {
 		return
@@ -2017,7 +2277,7 @@ func (s *Session) Bye() {
 	s.bye.Store(true)
 	if s.phase == phaseSpliced {
 		if s.backend != nil {
-			s.backend.SetReadDeadline(time.Unix(1, 0))
+			_ = s.backend.SetReadDeadline(time.Unix(1, 0))
 		}
 		return
 	}
@@ -2025,14 +2285,14 @@ func (s *Session) Bye() {
 	// A connection still waiting for its PROXY header is no client yet, and
 	// master_service_haproxy_abort closes it without a word.
 	if !s.handshaking && s.allocated.Load() {
-		s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		io.WriteString(s.conn, byeLine(s.ln.Proto, s.phase == phaseHeld))
+		_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(s.conn, s.byeLine(s.phase == phaseHeld))
 	}
 	s.wmu.Unlock()
 	if s.allocated.Load() {
 		shutdownConn(s.out.Conn)
 	}
-	s.raw.Close()
+	_ = s.raw.Close()
 }
 
 // tracker keeps a drain BYE out of a response; POP3 needs the commands for that. For
@@ -2043,6 +2303,7 @@ type tracker struct {
 	mu        sync.Mutex
 	literals  bool
 	pop3      bool
+	smtp      *smtpTrack
 	imap      bool
 	lineStart bool
 	remain    int64
@@ -2074,6 +2335,9 @@ func newPOP3Tracker() *tracker { return &tracker{pop3: true, lineStart: true} }
 func (t *tracker) safe() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.smtp != nil {
+		return t.smtp.safe()
+	}
 	return t.lineStart && t.remain == 0 && !t.multi && !t.infErr && (t.inf == nil || t.aligned)
 }
 
@@ -2088,6 +2352,10 @@ func (t *tracker) feed(b []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.infErr {
+		return
+	}
+	if t.smtp != nil {
+		t.smtp.server(b)
 		return
 	}
 	if t.inf == nil {
@@ -2233,10 +2501,14 @@ func (t *tracker) pop3Line() {
 func (t *tracker) client(b []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.smtp != nil {
+		t.smtp.client(b)
+		return
+	}
 	for _, c := range b {
 		if c != '\n' {
 			// client_command_execute skips every space before the argument.
-			if len(t.cline) < 16 && !(c == ' ' && len(t.cline) > 0 && t.cline[len(t.cline)-1] == ' ') {
+			if len(t.cline) < 16 && (c != ' ' || len(t.cline) == 0 || t.cline[len(t.cline)-1] != ' ') {
 				t.cline = append(t.cline, c)
 			}
 			continue

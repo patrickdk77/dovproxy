@@ -35,7 +35,7 @@ func sampleSnapshot(t *testing.T) *doveconf.Snapshot {
 // made.
 func fixtureSnapshot(t *testing.T, path string) *doveconf.Snapshot {
 	t.Helper()
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,8 +54,8 @@ func fixtureSnapshot(t *testing.T, path string) *doveconf.Snapshot {
 	kd, _ := x509.MarshalPKCS8PrivateKey(k)
 	dir := t.TempDir()
 	cert, key := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
-	os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
-	os.WriteFile(key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}), 0o600)
+	mustWriteFile(t, cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
+	mustWriteFile(t, key, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kd}), 0o600)
 	for _, st := range snap.AllSettings() {
 		st.CertFile, st.KeyFile, st.AltCertFile, st.AltKeyFile, st.CAFile, st.DHFile = cert, key, "", "", "", ""
 		st.RequestClientCert = "no"
@@ -133,7 +133,7 @@ func TestSSLNoExpansionErrorIsBuilt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b := fc.TLS[st]; b == nil || b.Err == nil || b.Err != fc.SSLErr[st] {
+	if b := fc.TLS[st]; b == nil || b.Err == nil || !errors.Is(b.Err, fc.SSLErr[st]) {
 		t.Errorf("Built %+v, want the expansion error %v", b, fc.SSLErr[st])
 	}
 }
@@ -152,13 +152,13 @@ func TestFileTargetDirectoryNotWatched(t *testing.T) {
 	e := newTestServer(t)
 	dir := t.TempDir()
 	ref := filepath.Join(dir, "greeting")
-	os.WriteFile(ref, []byte("hello\n"), 0o644)
+	mustWriteFile(t, ref, []byte("hello\n"), 0o600)
 	t.Setenv(fakeEnv+"_FILEREF", ref)
 	if err := e.s.Reload("test"); err != nil {
 		t.Fatal(err)
 	}
 	before := e.log.count("configuration loaded")
-	os.WriteFile(filepath.Join(dir, "other"), nil, 0o644)
+	mustWriteFile(t, filepath.Join(dir, "other"), nil, 0o600)
 	e.s.checkWatched()
 	if e.log.count("configuration loaded") != before {
 		t.Error("a new file next to the <file target reloaded")
@@ -170,7 +170,7 @@ func TestLoadedRunsCountEndDump(t *testing.T) {
 	runs := filepath.Join(t.TempDir(), "runs")
 	t.Setenv(fakeEnv+"_LOG", runs)
 	e := newTestServer(t)
-	data, _ := os.ReadFile(runs)
+	data, _ := os.ReadFile(filepath.Clean(runs))
 	m := regexp.MustCompile(`doveconf_runs=(\d+)`).FindStringSubmatch(e.log.buf.String())
 	if m == nil {
 		t.Fatal("no doveconf_runs logged")
@@ -184,10 +184,10 @@ func TestLoadedRunsCountEndDump(t *testing.T) {
 // watcher takes it in dovecot.conf's directory only where that file holds what the -x
 // dump shows; otherwise the load says the file is read at SIGHUP.
 func TestRelativeFileTarget(t *testing.T) {
-	const notWatched = "is not watched; changes to it are read at SIGHUP"
+	const notWatched = "a relative <file target is not watched; changes to it are read at SIGHUP"
 	e := newTestServer(t)
 	dir := filepath.Dir(e.conf)
-	os.WriteFile(filepath.Join(dir, "greeting"), []byte("in dovecot.conf's directory\n"), 0o644)
+	mustWriteFile(t, filepath.Join(dir, "greeting"), []byte("in dovecot.conf's directory\n"), 0o600)
 	t.Setenv(fakeEnv+"_FILEREF", "greeting")
 	if err := e.s.Reload("test"); err != nil {
 		t.Fatal(err)
@@ -196,15 +196,15 @@ func TestRelativeFileTarget(t *testing.T) {
 		t.Error("the target in dovecot.conf's directory is not watched")
 	}
 	before := e.log.count("configuration loaded")
-	os.WriteFile(filepath.Join(dir, "greeting.tmp"), []byte("changed\n"), 0o644)
-	os.Rename(filepath.Join(dir, "greeting.tmp"), filepath.Join(dir, "greeting"))
+	mustWriteFile(t, filepath.Join(dir, "greeting.tmp"), []byte("changed\n"), 0o600)
+	mustRename(t, filepath.Join(dir, "greeting.tmp"), filepath.Join(dir, "greeting"))
 	e.s.checkWatched()
 	if e.log.count("configuration loaded") != before+1 {
 		t.Error("a change to the watched relative target did not reload")
 	}
 
 	other := t.TempDir()
-	os.WriteFile(filepath.Join(other, "greeting"), []byte("in an included file's directory\n"), 0o644)
+	mustWriteFile(t, filepath.Join(other, "greeting"), []byte("in an included file's directory\n"), 0o600)
 	t.Setenv(fakeEnv+"_FILEDIR", other)
 	if err := e.s.Reload("test"); err != nil {
 		t.Fatal(err)
@@ -213,7 +213,7 @@ func TestRelativeFileTarget(t *testing.T) {
 		t.Errorf("%d notes that the relative target is not watched, want 1", e.log.count(notWatched))
 	}
 	before = e.log.count("configuration loaded")
-	os.WriteFile(filepath.Join(dir, "greeting"), []byte("not the file doveconf reads\n"), 0o644)
+	mustWriteFile(t, filepath.Join(dir, "greeting"), []byte("not the file doveconf reads\n"), 0o600)
 	e.s.checkWatched()
 	if e.log.count("configuration loaded") != before {
 		t.Error("a change to the file in dovecot.conf's directory reloaded, which doveconf does not read")

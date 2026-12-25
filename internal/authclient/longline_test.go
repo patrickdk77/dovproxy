@@ -26,12 +26,21 @@ func TestLongLineRefused(t *testing.T) {
 			case "AUTH":
 				lines <- "AUTH " + fl[1]
 				if !strings.Contains(string(b), "\tresp=") {
-					c.Write([]byte("CONT\t" + fl[1] + "\t\n"))
+					if _, err := c.Write([]byte("CONT\t" + fl[1] + "\t\n")); err != nil {
+						t.Error(err)
+						return
+					}
 					continue
 				}
-				c.Write([]byte("OK\t" + fl[1] + "\tuser=alice@example.com\n"))
+				if _, err := c.Write([]byte("OK\t" + fl[1] + "\tuser=alice@example.com\n")); err != nil {
+					t.Error(err)
+					return
+				}
 			case "CONT":
-				c.Write([]byte("OK\t" + fl[1] + "\tuser=alice@example.com\n"))
+				if _, err := c.Write([]byte("OK\t" + fl[1] + "\tuser=alice@example.com\n")); err != nil {
+					t.Error(err)
+					return
+				}
 			case "CANCEL":
 				lines <- "CANCEL " + fl[1]
 			}
@@ -47,7 +56,7 @@ func TestLongLineRefused(t *testing.T) {
 	next(t, f.lines)
 	next(t, f.lines)
 	long := strings.Repeat("A", 16384)
-	if _, _, err := c.Start(ctx, "PLAIN", nil, &long); !errors.Is(err, ErrTooLong) {
+	if _, _, err = c.Start(ctx, "PLAIN", nil, &long); !errors.Is(err, ErrTooLong) {
 		t.Errorf("long AUTH: %v", err)
 	}
 	req, _, err := c.Start(ctx, "PLAIN", nil, nil)

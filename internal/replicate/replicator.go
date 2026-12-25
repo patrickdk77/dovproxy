@@ -4,6 +4,7 @@
 package replicate
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -51,22 +52,35 @@ type Replicator struct {
 	crash atomic.Bool
 	// testListener, which tests set, is the link's listener, open before Run.
 	testListener net.Listener
+	// linkClosing sets the closing mark of the link's listener, which listen made.
+	linkClosing func()
 
 	mu sync.Mutex
 	// dbID is this side's state database ID and peerDB the other side's, from its
 	// latest hello or hello answer. markSeq is the number the last Sieve mark this
 	// side recorded got, and markBase its value after the jump at start, so the
 	// marks this process recorded number above markBase. dMarkSeq says markSeq
-	// changed since the last commit, and dDBID that dbID did.
+	// changed since the last commit, dDBID that dbID did, and dPeerDB that peerDB
+	// did.
 	dbID, peerDB string
 	markSeq      uint64
 	markBase     uint64
 	dMarkSeq     bool
 	dDBID        bool
+	dPeerDB      bool
 	// peerGens is the highest db_gen seen from each of the other side's state
-	// databases; dPeerGens names the ones not yet committed.
-	peerGens  map[string]uint64
-	dPeerGens map[string]bool
+	// databases, with the process that sent it; a raise commits at once, and
+	// dPeerGens names the ones whose commit failed. peerMarks is the highest mark
+	// number taken from each of them, with the process that sent it; dPeerMarks
+	// names the ones not yet committed. starts are this database's process starts
+	// since the last hello that passed both ways, this process's last; dStarts
+	// says they changed since the last commit.
+	peerGens   map[string]peerGen
+	dPeerGens  map[string]bool
+	peerMarks  map[string]peerMark
+	dPeerMarks map[string]bool
+	starts     []procStart
+	dStarts    bool
 	// expected are the doveadm events of this side's own Sieve commands, by key;
 	// dExpect names the ones changed since the last commit. lastEvent is the
 	// newest start_time of the events the reader read.
@@ -77,6 +91,14 @@ type Replicator struct {
 	// noTimeWarned is set once a doveadm Sieve event without start_time was.
 	missingWarned map[string]bool
 	noTimeWarned  bool
+	// ownMissing holds the users whose last Sieve replay here failed because
+	// their userdb lookup through doveadm.url lacked the own field. A user leaves
+	// at a lookup that has the field or does not find the user, or at a sync of
+	// the user here that does not fail.
+	ownMissing map[string]bool
+	// refused holds the users whose names hold * or ?, with the places each
+	// name came from that the log has named.
+	refused map[string]map[string]bool
 	// The queue state. local is this side's queue, copyOfPeer the copy of the
 	// other side's.
 	local      map[string]*entry
@@ -117,8 +139,9 @@ type Replicator struct {
 	replacedIncs []string
 	helloErr     string
 
-	// The probe.
+	// The probe. localChecked says the probe loop has checked the local doveadm.
 	localOK, peerOK, peerTCPOK bool
+	localChecked               bool
 	probeNeeded                bool
 
 	running  int
@@ -140,6 +163,12 @@ type intent struct {
 	removes []sieveMark
 	sieve   *SieveList
 }
+
+const (
+	kindQueue = "queue"
+	kindClear = "clear"
+	kindSieve = "sieve"
+)
 
 func signal(c chan struct{}) {
 	select {
@@ -171,8 +200,8 @@ func New(cfg config.Replicate, log *slog.Logger) (*Replicator, error) {
 	scheme, addr := cfg.Peer.DoveadmDest()
 	r := &Replicator{
 		cfg: cfg, log: log, dv: dv, tf: tf, inc: rand.Text(), dest: scheme + ":" + addr,
-		expected: map[string]*expectation{}, dExpect: map[string]bool{}, missingWarned: map[string]bool{},
-		peerGens: map[string]uint64{}, dPeerGens: map[string]bool{},
+		expected: map[string]*expectation{}, dExpect: map[string]bool{}, missingWarned: map[string]bool{}, ownMissing: map[string]bool{}, refused: map[string]map[string]bool{},
+		peerGens: map[string]peerGen{}, dPeerGens: map[string]bool{}, dPeerMarks: map[string]bool{},
 		local: map[string]*entry{}, copyOfPeer: map[string]*peerEntry{}, synced: map[string]time.Time{},
 		dLocal: map[string]bool{}, dPeer: map[string]bool{}, dSynced: map[string]bool{},
 		workSig: make(chan struct{}, 1), outSig: make(chan struct{}, 1), probeSig: make(chan struct{}, 1),
@@ -195,17 +224,25 @@ func New(cfg config.Replicate, log *slog.Logger) (*Replicator, error) {
 	}
 	l, err := st.load()
 	if err != nil {
-		st.close()
+		_ = st.close()
 		return nil, fmt.Errorf("state database: %w", err)
 	}
 	// A crash loses the numbers given since the last commit, so the counter jumps
 	// at each start: no number given after a crash repeats one given before it.
 	r.dbID, r.markSeq, r.dMarkSeq = st.id, l.markSeq+markSeqJump, true
 	r.markBase = r.markSeq
+	start := procStart{Inc: r.inc, MarkBase: r.markBase, OpenGen: st.openGen}
+	full := len(l.starts) >= maxStarts
+	l.starts = append(l.starts, start)
+	r.starts, r.dStarts = l.starts, true
+	if full {
+		r.starts = []procStart{start}
+	}
+	r.peerDB = l.peerDB
 	for k, x := range l.expect {
 		r.expected[k] = &x
 	}
-	r.peerGens = l.peerGens
+	r.peerGens, r.peerMarks = l.peerGens, l.peerMarks
 	now := time.Now()
 	for u, e := range l.local {
 		en := newEntry(u, e.Queued)
@@ -225,12 +262,12 @@ func New(cfg config.Replicate, log *slog.Logger) (*Replicator, error) {
 		r.m.lastSweep.Set(float64(r.lastSweep.UnixNano()) / 1e9)
 		r.m.notSynced.Set(float64(r.stale))
 	}
-	if _, err := os.Stat(filepath.Dir(cfg.Events.File)); errors.Is(err, fs.ErrNotExist) {
+	if _, err = os.Stat(filepath.Dir(cfg.Events.File)); errors.Is(err, fs.ErrNotExist) {
 		log.Warn("the event file's directory does not exist; no event can be read until it does", "file", cfg.Events.File)
 	}
 	files, seq, notes, err := openEvents(cfg.Events.File, l.files)
 	if err != nil {
-		st.close()
+		_ = st.close()
 		return nil, fmt.Errorf("event file: %w", err)
 	}
 	for _, n := range notes {
@@ -239,11 +276,16 @@ func New(cfg config.Replicate, log *slog.Logger) (*Replicator, error) {
 	r.files, r.seq = files, seq
 	r.dFiles = true
 	r.mu.Lock()
-	ok := r.commitLocked("start")
+	var ok bool
+	if full {
+		ok, _ = r.newDBIDLocked(fmt.Sprintf("the state database lists %d process starts since a hello last passed both ways", maxStarts))
+	} else {
+		ok = r.commitLocked("start")
+	}
 	r.mu.Unlock()
 	if !ok {
 		closeAll(files)
-		st.close()
+		_ = st.close()
 		return nil, errors.New("state database: the commit at start failed")
 	}
 	log.Info("state loaded", "queue", len(r.local), "peer_queue", len(r.copyOfPeer), "synced", len(r.synced),
@@ -274,11 +316,14 @@ func (r *Replicator) Reload() {
 func (r *Replicator) heldByDovecot(procDir, name string, dev, ino uint64) (bool, error) {
 	if r.baseDir == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		out, err := exec.CommandContext(ctx, r.cfg.Dovecot.Doveconf, "-c", r.cfg.Dovecot.Config, "-h", "base_dir").Output()
+		out, err := exec.CommandContext(ctx, r.cfg.Dovecot.Doveconf, "-c", r.cfg.Dovecot.Config, "-h", "base_dir").Output() // #nosec G204 -- runs the doveconf named in the operator's config, without a shell
 		cancel()
 		dir := strings.TrimSpace(string(out))
-		if err != nil || dir == "" {
-			return true, fmt.Errorf("doveconf -h base_dir: %v", err)
+		if err != nil {
+			return true, fmt.Errorf("doveconf -h base_dir: %w", err)
+		}
+		if dir == "" {
+			return true, errors.New("doveconf -h base_dir printed nothing")
 		}
 		r.baseDir = dir
 	}
@@ -332,14 +377,20 @@ func (r *Replicator) heldLocked() bool { return r.linkUp }
 
 func (r *Replicator) dirtyLocked() bool {
 	return len(r.dLocal) > 0 || len(r.dPeer) > 0 || len(r.dSynced) > 0 || r.dFiles || r.dSweep || r.dFirstSweep || r.dMarkSeq ||
-		len(r.dExpect) > 0 || len(r.dPeerGens) > 0 || r.dDBID
+		len(r.dExpect) > 0 || len(r.dPeerGens) > 0 || len(r.dPeerMarks) > 0 || r.dDBID || r.dPeerDB || r.dStarts
 }
 
 // markSeqJump is how far mark_seq moves on at each start.
 const markSeqJump = 1 << 32
 
+// maxStarts bounds the process starts a state database lists. A start that
+// would list more takes a new database ID, which needs only its own.
+const maxStarts = 1000
+
 // expectKeep is how long an expected event stays in the state database after
-// its window ended, counted in the time of the events the reader read.
+// its window ended, counted from the newest start_time the reader read, or from
+// the clock when that is earlier. Before the reader read a start_time nothing
+// is pruned, unless the events carry none, when the clock counts.
 const expectKeep = time.Hour
 
 // commitLocked writes the batch in one transaction and reports whether the
@@ -350,8 +401,12 @@ func (r *Replicator) commitLocked(reason string) bool {
 	}
 	r.ttlArmed = false
 	r.ttlGen++
-	if !r.lastEvent.IsZero() {
-		cut := r.lastEvent.Add(-expectKeep)
+	if !r.lastEvent.IsZero() || r.noTimeWarned {
+		cut := time.Now()
+		if !r.lastEvent.IsZero() && r.lastEvent.Before(cut) {
+			cut = r.lastEvent
+		}
+		cut = cut.Add(-expectKeep)
 		for k, x := range r.expected {
 			if x.End.Before(cut) {
 				delete(r.expected, k)
@@ -363,7 +418,7 @@ func (r *Replicator) commitLocked(reason string) bool {
 		return true
 	}
 	b := &batch{local: map[string]*storedEntry{}, peer: map[string]*storedEntry{}, synced: map[string]*time.Time{},
-		expect: map[string]*expectation{}, peerGens: map[string]uint64{}}
+		expect: map[string]*expectation{}, peerGens: map[string]peerGen{}, peerMarks: map[string]peerMark{}}
 	for u := range r.dLocal {
 		if e := r.local[u]; e != nil {
 			b.local[u] = &storedEntry{Queued: e.queued, Priority: e.priority, SieveBy: e.sieveBy}
@@ -410,8 +465,17 @@ func (r *Replicator) commitLocked(reason string) bool {
 	for db := range r.dPeerGens {
 		b.peerGens[db] = r.peerGens[db]
 	}
+	for db := range r.dPeerMarks {
+		b.peerMarks[db] = r.peerMarks[db]
+	}
 	if r.dDBID {
 		b.dbID = r.dbID
+	}
+	if r.dPeerDB {
+		b.peerDB = r.peerDB
+	}
+	if r.dStarts {
+		b.starts, b.startsSet = slices.Clone(r.starts), true
 	}
 	if err := r.st.commit(b); err != nil {
 		r.log.Error("state database commit failed; retrying", "reason", reason, "err", err)
@@ -432,7 +496,8 @@ func (r *Replicator) commitLocked(reason string) bool {
 	clear(r.dSynced)
 	clear(r.dExpect)
 	clear(r.dPeerGens)
-	r.dFiles, r.dSweep, r.dFirstSweep, r.dMarkSeq, r.dDBID = false, false, false, false, false
+	clear(r.dPeerMarks)
+	r.dFiles, r.dSweep, r.dFirstSweep, r.dMarkSeq, r.dDBID, r.dPeerDB, r.dStarts = false, false, false, false, false, false, false
 	return true
 }
 
@@ -487,7 +552,7 @@ func (r *Replicator) eventLocked(user string, t time.Time, sieve *sieveMark) {
 	r.local[user] = e
 	r.dLocal[user] = true
 	if r.linkUp {
-		r.enqueueLocked(intent{kind: "queue", user: user})
+		r.enqueueLocked(intent{kind: kindQueue, user: user})
 	}
 	r.changedLocked(r.heldLocked())
 	signal(r.workSig)
@@ -517,7 +582,7 @@ func (r *Replicator) linkDownLocked(why string, err error) {
 func (r *Replicator) dropOutboxLocked() {
 	kept := r.outbox[:0]
 	for _, it := range r.outbox {
-		if it.kind == "sieve" || it.kind == "clear" {
+		if it.kind == kindSieve || it.kind == kindClear {
 			kept = append(kept, it)
 		}
 	}
@@ -528,7 +593,7 @@ func (r *Replicator) dropOutboxLocked() {
 func (r *Replicator) outboxRemovesLocked() []sieveMark {
 	var done []sieveMark
 	for _, it := range r.outbox {
-		if it.kind == "clear" {
+		if it.kind == kindClear {
 			done = append(done, it.removes...)
 		}
 	}
@@ -588,23 +653,76 @@ func (r *Replicator) keepStateMarksLocked(extra []sieveMark) {
 	}
 }
 
-// notePeerGenLocked records gen, a db_gen the other side's database db sent, if
-// it is the highest seen from that database.
-func (r *Replicator) notePeerGenLocked(db string, gen uint64) {
-	if db == "" || gen <= r.peerGens[db] {
+// notePeerGenLocked records gen, a db_gen the other side's database db sent from
+// its process inc, if it is the highest seen from that database, and commits the
+// record at once, so a crash cannot lose it. That commit adds nothing to db_gen.
+// When it fails, the next commit writes the record.
+func (r *Replicator) notePeerGenLocked(db string, gen uint64, inc string) {
+	if db == "" || gen <= r.peerGens[db].Gen {
 		return
 	}
-	r.peerGens[db] = gen
-	r.dPeerGens[db] = true
+	r.peerGens[db] = peerGen{Gen: gen, Inc: inc}
+	if r.dead {
+		r.dPeerGens[db] = true
+		return
+	}
+	if err := r.st.putPeerGen(db, r.peerGens[db]); err != nil {
+		r.log.Error("saving the peer's db_gen failed; the next commit saves it", "db", db, "err", err)
+		r.m.commitErrors.Inc()
+		r.dPeerGens[db] = true
+		r.armLocked(cmp.Or(r.cfg.Fsync.TTL, time.Second))
+		return
+	}
+	r.m.commits.WithLabelValues("peer_gen").Inc()
+}
+
+// trimStartsLocked keeps only this process's start, once a hello passed both
+// ways: the other side checked every start before it. The shorter list commits
+// within one ttl, so a process that keeps crashing after its hellos pass does
+// not grow the list on disk toward maxStarts.
+func (r *Replicator) trimStartsLocked() {
+	if len(r.starts) > 1 {
+		r.starts, r.dStarts = slices.Clone(r.starts[len(r.starts)-1:]), true
+		r.changedLocked(false)
+	}
+}
+
+// notePeerMarksLocked records, for each of the other side's state databases, the
+// highest number among the other side's marks in marks, which the other side's
+// process inc sent. It goes to disk with the next commit, the one that also
+// writes the entries these marks are on.
+func (r *Replicator) notePeerMarksLocked(marks []sieveMark, inc string) {
+	for _, m := range marks {
+		if m.Side != r.cfg.Peer.ID || m.DB == "" || m.Seq <= r.peerMarks[m.DB].Seq {
+			continue
+		}
+		r.peerMarks[m.DB] = peerMark{Seq: m.Seq, Inc: inc}
+		r.dPeerMarks[m.DB] = true
+	}
 }
 
 // newDBIDLocked gives this side's state database a new ID once a hello showed
 // that the database was rolled back; why says how. The marks this process
 // recorded, numbered above markBase, take the new ID and keep their numbers.
 // Every other mark goes, as with a new ID at open. It reports whether the new ID
-// is on disk.
-func (r *Replicator) newDBIDLocked(why string) bool {
-	old := r.dbID
+// is on disk, and returns undo, which puts the old ID and marks back in memory.
+func (r *Replicator) newDBIDLocked(why string) (ok bool, undo func()) {
+	old, oldPending := r.dbID, r.dDBID
+	oldLocal, oldPeer := map[string][]sieveMark{}, map[string][]sieveMark{}
+	undo = func() {
+		r.dbID, r.dDBID = old, oldPending
+		for u, m := range oldLocal {
+			if e := r.local[u]; e != nil {
+				e.sieveBy = m
+			}
+		}
+		for u, m := range oldPeer {
+			if p := r.copyOfPeer[u]; p != nil {
+				p.sieveBy = m
+			}
+		}
+		r.log.Warn("the new state database ID was not saved; keeping the old one", "db", old)
+	}
 	r.dbID, r.dDBID = rand.Text(), true
 	kept, dropped := 0, 0
 	keep := func(marks []sieveMark) []sieveMark {
@@ -622,19 +740,32 @@ func (r *Replicator) newDBIDLocked(why string) bool {
 	}
 	for u, e := range r.local {
 		if len(e.sieveBy) > 0 {
+			oldLocal[u] = e.sieveBy
 			e.sieveBy = keep(e.sieveBy)
 			r.dLocal[u] = true
 		}
 	}
 	for u, p := range r.copyOfPeer {
 		if len(p.sieveBy) > 0 {
+			oldPeer[u] = p.sieveBy
 			p.sieveBy = keep(p.sieveBy)
 			r.dPeer[u] = true
 		}
 	}
 	r.log.Warn(why+"; it takes a new ID, keeps the Sieve marks this process recorded and drops the others",
 		"old_db", old, "db", r.dbID, "kept", kept, "dropped", dropped)
-	return r.commitLocked("new_db")
+	return r.commitLocked("new_db"), undo
+}
+
+// setPeerDBLocked records db as the other side's current state database, from
+// its hello or hello answer. A new one commits at once, so a restart's first
+// hello names it.
+func (r *Replicator) setPeerDBLocked(db string) {
+	if db == r.peerDB {
+		return
+	}
+	r.peerDB, r.dPeerDB = db, true
+	r.commitLocked("peer_db")
 }
 
 func (r *Replicator) readyLocked() bool {
@@ -646,20 +777,25 @@ func (r *Replicator) readyLocked() bool {
 var shutdownGrace = 20 * time.Second
 
 // Run runs the replicator until ctx ends, then drains it.
-func (r *Replicator) Run(ctx context.Context) error {
-	defer r.st.close()
+func (r *Replicator) Run(ctx context.Context) (err error) {
+	defer func() {
+		if cerr := r.st.close(); err == nil {
+			err = cerr
+		}
+	}()
 	defer func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		closeAll(r.files)
 	}()
-	srv, err := r.listen()
+	srv, err := r.listen(ctx)
 	if err != nil {
 		return err
 	}
-	msrv, err := r.serveMetrics()
+	msrv, err := r.serveMetrics(ctx)
 	if err != nil {
-		srv.Close()
+		r.linkClosing()
+		_ = srv.Close()
 		return err
 	}
 	if r.firstSweep {
@@ -681,9 +817,10 @@ func (r *Replicator) Run(ctx context.Context) error {
 		r.dead, r.stopping = true, true
 		r.mu.Unlock()
 		cancelWork()
-		srv.Close()
+		r.linkClosing()
+		_ = srv.Close()
 		if msrv != nil {
-			msrv.Close()
+			_ = msrv.Close()
 		}
 		wg.Wait()
 		r.log.Info("crashed")
@@ -698,7 +835,7 @@ func (r *Replicator) Run(ctx context.Context) error {
 	select {
 	case <-done:
 	case <-time.After(shutdownGrace):
-		r.log.Warn("syncs still running at shutdown; cancelling them", "after", shutdownGrace)
+		r.log.Warn("syncs still running at shutdown; canceling them", "after", shutdownGrace)
 		cancelWork()
 		<-done
 	}
@@ -706,9 +843,10 @@ func (r *Replicator) Run(ctx context.Context) error {
 	cancelWork()
 	r.flushOutbox()
 	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	srv.Shutdown(shut)
+	r.linkClosing()
+	_ = srv.Shutdown(shut)
 	if msrv != nil {
-		msrv.Shutdown(shut)
+		_ = msrv.Shutdown(shut)
 	}
 	cancel()
 	r.mu.Lock()

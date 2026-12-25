@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"dovproxy/internal/cluster"
 	"dovproxy/internal/config"
 )
 
@@ -30,13 +31,20 @@ type helloReq struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 	Inc  string `json:"inc"`
-	// DB is the sender's state database ID and Gen its committed db_gen. PeerDB
-	// is the receiver's current database as the sender last heard of it, and
-	// PeerGen the highest db_gen the sender saw from it.
-	DB      string `json:"db"`
-	Gen     uint64 `json:"gen"`
-	PeerDB  string `json:"peer_db,omitempty"`
-	PeerGen uint64 `json:"peer_gen,omitempty"`
+	// DB is the sender's state database ID and Gen its committed db_gen. Starts
+	// are the sender database's process starts since its last hello that passed
+	// both ways, the sender's own last. PeerDB is the receiver's current database
+	// as the sender last heard of it; PeerGen is the highest db_gen the sender saw
+	// from it and PeerGenInc the receiver process that sent it, and PeerMarkSeq
+	// and PeerMarkInc are the same for the highest mark number.
+	DB          string      `json:"db"`
+	Gen         uint64      `json:"gen"`
+	Starts      []procStart `json:"starts,omitempty"`
+	PeerDB      string      `json:"peer_db,omitempty"`
+	PeerGen     uint64      `json:"peer_gen,omitempty"`
+	PeerGenInc  string      `json:"peer_gen_inc,omitempty"`
+	PeerMarkSeq uint64      `json:"peer_mark_seq,omitempty"`
+	PeerMarkInc string      `json:"peer_mark_inc,omitempty"`
 	// Seq numbers the sender process's hellos; the receiver takes only a higher
 	// one than the last it took from that process.
 	Seq uint64 `json:"seq"`
@@ -54,6 +62,7 @@ type helloResp struct {
 	Inc    string               `json:"inc"`
 	DB     string               `json:"db"`
 	Gen    uint64               `json:"gen"`
+	Starts []procStart          `json:"starts,omitempty"`
 	Final  []assign             `json:"final"`
 	Synced map[string]time.Time `json:"synced"`
 }
@@ -125,7 +134,10 @@ type sieveResp struct {
 var errNeedHello = errors.New("peer needs a hello")
 
 // errRolledBack is the peer's 412 to a hello: the db_gen it carried is lower
-// than one the peer saw from the same state database, which was rolled back.
+// than one the peer saw from the same state database, or a start the hello lists
+// opened the database below a db_gen, or numbers Sieve marks from a base at or
+// below a mark number, that an earlier process of it sent, so the database was
+// rolled back.
 var errRolledBack = errors.New("peer: this side's state database was rolled back")
 
 // peerError is a link call that got no answer from the other replicator.
@@ -133,6 +145,10 @@ type peerError struct{ err error }
 
 func (e *peerError) Error() string { return "peer: " + e.err.Error() }
 func (e *peerError) Unwrap() error { return e.err }
+
+// linkWriteTimeout is the link server's write deadline for a reply: a peer's client
+// gives up on a call after as long.
+var linkWriteTimeout = time.Minute
 
 // probeTimeout bounds the link half of the probe. Tests shorten it.
 var probeTimeout = 5 * time.Second
@@ -206,7 +222,7 @@ func (f *linkFiles) load(force bool) error {
 }
 
 func (f *linkFiles) current() (*tls.Certificate, *x509.CertPool) {
-	f.load(false)
+	_ = f.load(false)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.cert, f.pool
@@ -244,7 +260,7 @@ func (f *linkFiles) clientConfig(host string) *tls.Config {
 		},
 		// Go's own check would use a pool fixed at start; VerifyConnection does it
 		// with the current one.
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: true, // #nosec G402 -- VerifyConnection checks the peer's chain against the current CA pool
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("tls: the peer sent no certificate")
@@ -289,7 +305,7 @@ func (p *peerClient) call(ctx context.Context, path string, in, out any) error {
 	if err != nil {
 		return &peerError{err}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
 	if err != nil {
 		return &peerError{err}
@@ -340,7 +356,7 @@ func (r *sieveResp) err(what string) error {
 	case r.ScriptGone != "":
 		return &scriptGoneError{script: r.ScriptGone, err: fmt.Errorf("%s on the peer: %s", what, r.Error)}
 	case r.ExitCode != 0:
-		return &ExitError{Command: what + " on the peer", Type: "exitCode", Code: r.ExitCode}
+		return &ExitError{Command: what + " on the peer", Type: typeExitCode, Code: r.ExitCode}
 	case r.Error != "":
 		return fmt.Errorf("%s on the peer: %s", what, r.Error)
 	}
@@ -362,17 +378,17 @@ func (r *Replicator) sieveErrResp(ctx context.Context, err error) sieveResp {
 			return sieveResp{Error: err.Error()}
 		}
 		return sieveResp{Unreachable: true, Error: err.Error()}
-	case errors.As(err, &ee) && ee.Type == "exitCode":
+	case errors.As(err, &ee) && ee.Type == typeExitCode:
 		return sieveResp{ExitCode: ee.Code, Error: err.Error()}
 	}
 	return sieveResp{Error: err.Error()}
 }
 
-func (r *Replicator) listen() (*http.Server, error) {
+func (r *Replicator) listen(ctx context.Context) (*http.Server, error) {
 	ln := r.testListener
 	if ln == nil {
 		var err error
-		if ln, err = net.Listen("tcp", r.cfg.Listen); err != nil {
+		if ln, err = (&net.ListenConfig{}).Listen(ctx, "tcp", r.cfg.Listen); err != nil {
 			return nil, fmt.Errorf("replicate.listen: %w", err)
 		}
 	}
@@ -384,9 +400,13 @@ func (r *Replicator) listen() (*http.Server, error) {
 	mux.HandleFunc("POST /v1/sieve/apply", r.handleSieveApply)
 	mux.HandleFunc("POST /v1/sieve/all", r.handleSieveAll)
 	srv := &http.Server{Handler: mux, TLSConfig: r.tf.serverConfig(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second,
-		ErrorLog: nil}
+		WriteTimeout: linkWriteTimeout, ErrorLog: nil}
+	wl, closing := cluster.WriteBoundListener(ln, func() time.Duration {
+		return max(srv.WriteTimeout, srv.IdleTimeout) + srv.ReadHeaderTimeout + time.Second
+	})
+	r.linkClosing = closing
 	go func() {
-		if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.ServeTLS(wl, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			r.log.Error("link listener failed", "err", err)
 		}
 	}()
@@ -404,7 +424,7 @@ func readJSON(w http.ResponseWriter, req *http.Request, v any) bool {
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 // waitHelloLocked waits, with mu held, for this side's own hello to finish.
@@ -427,10 +447,15 @@ func (r *Replicator) peerCurrentLocked(from, link string) bool {
 }
 
 // linkCurrent checks a Sieve call's link, after this side's own hello finished.
+// A call on the link shows that the other side took the answer to its hello, so
+// both ways passed.
 func (r *Replicator) linkCurrent(w http.ResponseWriter, link string) bool {
 	r.mu.Lock()
 	r.waitHelloLocked()
 	ok := r.linkUp && link != "" && link == r.linkID
+	if ok {
+		r.trimStartsLocked()
+	}
 	r.mu.Unlock()
 	if !ok {
 		http.Error(w, "hello first", http.StatusConflict)
@@ -467,15 +492,29 @@ func (r *Replicator) handleHello(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "hello from a replaced process", http.StatusConflict)
 		return
 	}
-	if seen, ok := r.peerGens[in.DB]; ok && in.Gen < seen {
-		msg := fmt.Sprintf("the sender's state database %s was rolled back: db_gen %d, and %d seen before", in.DB, in.Gen, seen)
+	if seen, ok := r.peerGens[in.DB]; ok && in.Gen < seen.Gen {
+		msg := fmt.Sprintf("the sender's state database %s was rolled back: db_gen %d, and %d seen before", in.DB, in.Gen, seen.Gen)
 		r.log.Warn("hello refused", "err", msg)
 		http.Error(w, msg, http.StatusPreconditionFailed)
 		return
 	}
-	if in.PeerDB != "" && in.PeerDB == r.dbID && in.PeerGen > r.st.gen.Load() {
-		why := fmt.Sprintf("the peer saw db_gen %d from this side's state database, which is at %d, so it was rolled back", in.PeerGen, r.st.gen.Load())
-		if !r.newDBIDLocked(why) {
+	if how := rolledBack(in.Starts, r.peerGens[in.DB], r.peerMarks[in.DB]); how != "" {
+		msg := fmt.Sprintf("the sender's state database %s was rolled back: %s", in.DB, how)
+		r.log.Warn("hello refused", "err", msg)
+		http.Error(w, msg, http.StatusPreconditionFailed)
+		return
+	}
+	why := ""
+	if in.PeerDB != "" && in.PeerDB == r.dbID {
+		if in.PeerGen > r.st.gen.Load() {
+			why = fmt.Sprintf("the peer saw db_gen %d from this side's state database, which is at %d, so it was rolled back", in.PeerGen, r.st.gen.Load())
+		} else if how := rolledBack(r.starts, peerGen{Gen: in.PeerGen, Inc: in.PeerGenInc}, peerMark{Seq: in.PeerMarkSeq, Inc: in.PeerMarkInc}); how != "" {
+			why = "the peer's records of this side's state database show it rolled back: " + how
+		}
+	}
+	if why != "" {
+		if ok, undo := r.newDBIDLocked(why); !ok {
+			undo()
 			http.Error(w, "the new state database ID was not saved", http.StatusInternalServerError)
 			return
 		}
@@ -489,14 +528,15 @@ func (r *Replicator) handleHello(w http.ResponseWriter, req *http.Request) {
 	r.acceptedInc, r.acceptedSeq = in.Inc, in.Seq
 	peerRestarted := r.lastSeen != "" && r.lastSeen != in.Inc
 	meRestarted := in.LastSeen != "" && in.LastSeen != r.inc
-	r.peerDB = in.DB
-	r.notePeerGenLocked(in.DB, in.Gen)
+	r.notePeerGenLocked(in.DB, in.Gen, in.Inc)
+	r.setPeerDBLocked(in.DB)
 	r.dropOutboxLocked()
 	r.keepStateMarksLocked(in.Removes)
 	done := append(r.outboxRemovesLocked(), in.Removes...)
 	for _, items := range [][]qItem{in.Queue, in.Copy} {
 		for i := range items {
 			items[i].SieveBy = r.keepMarksDoneLocked(items[i].SieveBy, done)
+			r.notePeerMarksLocked(items[i].SieveBy, in.Inc)
 		}
 	}
 	final := decide(r.cfg.ID, r.cfg.Peer.ID, r.local, r.copyOfPeer, in.Queue, in.Copy, peerRestarted, meRestarted)
@@ -504,7 +544,7 @@ func (r *Replicator) handleHello(w http.ResponseWriter, req *http.Request) {
 	r.mergeSyncedLocked(in.Synced)
 	r.upLocked(in.Inc, makeLinkID(in.Inc, in.Seq))
 	r.log.Info("hello from peer", "peer_restarted", peerRestarted, "this_side_restarted", meRestarted, "queue", len(r.local), "peer_queue", len(r.copyOfPeer))
-	writeJSON(w, helloResp{From: r.cfg.ID, Inc: r.inc, DB: r.dbID, Gen: r.st.gen.Load(), Final: final, Synced: cloneTimes(r.synced)})
+	writeJSON(w, helloResp{From: r.cfg.ID, Inc: r.inc, DB: r.dbID, Gen: r.st.gen.Load(), Starts: slices.Clone(r.starts), Final: final, Synced: cloneTimes(r.synced)})
 }
 
 // applyFinalLocked takes a hello's decision. An entry the decision gives to the
@@ -536,7 +576,7 @@ func (r *Replicator) applyFinalLocked(final []assign, since time.Time) {
 				r.dPeer[a.User] = true
 			}
 			for i := range r.outbox {
-				if r.outbox[i].kind == "clear" && r.outbox[i].user == a.User {
+				if r.outbox[i].kind == kindClear && r.outbox[i].user == a.User {
 					r.outbox[i].rerun = true
 				}
 			}
@@ -551,7 +591,7 @@ func (r *Replicator) applyFinalLocked(final []assign, since time.Time) {
 				e.acked = false
 				r.copyOfPeer[a.User] = &peerEntry{queued: a.Queued, priority: a.Priority, sieveBy: a.SieveBy}
 				r.dPeer[a.User] = true
-				r.enqueueLocked(intent{kind: "queue", user: a.User})
+				r.enqueueLocked(intent{kind: kindQueue, user: a.User})
 				continue
 			}
 			delete(r.local, a.User)
@@ -563,7 +603,7 @@ func (r *Replicator) applyFinalLocked(final []assign, since time.Time) {
 	for u, e := range r.local {
 		if !seen[u] {
 			e.acked = false
-			r.enqueueLocked(intent{kind: "queue", user: u})
+			r.enqueueLocked(intent{kind: kindQueue, user: u})
 		}
 	}
 	for u := range r.copyOfPeer {
@@ -598,6 +638,7 @@ func (r *Replicator) handleBatch(w http.ResponseWriter, req *http.Request) {
 	if !readJSON(w, req, &in) {
 		return
 	}
+	localOK := r.localDoveadmOK(req.Context())
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.waitHelloLocked()
@@ -605,14 +646,16 @@ func (r *Replicator) handleBatch(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "hello first", http.StatusConflict)
 		return
 	}
-	r.notePeerGenLocked(r.peerDB, in.Gen)
+	r.trimStartsLocked()
+	r.notePeerGenLocked(r.peerDB, in.Gen, r.peerInc)
 	now := time.Now()
 	out := batchResp{Results: make([]msgResult, len(in.Msgs))}
 	sieves := map[string]*SieveList{}
 	for i, m := range in.Msgs {
 		m.SieveBy = r.keepMarksLocked(m.SieveBy, false)
+		r.notePeerMarksLocked(m.SieveBy, r.peerInc)
 		switch m.Type {
-		case "queue":
+		case kindQueue:
 			if e := r.local[m.User]; e != nil {
 				keep := r.lowerID() == r.cfg.ID
 				if e.priority != m.Priority {
@@ -635,7 +678,7 @@ func (r *Replicator) handleBatch(w http.ResponseWriter, req *http.Request) {
 			}
 			r.copyOfPeer[m.User] = &peerEntry{queued: m.Queued, priority: m.Priority, sieveBy: m.SieveBy}
 			r.dPeer[m.User] = true
-		case "clear":
+		case kindClear:
 			if p, ok := r.copyOfPeer[m.User]; ok {
 				switch {
 				case !m.Rerun:
@@ -664,7 +707,7 @@ func (r *Replicator) handleBatch(w http.ResponseWriter, req *http.Request) {
 				r.synced[m.User] = m.Synced
 				r.dSynced[m.User] = true
 			}
-		case "sieve":
+		case kindSieve:
 			if m.Sieve != nil {
 				sieves[m.User] = m.Sieve
 			}
@@ -678,7 +721,7 @@ func (r *Replicator) handleBatch(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	out.DoveadmOK = r.localOK
+	out.DoveadmOK = localOK
 	signal(r.workSig)
 	writeJSON(w, out)
 }
@@ -688,6 +731,7 @@ func (r *Replicator) handleProbe(w http.ResponseWriter, req *http.Request) {
 	if !readJSON(w, req, &in) {
 		return
 	}
+	localOK := r.localDoveadmOK(req.Context())
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.waitHelloLocked()
@@ -695,12 +739,34 @@ func (r *Replicator) handleProbe(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "hello first", http.StatusConflict)
 		return
 	}
-	writeJSON(w, probeResp{DoveadmOK: r.localOK})
+	r.trimStartsLocked()
+	writeJSON(w, probeResp{DoveadmOK: localOK})
+}
+
+// localDoveadmOK is whether the local doveadm answers, for the other side: the
+// probe loop's last check, or a check made now before the loop's first one,
+// which waits for the first sweep at start. That check gives up after half of
+// probeTimeout, so a doveadm that hangs is reported down before the other side's
+// probe gives up on this side.
+func (r *Replicator) localDoveadmOK(ctx context.Context) bool {
+	r.mu.Lock()
+	ok, checked := r.localOK, r.localChecked
+	r.mu.Unlock()
+	if !checked {
+		pctx, cancel := context.WithTimeout(ctx, probeTimeout/2)
+		defer cancel()
+		ok = r.dv.Ping(pctx) == nil
+	}
+	return ok
 }
 
 func (r *Replicator) handleSieveList(w http.ResponseWriter, req *http.Request) {
 	var in sieveReq
 	if !readJSON(w, req, &in) || !r.linkCurrent(w, in.Link) {
+		return
+	}
+	if r.refuse(in.User, "peer") {
+		writeJSON(w, sieveResp{Error: (&refusedNameError{user: in.User}).Error()})
 		return
 	}
 	saved, err := r.st.sieve(in.User)
@@ -721,6 +787,10 @@ func (r *Replicator) handleSieveList(w http.ResponseWriter, req *http.Request) {
 func (r *Replicator) handleSieveApply(w http.ResponseWriter, req *http.Request) {
 	var in sieveReq
 	if !readJSON(w, req, &in) || !r.linkCurrent(w, in.Link) {
+		return
+	}
+	if r.refuse(in.User, "peer") {
+		writeJSON(w, sieveResp{Error: (&refusedNameError{user: in.User}).Error()})
 		return
 	}
 	if err := r.applySieve(req.Context(), in.User, in.Ops); err != nil {
@@ -777,9 +847,21 @@ func (r *Replicator) senderLoop(ctx context.Context) {
 func (r *Replicator) hello(ctx context.Context) {
 	r.mu.Lock()
 	r.helloSeq++
-	in := helloReq{From: r.cfg.ID, To: r.cfg.Peer.ID, Inc: r.inc, DB: r.dbID, Gen: r.st.gen.Load(), PeerDB: r.peerDB, PeerGen: r.peerGens[r.peerDB],
+	pg, pm := r.peerGens[r.peerDB], r.peerMarks[r.peerDB]
+	in := helloReq{From: r.cfg.ID, To: r.cfg.Peer.ID, Inc: r.inc, DB: r.dbID, Gen: r.st.gen.Load(), Starts: slices.Clone(r.starts),
+		PeerDB: r.peerDB, PeerGen: pg.Gen, PeerGenInc: pg.Inc, PeerMarkSeq: pm.Seq, PeerMarkInc: pm.Inc,
 		Seq: r.helloSeq, LastSeen: r.lastSeen, Queue: queueItems(r.local), Copy: copyItems(r.copyOfPeer), Synced: cloneTimes(r.synced),
 		Removes: r.outboxRemovesLocked()}
+	if r.peerDB != "" {
+		// The other side's marks of a database other than peer_db can be left here,
+		// and it would take them as its own when it answers with that database.
+		for _, items := range [][]qItem{in.Queue, in.Copy} {
+			for i := range items {
+				items[i].SieveBy = r.keepMarksDoneLocked(items[i].SieveBy, nil)
+			}
+		}
+		in.Removes = r.keepMarksDoneLocked(in.Removes, nil)
+	}
 	since := time.Now()
 	ch := make(chan struct{})
 	r.helloing = ch
@@ -795,7 +877,10 @@ func (r *Replicator) hello(ctx context.Context) {
 	}
 	if errors.Is(err, errRolledBack) {
 		r.m.helloFailures.Inc()
-		r.newDBIDLocked("the peer found this side's state database rolled back")
+		if ok, undo := r.newDBIDLocked("the peer found this side's state database rolled back"); !ok {
+			undo()
+			return
+		}
 		signal(r.outSig)
 		return
 	}
@@ -809,13 +894,28 @@ func (r *Replicator) hello(ctx context.Context) {
 		}
 		return
 	}
+	how := ""
+	if g, ok := r.peerGens[out.DB]; ok && out.Gen < g.Gen {
+		how = fmt.Sprintf("db_gen %d, and %d seen before", out.Gen, g.Gen)
+	} else {
+		how = rolledBack(out.Starts, r.peerGens[out.DB], r.peerMarks[out.DB])
+	}
+	if how != "" {
+		r.m.helloFailures.Inc()
+		r.log.Warn("the peer's state database was rolled back; saying hello again with that database", "db", out.DB, "how", how)
+		r.setPeerDBLocked(out.DB)
+		signal(r.outSig)
+		return
+	}
 	r.helloErr = ""
+	r.trimStartsLocked()
 	peerRestarted := r.lastSeen != "" && r.lastSeen != out.Inc
-	r.peerDB = out.DB
-	r.notePeerGenLocked(out.DB, out.Gen)
+	r.notePeerGenLocked(out.DB, out.Gen, out.Inc)
+	r.setPeerDBLocked(out.DB)
 	r.keepStateMarksLocked(nil)
 	for i := range out.Final {
 		out.Final[i].SieveBy = r.keepMarksLocked(out.Final[i].SieveBy, true)
+		r.notePeerMarksLocked(out.Final[i].SieveBy, out.Inc)
 	}
 	r.applyFinalLocked(out.Final, since)
 	r.mergeSyncedLocked(out.Synced)
@@ -855,17 +955,17 @@ func (r *Replicator) sendBatch(ctx context.Context) bool {
 	for _, it := range items {
 		var m linkMsg
 		switch it.kind {
-		case "queue":
+		case kindQueue:
 			e := r.local[it.user]
 			if e == nil || e.acked {
 				continue
 			}
 			e.sentAt = now
-			m = linkMsg{Type: "queue", User: it.user, Queued: e.queued, Priority: e.priority, SieveBy: e.sieveBy}
-		case "clear":
-			m = linkMsg{Type: "clear", User: it.user, Synced: it.synced, Rerun: it.rerun, Forget: it.forget, Queued: it.queued, SieveBy: it.sieveBy, Removes: it.removes}
-		case "sieve":
-			m = linkMsg{Type: "sieve", User: it.user, Sieve: it.sieve}
+			m = linkMsg{Type: kindQueue, User: it.user, Queued: e.queued, Priority: e.priority, SieveBy: e.sieveBy}
+		case kindClear:
+			m = linkMsg{Type: kindClear, User: it.user, Synced: it.synced, Rerun: it.rerun, Forget: it.forget, Queued: it.queued, SieveBy: it.sieveBy, Removes: it.removes}
+		case kindSieve:
+			m = linkMsg{Type: kindSieve, User: it.user, Sieve: it.sieve}
 		}
 		msgs = append(msgs, m)
 		sent = append(sent, it)
@@ -889,9 +989,9 @@ func (r *Replicator) sendBatch(ctx context.Context) bool {
 		// side's copy, and the marks it names leave what the hello brought back.
 		for _, it := range sent {
 			switch it.kind {
-			case "sieve":
+			case kindSieve:
 				r.enqueueLocked(it)
-			case "clear":
+			case kindClear:
 				if r.local[it.user] != nil {
 					it.rerun = true
 				}
@@ -908,7 +1008,7 @@ func (r *Replicator) sendBatch(ctx context.Context) bool {
 	}
 	for i, res := range out.Results {
 		m := msgs[i]
-		if m.Type != "queue" {
+		if m.Type != kindQueue {
 			continue
 		}
 		e := r.local[m.User]
@@ -917,10 +1017,11 @@ func (r *Replicator) sendBatch(ctx context.Context) bool {
 		}
 		if !e.queued.Equal(m.Queued) {
 			// The result is for an entry that is gone; tell the other side of this one.
-			r.enqueueLocked(intent{kind: "queue", user: m.User})
+			r.enqueueLocked(intent{kind: kindQueue, user: m.User})
 			continue
 		}
 		res.SieveBy = r.keepMarksLocked(res.SieveBy, false)
+		r.notePeerMarksLocked(res.SieveBy, r.peerInc)
 		if !res.Mine {
 			e.acked = true
 			if marks := unionMarks(e.sieveBy, res.SieveBy); !marksEqual(marks, e.sieveBy) {
@@ -940,7 +1041,7 @@ func (r *Replicator) sendBatch(ctx context.Context) bool {
 		r.dPeer[m.User] = true
 		if e.last.After(e.sentAt) {
 			// Events came after the message went out: tell the other side again.
-			r.enqueueLocked(intent{kind: "queue", user: m.User})
+			r.enqueueLocked(intent{kind: kindQueue, user: m.User})
 			continue
 		}
 		delete(r.local, m.User)
@@ -959,12 +1060,13 @@ func (r *Replicator) flushOutbox() {
 	r.sendBatch(ctx)
 }
 
-// probePeer is the link half of the probe.
-func (r *Replicator) probePeer(ctx context.Context) {
+// probePeer is the link half of the probe. It reports whether the other side
+// answered on the current link.
+func (r *Replicator) probePeer(ctx context.Context) bool {
 	r.mu.Lock()
 	if !r.linkUp {
 		r.mu.Unlock()
-		return
+		return false
 	}
 	in := probeReq{From: r.cfg.ID, Link: r.linkID}
 	r.mu.Unlock()
@@ -975,11 +1077,12 @@ func (r *Replicator) probePeer(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.linkID != in.Link {
-		return
+		return false
 	}
 	if err != nil {
 		r.linkDownLocked("probe", err)
-		return
+		return false
 	}
 	r.peerOK = out.DoveadmOK
+	return true
 }

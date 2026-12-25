@@ -2,7 +2,9 @@ package frontend
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +25,7 @@ import (
 	"dovproxy/internal/cache"
 	"dovproxy/internal/doveconf"
 	"dovproxy/internal/route"
+	"dovproxy/internal/userdb"
 )
 
 // cacheAuth is a fake auth server for the cache tests: PLAIN, LOGIN, XOAUTH2 and a
@@ -43,6 +46,26 @@ type cacheAuth struct {
 	// refuseBegin fails every request at AUTH, before any challenge, as Dovecot auth
 	// does without a client certificate it requires.
 	refuseBegin bool
+	// userdb holds the fields of each user's master REQUEST reply, tab-separated, and
+	// userdbName the name the reply gives where it is not the user's.
+	userdb     map[string]string
+	userdbName map[string]string
+	// onUserdb runs once, before the next REQUEST reply.
+	onUserdb func()
+	logins
+}
+
+func (a *cacheAuth) userdbFields(user string) (string, string) {
+	a.mu.Lock()
+	f := a.onUserdb
+	a.onUserdb = nil
+	a.mu.Unlock()
+	if f != nil {
+		f()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return cmp.Or(a.userdbName[user], user), a.userdb[user]
 }
 
 var (
@@ -89,11 +112,11 @@ func (a *cacheAuth) verdict(id, user, pass string) string {
 
 func serveCacheAuth(t *testing.T, a *cacheAuth) string {
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -101,17 +124,26 @@ func serveCacheAuth(t *testing.T, a *cacheAuth) string {
 				return
 			}
 			go func() {
-				defer c.Close()
-				io.WriteString(c, "VERSION\t1\t4\nMECH\tPLAIN\tplaintext\nMECH\tLOGIN\tplaintext\nMECH\tXOAUTH2\nMECH\tOAUTHBEARER\n"+
-					"MECH\tSCRAM-SHA-256\tmutual-auth\nSPID\t1\nCUID\t1\nCOOKIE\tx\nDONE\n")
+				defer func() { _ = c.Close() }()
+				if _, err := io.WriteString(c, "VERSION\t1\t4\nMECH\tPLAIN\tplaintext\nMECH\tLOGIN\tplaintext\nMECH\tXOAUTH2\nMECH\tOAUTHBEARER\n"+
+					"MECH\tSCRAM-SHA-256\tmutual-auth\nSPID\t1\nCUID\t1\nCOOKIE\t"+loginCookie+"\nDONE\n"); err != nil {
+					return
+				}
 				r := bufio.NewReader(c)
 				state := map[string][]string{}
+				var cpid string
 				for {
 					l, err := r.ReadString('\n')
 					if err != nil {
 						return
 					}
 					f := strings.Split(strings.TrimSuffix(l, "\n"), "\t")
+					if f[0] == "CPID" && len(f) > 1 {
+						cpid = f[1]
+					}
+					if len(f) < 2 {
+						continue
+					}
 					id := f[1]
 					switch f[0] {
 					case "AUTH":
@@ -121,7 +153,9 @@ func serveCacheAuth(t *testing.T, a *cacheAuth) string {
 						refuse := a.refuseBegin
 						a.mu.Unlock()
 						if refuse {
-							io.WriteString(c, "FAIL\t"+id+"\treason=Client didn't present valid SSL certificate\n")
+							if _, err := io.WriteString(c, "FAIL\t"+id+"\treason=Client didn't present valid SSL certificate\n"); err != nil {
+								return
+							}
 							continue
 						}
 						mech := f[2]
@@ -163,15 +197,16 @@ func serveCacheAuth(t *testing.T, a *cacheAuth) string {
 						}
 						out = a.verdict(id, p[1], p[2])
 					case "LOGIN":
-						if len(steps) == 0 || len(steps) == 1 && steps[0] == "" {
+						switch {
+						case len(steps) == 0 || len(steps) == 1 && steps[0] == "":
 							state[id] = []string{mech}
 							out = "CONT\t" + id + "\t" + loginUserPrompt + "\n"
-						} else if len(steps) == 1 && strings.Contains(dec(steps[0]), " ") {
+						case len(steps) == 1 && strings.Contains(dec(steps[0]), " "):
 							// auth_username_chars has no space: LOGIN fails at the name.
 							out = "FAIL\t" + id + "\tuser=" + dec(steps[0]) + "\n"
-						} else if len(steps) == 1 {
+						case len(steps) == 1:
 							out = "CONT\t" + id + "\t" + loginPassPrompt + "\n"
-						} else {
+						default:
 							out = a.verdict(id, dec(steps[0]), dec(steps[1]))
 						}
 					case "XOAUTH2":
@@ -193,7 +228,13 @@ func serveCacheAuth(t *testing.T, a *cacheAuth) string {
 							out = a.verdict(id, "alice@example.com", "lab-alice-pass")
 						}
 					}
-					io.WriteString(c, out)
+					if rest, ok := strings.CutPrefix(out, "OK\t"+id+"\tuser="); ok {
+						u, _, _ := strings.Cut(strings.TrimSuffix(rest, "\n"), "\t")
+						a.add(cpid, id, u)
+					}
+					if _, err := io.WriteString(c, out); err != nil {
+						return
+					}
 				}
 			}()
 		}
@@ -216,8 +257,10 @@ type imapFake struct {
 	refuseLogin atomic.Bool
 	slowLogin   atomic.Int64
 	slowDone    atomic.Int64
-	// onLogin runs before the reply to the master login.
-	onLogin atomic.Value
+	// onLogin runs before the reply to the master login; redirect, when set, is the
+	// imap URL its REFERRAL names.
+	onLogin  atomic.Value
+	redirect atomic.Value
 }
 
 func (f *imapFake) all() []string {
@@ -245,16 +288,20 @@ func (f *imapFake) has(n int, s string) int {
 }
 
 func startIMAPFake(t *testing.T) (*imapFake, int) {
+	return startIMAPFakeOn(t, "127.0.0.1:0")
+}
+
+func startIMAPFakeOn(t *testing.T, addr string) (*imapFake, int) {
 	f := &imapFake{}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ln.Close()
+		_ = ln.Close()
 		f.mu.Lock()
 		for _, c := range f.open {
-			c.Close()
+			_ = c.Close()
 		}
 		f.mu.Unlock()
 	})
@@ -277,13 +324,18 @@ func startIMAPFake(t *testing.T) (*imapFake, int) {
 
 func (f *imapFake) serve(c net.Conn, n int) {
 	defer func() {
-		c.Close()
+		_ = c.Close()
 		f.mu.Lock()
 		f.ended++
 		f.mu.Unlock()
 	}()
 	r := bufio.NewReader(c)
-	send := func(s string) { io.WriteString(c, s+"\r\n") }
+	raw := func(s string) {
+		if _, err := io.WriteString(c, s); err != nil {
+			_ = c.Close()
+		}
+	}
+	send := func(s string) { raw(s + "\r\n") }
 	send("* OK [CAPABILITY IMAP4rev1 SASL-IR ID ENABLE IDLE] ready")
 	enabled := map[string]bool{}
 	idleTag := ""
@@ -325,6 +377,10 @@ func (f *imapFake) serve(c net.Conn, n int) {
 				h()
 			}
 			time.Sleep(time.Duration(f.slowLogin.Load()))
+			if u, _ := f.redirect.Load().(string); u != "" {
+				send(tag + " NO [REFERRAL " + u + "] Go there")
+				continue
+			}
 			if f.refuseLogin.Load() {
 				send(tag + " NO [AUTHENTICATIONFAILED] Authentication failed.")
 				continue
@@ -379,7 +435,9 @@ func (f *imapFake) serve(c net.Conn, n int) {
 				if !plus {
 					send("+ OK")
 				}
-				io.CopyN(io.Discard, r, int64(size))
+				if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+					return
+				}
 				rest, _ := r.ReadString('\n')
 				args = strings.TrimRight(rest, "\r\n")
 				extra = args != ""
@@ -401,7 +459,7 @@ func (f *imapFake) serve(c net.Conn, n int) {
 		case "STUCK":
 		case "FETCHLIT":
 			lit := tag + " OK fake\r\n"
-			io.WriteString(c, "* 1 FETCH (BODY[] {"+strconv.Itoa(len(lit))+"}\r\n"+lit+")\r\n")
+			raw("* 1 FETCH (BODY[] {" + strconv.Itoa(len(lit)) + "}\r\n" + lit + ")\r\n")
 			send(tag + " OK Fetch completed.")
 		case "APPEND":
 			if strings.HasSuffix(args, "{999}") {
@@ -413,8 +471,12 @@ func (f *imapFake) serve(c net.Conn, n int) {
 			if !strings.HasSuffix(args, "+}") {
 				send("+ OK")
 			}
-			io.CopyN(io.Discard, r, int64(size))
-			r.ReadString('\n')
+			if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+				return
+			}
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
 			if strings.HasPrefix(args, "NOSUCH ") {
 				// A missing mailbox: Dovecot eats a non-synchronizing literal and says NO.
 				send(tag + " NO [TRYCREATE] Mailbox doesn't exist: NOSUCH")
@@ -430,7 +492,9 @@ func (f *imapFake) serve(c net.Conn, n int) {
 				if !strings.HasSuffix(args, "+}") {
 					send("+ OK")
 				}
-				io.CopyN(io.Discard, r, int64(size))
+				if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+					return
+				}
 				rest, _ = r.ReadString('\n')
 			}
 			if strings.Contains(rest, "BADARG") {
@@ -450,11 +514,11 @@ func (f *imapFake) serve(c net.Conn, n int) {
 			send("* BYE going away")
 			send(tag + " OK done")
 		case "PARTIAL":
-			io.WriteString(c, tag+" OK done\r\n* BY")
+			raw(tag + " OK done\r\n* BY")
 		case "SPLIT":
-			io.WriteString(c, tag+" OK done\r\n* 3 EXI")
+			raw(tag + " OK done\r\n* 3 EXI")
 			time.Sleep(300 * time.Millisecond)
-			io.WriteString(c, "STS\r\n")
+			raw("STS\r\n")
 		case "LOGOUT":
 			send("* BYE Logging out")
 			send(tag + " OK Logout completed.")
@@ -507,6 +571,8 @@ type cacheEnv struct {
 	ac       *cache.AuthCache
 	stats    *cache.Stats
 	router   *route.Static
+	// master records the REQUESTs the master socket got.
+	master *recorder
 }
 
 var cacheUsers = map[string]string{"alice@example.com": "b1", "bob@example.com": "b1", "nocache@example.com": "b1"}
@@ -524,9 +590,12 @@ func newCacheEnvOpts(t *testing.T, authTTL time.Duration, pcfg cache.PoolConfig,
 	e.ac = cache.NewAuthCache(authTTL)
 	e.pool = cache.NewPool(pcfg, slog.New(slog.NewTextHandler(io.Discard, nil)), e.stats)
 	authPath := serveCacheAuth(t, e.auth)
+	masterPath, masterRec := fakeMaster(t, &e.auth.logins, "1", e.auth.userdbFields)
+	e.master = masterRec
 	e.h = newHarness(t, "imap", cacheUsers, append([]func(*Deps, *Config){func(d *Deps, c *Config) {
 		c.BackendPorts["imap"] = port
 		d.Auth = &authclient.Client{Path: authPath, Timeout: 5 * time.Second}
+		d.Master = &userdb.Client{Path: masterPath, Timeout: 5 * time.Second}
 		d.CacheSources = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
 		for _, src := range moreSources {
 			d.CacheSources = append(d.CacheSources, netip.MustParsePrefix(src))
@@ -582,7 +651,7 @@ func TestAuthCacheSkipsAuthForCacheSources(t *testing.T) {
 	for range 3 {
 		c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 		c.cmd("2 NOOP", "2")
-		c.c.Close()
+		testClose(t, c.c)
 	}
 	if n := e.auth.count(); n != 1 {
 		t.Fatalf("auth saw %d requests for three logins with one credential, want 1", n)
@@ -599,7 +668,7 @@ func TestAuthCacheSkipsAuthForCacheSources(t *testing.T) {
 	// source with the same credential gets its own entry.
 	before := e.auth.count()
 	for range 2 {
-		e.login(t, "127.0.0.2", "alice@example.com", "lab-alice-pass").c.Close()
+		testClose(t, e.login(t, "127.0.0.2", "alice@example.com", "lab-alice-pass").c)
 	}
 	if n := e.auth.count() - before; n != 1 {
 		t.Fatalf("a second cache source made %d auth requests for two logins, want 1", n)
@@ -607,7 +676,7 @@ func TestAuthCacheSkipsAuthForCacheSources(t *testing.T) {
 	// A client outside cache.sources goes to auth every time.
 	before = e.auth.count()
 	for range 2 {
-		e.login(t, "127.0.0.3", "alice@example.com", "lab-alice-pass").c.Close()
+		testClose(t, e.login(t, "127.0.0.3", "alice@example.com", "lab-alice-pass").c)
 	}
 	if n := e.auth.count() - before; n != 2 {
 		t.Fatalf("a source outside cache.sources made %d auth requests for two logins, want 2", n)
@@ -620,7 +689,7 @@ func TestAuthCacheMechanisms(t *testing.T) {
 		c := e.h.dialFrom("127.0.0.1")
 		c.line()
 		steps(c)
-		c.c.Close()
+		testClose(t, c.c)
 	}
 	plainIR := func(c *client) {
 		c.send("a AUTHENTICATE PLAIN " + b64("\x00alice@example.com\x00lab-alice-pass") + "\r\n")
@@ -703,7 +772,7 @@ func TestAuthCacheMechanisms(t *testing.T) {
 func TestAuthCacheAuthGoesFirst(t *testing.T) {
 	e := newCacheEnv(t, time.Minute, cache.PoolConfig{})
 	// Fill the cache for PLAIN.
-	e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c.Close()
+	testClose(t, e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c)
 	t.Run("LOGIN name refused at step one", func(t *testing.T) {
 		c := e.h.dialFrom("127.0.0.1")
 		c.line()
@@ -732,7 +801,7 @@ func TestAuthCacheAuthGoesFirst(t *testing.T) {
 			if l := c.line(); !strings.HasPrefix(l, "a NO ") {
 				t.Errorf("%s refused by auth at AUTH: %q, want NO with no challenge", mech, l)
 			}
-			c.c.Close()
+			testClose(t, c.c)
 		}
 	})
 	t.Run("a hit cancels the request auth started", func(t *testing.T) {
@@ -756,19 +825,19 @@ func TestAuthCacheAuthGoesFirst(t *testing.T) {
 
 func TestAuthCacheTTLAndOff(t *testing.T) {
 	e := newCacheEnv(t, 300*time.Millisecond, cache.PoolConfig{})
-	e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c.Close()
-	e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c.Close()
+	testClose(t, e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c)
+	testClose(t, e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c)
 	if n := e.auth.count(); n != 1 {
 		t.Fatalf("%d auth requests inside the TTL, want 1", n)
 	}
 	time.Sleep(350 * time.Millisecond)
-	e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c.Close()
+	testClose(t, e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c)
 	if n := e.auth.count(); n != 2 {
 		t.Fatalf("%d auth requests after the TTL, want 2", n)
 	}
 	e.ac.SetTTL(0)
-	e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c.Close()
-	e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c.Close()
+	testClose(t, e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c)
+	testClose(t, e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass").c)
 	if n := e.auth.count(); n != 4 {
 		t.Fatalf("auth.ttl 0: %d auth requests in all, want 4", n)
 	}
@@ -820,7 +889,7 @@ func (e *cacheEnv) parkOne(t *testing.T) {
 	if len(got) != 2 || got[0] != "* BYE Logging out" || !timedRx("4 OK Logout completed").MatchString(got[1]) {
 		t.Fatalf("LOGOUT: %q", got)
 	}
-	if _, err := c.tryLine(time.Second); err != io.EOF {
+	if _, err := c.tryLine(time.Second); !errors.Is(err, io.EOF) {
 		t.Fatalf("client not closed after LOGOUT: %v", err)
 	}
 	waitUntil(t, func() bool { return e.pool.Len() == 1 })
@@ -909,8 +978,12 @@ func TestSessionCacheNeverParks(t *testing.T) {
 	}{
 		{"COMPRESS", func(c *client) { c.cmd("2 COMPRESS DEFLATE", "2"); c.cmd("3 LOGOUT", "3") }},
 		{"NOTIFY", func(c *client) { c.cmd("2 NOTIFY SET (selected MessageNew)", "2"); c.cmd("3 LOGOUT", "3") }},
-		{"client leaves without LOGOUT", func(c *client) { c.cmd("2 NOOP", "2"); c.c.Close() }},
-		{"client leaves while a command runs", func(c *client) { c.send("2 STUCK\r\n3 LOGOUT\r\n"); time.Sleep(100 * time.Millisecond); c.c.Close() }},
+		{"client leaves without LOGOUT", func(c *client) { c.cmd("2 NOOP", "2"); testClose(c.t, c.c) }},
+		{"client leaves while a command runs", func(c *client) {
+			c.send("2 STUCK\r\n3 LOGOUT\r\n")
+			time.Sleep(100 * time.Millisecond)
+			testClose(c.t, c.c)
+		}},
 		{"implicit CONDSTORE", func(c *client) { c.cmd("2 SELECT INBOX (CONDSTORE)", "2"); c.cmd("3 LOGOUT", "3") }},
 		{"a line that is no command", func(c *client) { c.send("+x NOOP\r\n"); c.cmd("3 LOGOUT", "3") }},
 		{"literal the backend refused", func(c *client) { c.cmd("2 APPEND INBOX {999}", "2"); c.cmd("3 LOGOUT", "3") }},
@@ -949,7 +1022,7 @@ func TestSessionCacheFieldTurnsItOff(t *testing.T) {
 		e.auth.mu.Unlock()
 		e.ac.SetTTL(0)
 		e.ac.SetTTL(time.Minute)
-		c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
+		c = e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 		c.cmd("2 LOGOUT", "2")
 		time.Sleep(50 * time.Millisecond)
 		if e.pool.Len() != 0 {
@@ -1118,18 +1191,23 @@ func TestHeldReplyMustMatch(t *testing.T) {
 	e.parkOne(t)
 	// A second connection, newest, with another login reply and no ENABLE.
 	e.be.capExtra.Store(" XNEW")
-	nc, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(e.port))
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.1:"+strconv.Itoa(e.port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := bufio.NewReader(nc)
-	r.ReadString('\n')
-	io.WriteString(nc, "x AUTHENTICATE PLAIN\r\n")
+	if _, err := r.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(nc, "x AUTHENTICATE PLAIN\r\n"); err != nil {
+		t.Fatal(err)
+	}
 	reply, _ := r.ReadString('\n')
 	reply = strings.TrimPrefix(strings.TrimRight(reply, "\r\n"), "x ")
 	b, ep, _ := e.router.RouteEpoch("alice@example.com")
 	pc := e.pool.Reserve("direct", "alice@example.com", "", b.ID, ep)
 	pc.Attach(reply, e.last().loginSource(), nc, r)
+	pc.Address = b.Address
 	if !e.pool.Park(pc, false) {
 		t.Fatal("park failed")
 	}
@@ -1231,7 +1309,7 @@ func TestBackendRefusalDropsParked(t *testing.T) {
 // stuck, the client waits about one timeout and the untried ones are closed too.
 func TestCheckoutBudget(t *testing.T) {
 	e := newCacheEnv(t, time.Minute, poolCfg)
-	var cs []*client
+	cs := make([]*client, 0, 3)
 	for range 3 {
 		c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 		c.cmd("2 ENABLE QRESYNC", "2")
@@ -1256,9 +1334,12 @@ func TestCheckoutBudget(t *testing.T) {
 }
 
 // cpuTime is the process's user and system time.
-func cpuTime() time.Duration {
+func cpuTime(t *testing.T) time.Duration {
+	t.Helper()
 	var ru syscall.Rusage
-	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		t.Fatal(err)
+	}
 	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 }
 
@@ -1273,9 +1354,9 @@ func TestHeldLogoutDoesNotSpin(t *testing.T) {
 	}
 	c.send("3 LOGOUT\r\n")
 	time.Sleep(100 * time.Millisecond)
-	cpu0, wall0 := cpuTime(), time.Now()
+	cpu0, wall0 := cpuTime(t), time.Now()
 	time.Sleep(500 * time.Millisecond)
-	if used, wall := cpuTime()-cpu0, time.Since(wall0); used > wall/2 {
+	if used, wall := cpuTime(t)-cpu0, time.Since(wall0); used > wall/2 {
 		t.Fatalf("the session used %v of CPU in %v while it waited", used, wall)
 	}
 }
@@ -1303,7 +1384,7 @@ func TestSessionCacheKeepOut(t *testing.T) {
 			e := newCacheEnv(t, time.Minute, poolCfg)
 			c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 			tc.run(c)
-			c.c.Close()
+			testClose(t, c.c)
 			waitUntil(t, e.be.allEnded)
 			if e.pool.Len() != 0 || e.stats.Snapshot().Parks != 0 {
 				t.Fatal("parked")
@@ -1360,9 +1441,11 @@ func TestLiteralOnlyWhereDovecotReadsOne(t *testing.T) {
 			e := newCacheEnv(t, time.Minute, poolCfg)
 			c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 			c.send(tc.send)
-			c.tryLine(time.Second)
+			if _, err := c.tryLine(time.Second); err != nil {
+				t.Fatal(err)
+			}
 			time.Sleep(200 * time.Millisecond)
-			c.c.Close()
+			testClose(t, c.c)
 			if tc.parks {
 				waitUntil(t, func() bool { return e.pool.Len() == 1 })
 				return
@@ -1533,7 +1616,7 @@ func TestOutSetEmptiesOnEveryPath(t *testing.T) {
 		{"client gone", func(t *testing.T, e *cacheEnv) {
 			c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 			c.cmd("2 NOOP", "2")
-			c.c.Close()
+			testClose(t, c.c)
 			waitUntil(t, e.be.allEnded)
 		}},
 		{"unparkable", func(t *testing.T, e *cacheEnv) {
@@ -1555,7 +1638,7 @@ func TestOutSetEmptiesOnEveryPath(t *testing.T) {
 			e.be.stallDone.Store(true)
 			c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 			c.cmd("2 ENABLE QRESYNC", "2")
-			c.c.Close()
+			testClose(t, c.c)
 			waitUntil(t, func() bool { return e.stats.Snapshot().Kills[cache.KillCheckout] == 1 })
 			waitUntil(t, e.be.allEnded)
 		}},
@@ -1579,7 +1662,7 @@ func TestOutSetEmptiesOnEveryPath(t *testing.T) {
 			waitUntil(t, func() bool { return e.be.has(1, "DONE") == 1 })
 			e.router.Set(cacheUsers, []route.Backend{{ID: "b1", Address: "127.0.0.1"}})
 			c.until("2 ")
-			c.c.Close()
+			testClose(t, c.c)
 			waitUntil(t, e.be.allEnded)
 		}},
 		{"client gone before the ENABLE reply", func(t *testing.T, e *cacheEnv) {
@@ -1588,8 +1671,10 @@ func TestOutSetEmptiesOnEveryPath(t *testing.T) {
 			c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 			c.send("2 ENABLE QRESYNC\r\n")
 			time.Sleep(50 * time.Millisecond)
-			c.c.(*net.TCPConn).SetLinger(0)
-			c.c.Close()
+			if err := c.c.(*net.TCPConn).SetLinger(0); err != nil {
+				t.Fatal(err)
+			}
+			testClose(t, c.c)
 			waitUntil(t, e.be.allEnded)
 		}},
 		{"drain during the backend login of a miss", func(t *testing.T, e *cacheEnv) {
@@ -1624,7 +1709,7 @@ func TestOutSetEmptiesOnEveryPath(t *testing.T) {
 	}
 }
 
-// P6F2-2: a held login whose fresh dial gets another login reply drops the user's
+// A held login whose fresh dial gets another login reply drops the user's
 // parked connections, so the next login gets the new reply.
 func TestHeldReplyMismatchDropsUser(t *testing.T) {
 	e := newCacheEnv(t, time.Minute, poolCfg)
@@ -1650,7 +1735,7 @@ func TestHeldReplyMismatchDropsUser(t *testing.T) {
 	}
 }
 
-// P6F2-1: a parked connection serves only logins from the client address, local
+// A parked connection serves only logins from the client address, local
 // address and port, local name and transport that its backend login sent.
 func TestSessionCacheKeysBySource(t *testing.T) {
 	t.Run("another client address dials its own", func(t *testing.T) {
@@ -1723,7 +1808,7 @@ func TestHeldLogoutGoesToBackendWhenUnparkable(t *testing.T) {
 			t.Fatalf("NOOP after the LOGOUT: %q", got)
 		}
 		c.cmd("e LOGOUT", "e")
-		if _, err := c.tryLine(time.Second); err != io.EOF {
+		if _, err := c.tryLine(time.Second); !errors.Is(err, io.EOF) {
 			t.Fatalf("client not closed after LOGOUT: %v", err)
 		}
 		if e.pool.Len() != 0 {
@@ -1758,7 +1843,7 @@ func TestHeldLogoutGoesToBackendWhenUnparkable(t *testing.T) {
 		e := newCacheEnv(t, time.Minute, poolCfg)
 		c := e.login(t, "127.0.0.1", "alice@example.com", "lab-alice-pass")
 		c.send("a STUCK\r\nc LOGOUT\r\n" + strings.Repeat("d NOOP\r\n", 150))
-		c.c.Close()
+		testClose(t, c.c)
 		waitUntil(t, func() bool { return e.be.allEnded() && e.pool.Out() == 0 })
 	})
 }
@@ -1819,16 +1904,34 @@ func TestSessionCacheKeysByClientID(t *testing.T) {
 	c.cmd("3 LOGOUT", "3")
 	waitUntil(t, func() bool { return e.pool.Len() == 1 })
 	for i, id := range []string{`"name" "b"`, ""} {
-		c := login(id)
+		c = login(id)
 		c.cmd("2 ENABLE QRESYNC", "2")
 		if e.be.has(1, "DONE") != 0 || e.be.nconns() != 2+i {
 			t.Fatalf("a login with ID (%s) ran on the connection parked with name a: %q", id, e.be.all())
 		}
-		c.c.Close()
+		testClose(t, c.c)
 	}
 	c = login(`"name" "a"`)
 	c.cmd("2 ENABLE QRESYNC", "2")
 	if e.be.has(1, "DONE") != 1 {
 		t.Fatal("a login with the same ID did not take the parked connection")
+	}
+}
+
+// A held login for a client that sent CAPABILITY before login gets the parked reply's
+// capabilities untagged and the OK without them, as a Dovecot backend answers such a
+// client's login through imap-login.
+func TestHeldReplyAfterCapability(t *testing.T) {
+	e := newCacheEnv(t, time.Minute, poolCfg)
+	e.parkOne(t)
+	c := e.h.dialFrom("127.0.0.1")
+	c.line()
+	c.cmd("0 CAPABILITY", "0")
+	got := c.cmd("1 LOGIN alice@example.com lab-alice-pass", "1")
+	if len(got) != 2 || !strings.HasPrefix(got[0], "* CAPABILITY IMAP4rev1 ") || got[1] != "1 OK Logged in" {
+		t.Fatalf("held login after CAPABILITY: %q", got)
+	}
+	if e.be.nconns() != 1 {
+		t.Errorf("%d backend connections, want the parked one", e.be.nconns())
 	}
 }

@@ -57,9 +57,11 @@ func TestContextReadBack(t *testing.T) {
 	if err != nil || len(slots) != 1 || len(slots[0].Certs) != 1 {
 		t.Fatalf("slots %+v %v", slots, err)
 	}
-	if k, err := x509.ParsePKCS8PrivateKey(slots[0].Key); err != nil {
+	k, err := x509.ParsePKCS8PrivateKey(slots[0].Key)
+	if err != nil {
 		t.Fatal(err)
-	} else if _, ok := k.(*ecdsa.PrivateKey); !ok {
+	}
+	if _, ok := k.(*ecdsa.PrivateKey); !ok {
 		t.Fatalf("key %T", k)
 	}
 	p, err := ParamsFor(c, c)
@@ -96,10 +98,10 @@ func TestContextReadBack(t *testing.T) {
 // those after rounds 7 and 8.
 func TestReloadsKeepMemoryFlat(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "memround")
-	if out, err := exec.Command("go", "build", "-o", bin, "./testdata/memround").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./testdata/memround").CombinedOutput(); err != nil { // #nosec G204 -- builds the test's own program with go build
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
-	out, err := exec.Command(bin, "8", "20", "1000").Output()
+	out, err := exec.CommandContext(t.Context(), bin, "8", "20", "1000").Output() // #nosec G204 -- runs the program this test just built
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
@@ -107,8 +109,9 @@ func TestReloadsKeepMemoryFlat(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	var kib []int
-	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	kib := make([]int, 0, len(lines))
+	for _, l := range lines {
 		f := strings.Fields(l)
 		if len(f) != 2 {
 			t.Fatalf("memround printed %q", l)

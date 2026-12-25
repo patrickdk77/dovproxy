@@ -65,6 +65,11 @@ type Proxy struct {
 	ConfigLoadSeconds prometheus.Histogram
 	ListenerBinds     *prometheus.CounterVec
 	DrainOpen         prometheus.Gauge
+
+	SubmissionLogins   *prometheus.CounterVec
+	SubmissionMessages *prometheus.CounterVec
+
+	LMTP lmtpMetrics
 }
 
 func counter(name, help string, labels ...string) *prometheus.CounterVec {
@@ -111,14 +116,15 @@ func New() *Proxy {
 		TLSHandshakes:   counter("tls_handshakes_total", "Client TLS handshakes that finished, by protocol and mode: implicit or starttls.", "protocol", "mode"),
 		ProxyHeaders:    counter("proxy_headers_total", "PROXY headers on haproxy listeners, by protocol and result: accepted or refused.", "protocol", "result"),
 		NologinRefusals: counter("nologin_refusals_total", "Logins auth accepted with nologin, which the client got refused, by protocol.", "protocol"),
-		TempFailures: counter("temp_failures_total", "Temporary failures sent to clients, by protocol and reason: auth or backend.",
+		TempFailures: counter("temp_failures_total", "Temporary failures sent to clients, by protocol and reason: auth, backend, or relay for a submission relay that failed.",
 			"protocol", "reason"),
 
 		Parked: gauge("session_cache_parked", "Backend connections parked in the session cache now, by backend.", "backend"),
 		Parks: counter("session_cache_parks_total", "Ends of cache-source IMAP sessions, by backend and result: parked, or why the connection did not park: "+
 			"compress_notify, raw_cr, timeout (UNSELECT or IDLE got no answer within probe.timeout), reset_failed (UNSELECT or IDLE failed another way), passdb or other.",
 			"backend", "result"),
-		Checkouts: counter("session_cache_checkouts_total", "Session cache lookups at login, by backend and result: hit, or why it missed.",
+		Checkouts: counter("session_cache_checkouts_total", "Session cache lookups at login, by backend and result: hit, or why it missed: none (no parked connection served the login), enable (the ENABLE set differed), "+
+			"epoch (the epoch changed) or address (the backend kept its ID and moved to a new address).",
 			"backend", "result"),
 		Kills: counter("session_cache_kills_total", "Parked backend connections closed, by backend and reason.", "backend", "reason"),
 		ProbeSeconds: histogram("session_cache_probe_duration_seconds", "Round trip of the session cache's DONE probes, by backend and probe: periodic or checkout.",
@@ -151,6 +157,10 @@ func New() *Proxy {
 		ListenerBinds: counter("listener_binds_total", "Client listener binds, at start and after, by result: ok or failed.", "result"),
 		DrainOpen: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "drain_open_sessions",
 			Help: "Logged-in client sessions still open in a drain, during the grace period and after the BYE wait; 0 when the proxy is not draining."}),
+		SubmissionLogins: counter("submission_logins_total", "Submission logins auth accepted, by submission.mode and result: ok, or backend_failed or relay_failed when "+
+			"the backend login or the relay connection failed.", "mode", "result"),
+		SubmissionMessages: counter("submission_messages_total", "Messages dovproxy relayed in dovecot and own mode, by result: accepted or rejected by the relay, "+
+			"too_large for max_mail_size, or relay_failed when the relay connection failed.", "result"),
 	}
 	build := prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "build_info", Help: "Always 1, with the dovproxy version and Go version."},
 		[]string{"version", "goversion"})
@@ -161,7 +171,8 @@ func New() *Proxy {
 		m.NologinRefusals, m.TempFailures, m.Parked, m.Parks, m.Checkouts, m.Kills, m.ProbeSeconds, m.ParkedSeconds,
 		m.AuthCacheHits, m.AuthCacheMisses, m.AuthCacheExpiries, m.AuthCacheDrops, m.BackendConns, m.BackendDialSeconds,
 		m.BackendLoginSeconds, m.BackendLoginFailures, m.BackendReachable, m.BackendProbeSeconds, m.BackendProbes,
-		m.ConfigLoads, m.DoveconfRuns, m.ConfigLoadSeconds, m.ListenerBinds, m.DrainOpen)
+		m.ConfigLoads, m.DoveconfRuns, m.ConfigLoadSeconds, m.ListenerBinds, m.DrainOpen, m.SubmissionLogins, m.SubmissionMessages)
+	m.registerLMTP()
 	return m
 }
 

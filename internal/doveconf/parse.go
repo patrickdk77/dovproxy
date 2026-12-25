@@ -80,19 +80,33 @@ func (e *HeredocAmbiguity) Error() string {
 	return fmt.Sprintf("line %d: cannot tell whether %s = <<%s starts a heredoc", e.Line+1, e.Key, e.Marker)
 }
 
-func Parse(data []byte) (*Block, error) { return parseDecided(data, nil) }
+func Parse(data []byte) (*Block, error) { return parseDecided(data, nil, false) }
 
 // parseDecided parses doveconf output. decided settles each HeredocAmbiguity by its line:
-// true for a heredoc.
-func parseDecided(data []byte, decided map[int]bool) (*Block, error) {
+// true for a heredoc. Outside a heredoc and a quoted value, doveconf prints an empty
+// line only after a list whose last element ends in a newline, so a line with nothing on
+// it right after an unquoted setting on one line is that setting's final newline. strict
+// refuses any other line that is empty or holds only blanks.
+func parseDecided(data []byte, decided map[int]bool, strict bool) (*Block, error) {
 	root := &Block{}
 	stack := []*Block{root}
 	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 	if len(data) == 0 {
 		lines = nil
 	}
+	var last *KV
 	for n := 0; n < len(lines); n++ {
 		line := strings.TrimLeft(lines[n], " \t")
+		prev := last
+		last = nil
+		if lines[n] == "" && prev != nil {
+			prev.Value += "\n"
+			prev.Raw += "\n"
+			continue
+		}
+		if line == "" && strict {
+			return nil, fmt.Errorf("line %d: an empty line", n+1)
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -166,6 +180,9 @@ func parseDecided(data []byte, decided map[int]bool) (*Block, error) {
 				}
 			}
 			cur.Settings = append(cur.Settings, KV{Key: key, Value: val, Raw: raw, Heredoc: heredoc})
+			if !heredoc && !strings.HasPrefix(raw, `"`) {
+				last = &cur.Settings[len(cur.Settings)-1]
+			}
 			continue
 		}
 		if strings.HasSuffix(line, "{") {
@@ -175,7 +192,7 @@ func parseDecided(data []byte, decided map[int]bool) (*Block, error) {
 			if strings.HasPrefix(name, `"`) {
 				uq, err := unquote(name)
 				if err != nil {
-					return nil, fmt.Errorf("line %d: %v", n+1, err)
+					return nil, fmt.Errorf("line %d: %w", n+1, err)
 				}
 				name = uq
 			}

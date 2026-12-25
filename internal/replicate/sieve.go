@@ -56,7 +56,7 @@ func (l *SieveList) clone() *SieveList {
 
 // readSieve lists user's scripts through doveadm and hashes each one.
 func readSieve(ctx context.Context, d *Doveadm, user string) (*SieveList, error) {
-	raw, err := d.Run(ctx, "sieveList", map[string]any{"user": user})
+	raw, err := d.Run(ctx, "sieveList", map[string]any{keyUser: user})
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +69,7 @@ func readSieve(ctx context.Context, d *Doveadm, user string) (*SieveList, error)
 	}
 	l := &SieveList{Scripts: map[string]string{}}
 	for _, s := range list {
-		raw, err := d.Run(ctx, "sieveGet", map[string]any{"user": user, "scriptname": s.Script})
+		raw, err := d.Run(ctx, "sieveGet", map[string]any{keyUser: user, keyScriptName: s.Script})
 		if exitCode(err) == exitNotFound {
 			return nil, &scriptGoneError{script: s.Script, err: err}
 		}
@@ -116,9 +116,9 @@ type sieveOp struct {
 // opKind is the kind of mark the doveadm event of a Sieve operation gives.
 func opKind(op string) string {
 	switch op {
-	case "delete":
+	case opDelete:
 		return markDelete
-	case "rename":
+	case opRename:
 		return markRename
 	}
 	return markActivate
@@ -126,20 +126,31 @@ func opKind(op string) string {
 
 // applySieve runs ops through this side's doveadm. Each command writes one doveadm
 // event here, which names no script; it is expected before the command runs, so
-// the reader does not take it for an admin's change.
+// the reader does not take it for an admin's change. With
+// replicate.doveadm.own_field set, the userdb lookup of user comes first, and
+// the replay fails before its first command while that lacks the field.
 func (r *Replicator) applySieve(ctx context.Context, user string, ops []sieveOp) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	if err := r.ownFieldReady(ctx, user); err != nil {
+		return err
+	}
+	if refusedName(user) {
+		return &refusedNameError{user: user}
+	}
 	for _, op := range ops {
 		var cmd string
 		var params map[string]any
 		switch op.Op {
-		case "delete":
-			cmd, params = "sieveDelete", map[string]any{"user": user, "scriptname": []string{op.Name}, "ignoreActive": op.IgnoreActive}
-		case "rename":
-			cmd, params = "sieveRename", map[string]any{"user": user, "oldname": op.Name, "newname": op.NewName}
-		case "activate":
-			cmd, params = "sieveActivate", map[string]any{"user": user, "scriptname": op.Name}
-		case "deactivate":
-			cmd, params = "sieveDeactivate", map[string]any{"user": user}
+		case opDelete:
+			cmd, params = "sieveDelete", map[string]any{keyUser: user, keyScriptName: []string{op.Name}, "ignoreActive": op.IgnoreActive}
+		case opRename:
+			cmd, params = "sieveRename", map[string]any{keyUser: user, "oldname": op.Name, "newname": op.NewName}
+		case opActivate:
+			cmd, params = "sieveActivate", map[string]any{keyUser: user, keyScriptName: op.Name}
+		case opDeactivate:
+			cmd, params = "sieveDeactivate", map[string]any{keyUser: user}
 		default:
 			return fmt.Errorf("unknown sieve op %q", op.Op)
 		}
@@ -225,11 +236,13 @@ func (r *Replicator) sieveCommandDone(k string, err error) {
 
 // takeExpectedLocked takes the expected event of kind for user whose window holds
 // start, the start_time of a doveadm Sieve event, and reports whether there was
-// one.
-func (r *Replicator) takeExpectedLocked(user, kind string, start time.Time) bool {
+// one. With own set the event carries replicate.doveadm.own_field, so it is one
+// of this side's own commands whenever it started, and the window is not
+// checked.
+func (r *Replicator) takeExpectedLocked(user, kind string, start time.Time, own bool) bool {
 	best := ""
 	for k, x := range r.expected {
-		if x.User != user || x.Kind != kind || start.Before(x.Start) || start.After(x.End) {
+		if x.User != user || x.Kind != kind || (!own && (start.Before(x.Start) || start.After(x.End))) {
 			continue
 		}
 		if best == "" || x.Start.Before(r.expected[best].Start) {
@@ -271,16 +284,18 @@ const (
 	markNone     = "none"
 )
 
+const (
+	opDelete     = "delete"
+	opRename     = "rename"
+	opActivate   = "activate"
+	opDeactivate = "deactivate"
+)
+
 func (m sieveMark) key() [4]string { return [4]string{m.Side, m.Kind, m.Name, m.NewName} }
 
 func (m sieveMark) covers(kind string) bool { return m.Kind == kind }
 
 func (m sieveMark) same(o sieveMark) bool { return m.Side == o.Side && m.DB == o.DB && m.Seq == o.Seq }
-
-// addMark adds m to marks; it replaces an older mark with the same kind and names.
-func addMark(marks []sieveMark, m sieveMark) []sieveMark {
-	return unionMarks(marks, []sieveMark{m})
-}
 
 // unionMarks merges two sets of marks, keeping the newer of two with the same
 // kind and names, sorted.
@@ -357,21 +372,22 @@ func renameChain(marks []sieveMark, name string, src *SieveList) ([]string, []si
 			return chain, steps
 		}
 		next := -1
+		var step sieveMark
 		for i, m := range marks {
 			if m.Kind != markRename || m.Name != cur || m.NewName == "" || used[i] || (m.Seq != 0 && m.Seq <= last) {
 				continue
 			}
-			if next < 0 || m.Seq < marks[next].Seq {
-				next = i
+			if next < 0 || m.Seq < step.Seq {
+				next, step = i, m
 			}
 		}
 		if next < 0 {
 			return chain, steps
 		}
 		used[next] = true
-		last = marks[next].Seq
-		steps = append(steps, marks[next])
-		cur = marks[next].NewName
+		last = step.Seq
+		steps = append(steps, step)
+		cur = step.NewName
 		chain = append(chain, cur)
 	}
 }
@@ -505,10 +521,10 @@ func activeOp(want string, on *SieveList) []sieveOp {
 		return nil
 	case want == "":
 		on.Active = ""
-		return []sieveOp{{Op: "deactivate"}}
+		return []sieveOp{{Op: opDeactivate}}
 	case on.Scripts[want] != "":
 		on.Active = want
-		return []sieveOp{{Op: "activate", Name: want}}
+		return []sieveOp{{Op: opActivate, Name: want}}
 	}
 	return nil
 }
@@ -561,7 +577,7 @@ func replayScripts(saved, src, dst *SieveList, marks []sieveMark) (renamed map[s
 			continue
 		}
 		for _, m := range steps {
-			ops = append(ops, sieveOp{Op: "rename", Name: m.Name, NewName: m.NewName})
+			ops = append(ops, sieveOp{Op: opRename, Name: m.Name, NewName: m.NewName})
 			dst.Scripts[m.NewName] = dst.Scripts[m.Name]
 			delete(dst.Scripts, m.Name)
 			if dst.Active == m.Name {
@@ -622,7 +638,7 @@ func replayScripts(saved, src, dst *SieveList, marks []sieveMark) (renamed map[s
 				return
 			}
 			taken[newName] = true
-			ops = append(ops, sieveOp{Op: "rename", Name: n, NewName: newName})
+			ops = append(ops, sieveOp{Op: opRename, Name: n, NewName: newName})
 			dst.Scripts[newName] = h
 			delete(dst.Scripts, n)
 			if dst.Active == n {
@@ -630,7 +646,7 @@ func replayScripts(saved, src, dst *SieveList, marks []sieveMark) (renamed map[s
 			}
 			return
 		}
-		ops = append(ops, sieveOp{Op: "delete", Name: n, IgnoreActive: dst.Active == n})
+		ops = append(ops, sieveOp{Op: opDelete, Name: n, IgnoreActive: dst.Active == n})
 		delete(dst.Scripts, n)
 		if dst.Active == n {
 			dst.Active = ""

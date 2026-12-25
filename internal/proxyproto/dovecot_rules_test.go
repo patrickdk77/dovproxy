@@ -35,7 +35,7 @@ func TestDovecotHeaderRules(t *testing.T) {
 	if err != nil || h.Authority != "IMAP.Example.com.:993" {
 		t.Errorf("authority kept as sent: %+v %v", h, err)
 	}
-	if h, err := Read(rd([]byte("PROXY TCP4 203.0.113.7 192.0.2.30 040001 0143\r\n"))); err != nil || h.Src.Port() != 40001 || h.Dst.Port() != 143 {
+	if h, err = Read(rd([]byte("PROXY TCP4 203.0.113.7 192.0.2.30 040001 0143\r\n"))); err != nil || h.Src.Port() != 40001 || h.Dst.Port() != 143 {
 		t.Errorf("v1 leading zeros: %+v %v", h, err)
 	}
 	// AF_UNSPEC over a stream keeps the socket addresses and still reads the TLVs.

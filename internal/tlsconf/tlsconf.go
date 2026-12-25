@@ -77,7 +77,7 @@ func readFile(v string) ([]byte, error) {
 	if v == "" {
 		return nil, nil
 	}
-	return os.ReadFile(v)
+	return os.ReadFile(v) // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 }
 
 // sslOptions follows ssl_settings_check: "compression" and "no_ticket", split on
@@ -99,6 +99,7 @@ func sslOptions(s string) (compression, tickets bool, err error) {
 
 // osslSettings follows ssl_server_settings_to_iostream_set and the server context's
 // allow_invalid_cert, which ssl_iostream_context_init_server always sets.
+// ssl_server_settings_check parses request_client_cert only where ssl is not no.
 func osslSettings(st *doveconf.Settings) (ossl.Settings, error) {
 	compression, tickets, err := sslOptions(st.SSLOptions)
 	if err != nil {
@@ -108,7 +109,7 @@ func osslSettings(st *doveconf.Settings) (ossl.Settings, error) {
 		MinProtocol: st.MinProtocol, CipherList: st.CipherList, CipherSuites: st.CipherSuites, CurveList: st.CurveList,
 		Compression: compression, Tickets: tickets, CertHashAlgo: st.FingerprintHash, KeyPassword: st.KeyPassword,
 		PreferServerCiphers: st.PreferCiphers == "server",
-		VerifyRemoteCert:    st.RequestClientCert == "yes" || st.RequestClientCert == "any-cert",
+		VerifyRemoteCert:    st.SSL != "no" && (st.RequestClientCert == "yes" || st.RequestClientCert == "any-cert"),
 		AllowInvalidCert:    true, SkipCRLCheck: !st.RequireCRL, CertUsernameField: st.CertUsernameField,
 	}
 	files := []struct {
@@ -134,7 +135,7 @@ func osslSettings(st *doveconf.Settings) (ossl.Settings, error) {
 	for _, f := range files {
 		b, err := readFile(f.path)
 		if err != nil {
-			return ossl.Settings{}, fmt.Errorf("%s: %v", f.set, err)
+			return ossl.Settings{}, fmt.Errorf("%s: %w", f.set, err)
 		}
 		*f.dst = string(b)
 	}
@@ -156,7 +157,7 @@ func (c *Cache) Build(st *doveconf.Settings) (*Built, error) {
 	}
 	set, err := osslSettings(st)
 	if err != nil {
-		return &Built{Settings: st, Err: err}, nil
+		return &Built{Settings: st, Err: contextErr(err)}, nil
 	}
 	r, ok := c.cores[set]
 	if !ok {
@@ -171,10 +172,24 @@ func (c *Cache) Build(st *doveconf.Settings) (*Built, error) {
 		return nil, r.uns
 	}
 	if r.err != nil {
-		return &Built{Settings: st, Err: r.err}, nil
+		return &Built{Settings: st, Err: contextErr(r.err)}, nil
 	}
 	return &Built{Settings: st, core: r.c}, nil
 }
+
+// contextErr is a context that fails to load as ssl_iostream_server_context_cache_get
+// reports it.
+func contextErr(err error) error {
+	return contextError{err}
+}
+
+type contextError struct{ err error }
+
+func (e contextError) Error() string {
+	return "Couldn't initialize SSL server context: " + e.err.Error()
+}
+
+func (e contextError) Unwrap() error { return e.err }
 
 var goTLS12Suites = func() map[uint16]bool {
 	m := map[uint16]bool{}
@@ -210,13 +225,13 @@ func newCore(set ossl.Settings) (*core, error, error) {
 		if altLeaf != nil && bytes.Equal(slot.Certs[0], altLeaf) {
 			name = "ssl_server_alt_cert_file"
 		}
-		key, err := x509.ParsePKCS8PrivateKey(slot.Key)
-		if err != nil {
-			return nil, nil, &Unsupported{fmt.Sprintf("%s: Go's TLS handshake cannot use its key: %v", name, err)}
+		key, perr := x509.ParsePKCS8PrivateKey(slot.Key)
+		if perr != nil {
+			return nil, nil, &Unsupported{fmt.Sprintf("%s: Go's TLS handshake cannot use its key: %v", name, perr)}
 		}
-		leaf, err := x509.ParseCertificate(slot.Certs[0])
-		if err != nil {
-			return nil, nil, &Unsupported{fmt.Sprintf("%s: Go's parser refuses the certificate: %v", name, err)}
+		leaf, perr := x509.ParseCertificate(slot.Certs[0])
+		if perr != nil {
+			return nil, nil, &Unsupported{fmt.Sprintf("%s: Go's parser refuses the certificate: %v", name, perr)}
 		}
 		c.certs = append(c.certs, tls.Certificate{Certificate: slot.Certs, PrivateKey: key, Leaf: leaf})
 		c.leaves = append(c.leaves, slot.Leaf)
@@ -323,7 +338,7 @@ func (pre *Built) handshakeConfig(b *Built) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := unsupported(p, b.set); err != nil {
+	if err = unsupported(p, b.set); err != nil {
 		return nil, err
 	}
 	cfg := &tls.Config{MinVersion: p.MinVersion, MaxVersion: p.MaxVersion, CipherSuites: []uint16{}}
@@ -334,7 +349,7 @@ func (pre *Built) handshakeConfig(b *Built) (*tls.Config, error) {
 	}
 	groups, err := ossl.Groups(pre.set.CurveList, p.Level)
 	if err != nil {
-		return nil, fmt.Errorf("ssl_curve_list '%s': %v", pre.set.CurveList, err)
+		return nil, fmt.Errorf("ssl_curve_list '%s': %w", pre.set.CurveList, err)
 	}
 	for _, g := range groups {
 		if slices.Contains(goGroups, tls.CurveID(g)) {

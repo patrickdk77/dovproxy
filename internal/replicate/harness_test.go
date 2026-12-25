@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,7 @@ import (
 
 	"dovproxy/internal/config"
 	"dovproxy/internal/ossl"
+	"dovproxy/internal/porttest"
 
 	dto "github.com/prometheus/client_model/go"
 )
@@ -106,6 +108,17 @@ type world struct {
 	cmdStatus map[string]int
 	cmdHang   map[string]bool
 	cmdDelay  map[string]time.Duration
+	// hangGet makes every GET of a side's doveadm API hang until the client goes.
+	hangGet map[string]bool
+	// ownField, when set, is the field the doveadm events of the replicators'
+	// Sieve commands carry with the value yes, as a userdb column on a listener of
+	// their own gives them in Dovecot. The user command's lookup of one user
+	// gives event_<ownField> with the value yes, except for a side/user in
+	// noOwnField, whose Sieve events lack the field as well. lookupUnknown makes
+	// that lookup exit 67 for a side/user whose Sieve commands still run.
+	ownField      string
+	noOwnField    map[string]bool
+	lookupUnknown map[string]bool
 }
 
 type syncCall struct {
@@ -118,7 +131,8 @@ func newWorld() *world {
 		running: map[string]int{}, exitFor: map[string]int{}, block: map[string]chan struct{}{}, unknown: map[string]bool{},
 		changed: map[string]int{}, nocopy: map[string]bool{}, failList: map[string]int{}, hang: map[string]bool{}, dropSync: map[string]bool{},
 		exitAfter: map[string]int{}, lost: map[string]bool{}, locks: map[string]chan struct{}{}, heldLines: map[string][]string{},
-		cmdStatus: map[string]int{}, cmdHang: map[string]bool{}, cmdDelay: map[string]time.Duration{}}
+		cmdStatus: map[string]int{}, cmdHang: map[string]bool{}, cmdDelay: map[string]time.Duration{}, hangGet: map[string]bool{},
+		noOwnField: map[string]bool{}, lookupUnknown: map[string]bool{}}
 }
 
 // lockUser takes user's dsync lock, waiting up to wait.
@@ -149,6 +163,78 @@ func key(side, user string) string { return side + "/" + user }
 
 // dovecotTime is t as the event exporter writes it with time_format = rfc3339.
 func dovecotTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000Z") }
+
+func mustWriteFile(t testing.TB, name string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(name, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustMkdirAll(t testing.TB, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustRemove(t testing.TB, name string) {
+	t.Helper()
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustRemoveAll(t testing.TB, path string) {
+	t.Helper()
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustRename(t testing.TB, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustCloseStore(t testing.TB, s *store) {
+	t.Helper()
+	if err := s.close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func postProbe(t testing.TB, cl *http.Client, addr string) (*http.Response, error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+addr+"/v1/probe", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return cl.Do(req)
+}
+
+func copyFile(t testing.TB, from, to string) {
+	t.Helper()
+	in, err := os.Open(filepath.Clean(from))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(filepath.Clean(to), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatal(err)
+	}
+	if err = out.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // setOnSieve sets the hook that runs after each sieveList and sieveGet call.
 func (w *world) setOnSieve(f func(cmd, side, user string, p map[string]any)) {
@@ -244,7 +330,7 @@ func newFakeDoveadm(t *testing.T, side, other string, w *world) *fakeDoveadm {
 	f := &fakeDoveadm{t: t, side: side, other: other, w: w}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,8 +356,8 @@ func (f *fakeDoveadm) setTCP(ln net.Listener) {
 // serveTCP answers the doveadm VERSION line as Dovecot does, then asks for the
 // login, and counts a client that closed before sending the line.
 func (f *fakeDoveadm) serveTCP(c net.Conn) {
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	line, err := bufio.NewReader(c).ReadString('\n')
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -280,7 +366,7 @@ func (f *fakeDoveadm) serveTCP(c net.Conn) {
 		return
 	}
 	f.probes++
-	io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n-\n")
+	_, _ = io.WriteString(c, "VERSION\tdoveadm-client\t1\t4\n-\n")
 }
 
 // setListener opens or closes the fake doveadm listener on its port.
@@ -289,13 +375,15 @@ func (f *fakeDoveadm) setListener(up bool) {
 	defer f.mu.Unlock()
 	if !up {
 		if f.tcp != nil {
-			f.tcp.Close()
+			if err := f.tcp.Close(); err != nil {
+				f.t.Error(err)
+			}
 			f.tcp = nil
 		}
 		return
 	}
 	if f.tcp == nil {
-		ln, err := net.Listen("tcp", f.tcpAddr)
+		ln, err := (&net.ListenConfig{}).Listen(f.t.Context(), "tcp", f.tcpAddr)
 		if err != nil {
 			f.t.Error(err)
 			return
@@ -333,7 +421,14 @@ func (f *fakeDoveadm) serve(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if req.Method == http.MethodGet {
-		io.WriteString(w, "[]")
+		f.w.mu.Lock()
+		hang := f.w.hangGet[f.side]
+		f.w.mu.Unlock()
+		if hang {
+			<-req.Context().Done()
+			return
+		}
+		_, _ = io.WriteString(w, "[]")
 		return
 	}
 	var in [][]json.RawMessage
@@ -342,10 +437,21 @@ func (f *fakeDoveadm) serve(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var cmd string
-	json.Unmarshal(in[0][0], &cmd)
 	var p map[string]any
-	json.Unmarshal(in[0][1], &p)
+	if err := json.Unmarshal(in[0][0], &cmd); err != nil {
+		f.t.Error(err)
+		http.Error(w, "bad", http.StatusBadRequest)
+		return
+	}
+	if err := json.Unmarshal(in[0][1], &p); err != nil {
+		f.t.Error(err)
+		http.Error(w, "bad", http.StatusBadRequest)
+		return
+	}
 	user, _ := p["user"].(string)
+	if m, _ := p["userMask"].([]any); cmd == "user" && len(m) == 1 {
+		user, _ = m[0].(string)
+	}
 	f.mu.Lock()
 	f.calls = append(f.calls, cmd+" "+user)
 	f.mu.Unlock()
@@ -363,7 +469,9 @@ func (f *fakeDoveadm) serve(w http.ResponseWriter, req *http.Request) {
 	}
 	if drop {
 		if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
-			c.Close()
+			if err := c.Close(); err != nil {
+				f.t.Error(err)
+			}
 		}
 		return
 	}
@@ -371,11 +479,18 @@ func (f *fakeDoveadm) serve(w http.ResponseWriter, req *http.Request) {
 	started := time.Now()
 	res, code := f.run(cmd, user, p)
 	f.w.mu.Lock()
-	hook, emit, hold, noTime, lag := f.w.onSieve, f.w.sieveEvents, f.w.holdEvents, f.w.noEventTime, f.w.endLag
+	hook, emit, hold, noTime, lag, own := f.w.onSieve, f.w.sieveEvents, f.w.holdEvents, f.w.noEventTime, f.w.endLag, f.w.ownField
+	if f.w.noOwnField[key(f.side, user)] {
+		own = ""
+	}
 	f.w.mu.Unlock()
 	if c, ok := map[string]string{"sieveDelete": "delete", "sieveRename": "rename", "sieveActivate": "activate", "sieveDeactivate": "deactivate"}[cmd]; ok && emit {
+		fields := map[string]any{"user": user, "reason_code": []string{"doveadm:cmd_sieve_" + c}}
+		if own != "" {
+			fields[own] = "yes"
+		}
 		ev := map[string]any{"event": "mail_user_session_finished", "start_time": dovecotTime(started), "end_time": dovecotTime(time.Now().Add(lag)),
-			"fields": map[string]any{"user": user, "reason_code": []string{"doveadm:cmd_sieve_" + c}}}
+			"fields": fields}
 		if noTime {
 			delete(ev, "start_time")
 			delete(ev, "end_time")
@@ -386,8 +501,12 @@ func (f *fakeDoveadm) serve(w http.ResponseWriter, req *http.Request) {
 			f.w.heldLines[f.side] = append(f.w.heldLines[f.side], string(line))
 			f.w.mu.Unlock()
 		} else if ef, err := os.OpenFile(f.events, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-			ef.Write(append(line, '\n'))
-			ef.Close()
+			if _, err := ef.Write(append(line, '\n')); err != nil {
+				f.t.Error(err)
+			}
+			if err := ef.Close(); err != nil {
+				f.t.Error(err)
+			}
 		}
 	}
 	if hangAfter {
@@ -398,11 +517,11 @@ func (f *fakeDoveadm) serve(w http.ResponseWriter, req *http.Request) {
 		hook(cmd, f.side, user, p)
 	}
 	if code != 0 {
-		fmt.Fprintf(w, `[["error",{"type":"exitCode","exitCode":%d},"c"]]`, code)
+		_, _ = fmt.Fprintf(w, `[["error",{"type":"exitCode","exitCode":%d},"c"]]`, code)
 		return
 	}
 	data, _ := json.Marshal([]any{[]any{"doveadmResponse", res, "c"}})
-	w.Write(data)
+	_, _ = w.Write(data)
 }
 
 func (f *fakeDoveadm) run(cmd, user string, p map[string]any) (any, int) {
@@ -410,6 +529,18 @@ func (f *fakeDoveadm) run(cmd, user string, p map[string]any) (any, int) {
 	k := key(f.side, user)
 	switch cmd {
 	case "user":
+		if !strings.ContainsAny(user, "*?") {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.unknown[k] || w.lookupUnknown[k] {
+				return nil, 67
+			}
+			fields := map[string]string{"uid": "1000", "gid": "1000", "home": "/home/" + user}
+			if w.ownField != "" && !w.noOwnField[k] {
+				fields["event_"+w.ownField] = "yes"
+			}
+			return map[string]any{user: fields}, 0
+		}
 		return map[string]any{"userList": f.users}, 0
 	case "statsReopen":
 		f.mu.Lock()
@@ -629,12 +760,7 @@ func writePEM(t *testing.T, path, typ string, der []byte) {
 }
 
 func freePort(t *testing.T) string {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(porttest.Free(t)))
 }
 
 // syncBuf is a log buffer the replicator and the test share.
@@ -682,16 +808,16 @@ func newPair(t *testing.T, o pairOpts) (a, b *side, w *world) {
 	t.Helper()
 	dir := t.TempDir()
 	testCA(t, dir, "a", "b")
-	os.WriteFile(filepath.Join(dir, "key"), []byte("lab-key\n"), 0o600)
+	mustWriteFile(t, filepath.Join(dir, "key"), []byte("lab-key\n"))
 	w = newWorld()
 	lns := map[string]net.Listener{}
 	addrs := map[string]string{}
 	for _, n := range []string{"a", "b"} {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { ln.Close() })
+		t.Cleanup(func() { _ = ln.Close() })
 		lns[n], addrs[n] = ln, ln.Addr().String()
 	}
 	sides := map[string]*side{}
@@ -702,7 +828,7 @@ func newPair(t *testing.T, o pairOpts) (a, b *side, w *world) {
 		if o.rotate == 0 {
 			o.rotate = 64 << 20
 		}
-		os.MkdirAll(filepath.Join(dir, n, "events"), 0o700)
+		mustMkdirAll(t, filepath.Join(dir, n, "events"))
 		s.cfg = config.Replicate{
 			ID: n, StateDir: filepath.Join(dir, n, "state"), Listen: addrs[n],
 			Peer:    config.ReplicatePeer{ID: other, Address: addrs[other]},
@@ -760,9 +886,9 @@ func (s *side) start() {
 func relisten(t *testing.T, addr string) net.Listener {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		ln, err := net.Listen("tcp", addr)
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", addr)
 		if err == nil {
-			t.Cleanup(func() { ln.Close() })
+			t.Cleanup(func() { _ = ln.Close() })
 			return ln
 		}
 		if !errors.Is(err, syscall.EADDRINUSE) || time.Now().After(deadline) {
@@ -803,7 +929,7 @@ func (s *side) build() *Replicator {
 	r.testListener, s.ln = s.ln, nil
 	s.t.Cleanup(func() {
 		closeAll(r.files)
-		r.st.close()
+		_ = r.st.close()
 	})
 	s.r = r
 	return r
@@ -815,8 +941,12 @@ func (s *side) event(user string) {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	fmt.Fprintf(f, `{"event":"imap_command_finished","start_time":"2026-12-19T23:23:05.001507Z","end_time":"2026-12-19T23:23:05.007454Z","fields":{"user":%q}}`+"\n", user)
-	f.Close()
+	if _, err = fmt.Fprintf(f, `{"event":"imap_command_finished","start_time":"2026-12-19T23:23:05.001507Z","end_time":"2026-12-19T23:23:05.007454Z","fields":{"user":%q}}`+"\n", user); err != nil {
+		s.t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		s.t.Fatal(err)
+	}
 }
 
 // sieveEvent writes the events of doveadm Sieve commands of every kind for user,
@@ -835,8 +965,10 @@ func (s *side) sieveCmd(user, cmd string, names ...string) {
 	s.t.Helper()
 	fields := map[string]any{"user": user, "cmd_name": cmd}
 	switch {
-	case cmd == "RENAMESCRIPT":
+	case cmd == "RENAMESCRIPT" && len(names) == 2:
 		fields["old_script_name"], fields["new_script_name"] = names[0], names[1]
+	case cmd == "RENAMESCRIPT":
+		s.t.Fatalf("RENAMESCRIPT takes the old and the new name, not %q", names)
 	case len(names) > 0:
 		fields["script_name"] = names[0]
 	}
@@ -845,8 +977,12 @@ func (s *side) sieveCmd(user, cmd string, names ...string) {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	f.Write(append(line, '\n'))
-	f.Close()
+	if _, err = f.Write(append(line, '\n')); err != nil {
+		s.t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		s.t.Fatal(err)
+	}
 }
 
 // doveadmSieve writes the event of a doveadm Sieve command, which names only
@@ -860,8 +996,12 @@ func (s *side) doveadmSieve(user, cmd string) {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	f.Write(append(line, '\n'))
-	f.Close()
+	if _, err = f.Write(append(line, '\n')); err != nil {
+		s.t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		s.t.Fatal(err)
+	}
 }
 
 // change makes a change on this side and writes its event.
@@ -915,6 +1055,15 @@ func (s *side) state() (local, peer []string, synced map[string]time.Time) {
 	s.r.mu.Lock()
 	defer s.r.mu.Unlock()
 	return slices.Sorted(maps.Keys(s.r.local)), slices.Sorted(maps.Keys(s.r.copyOfPeer)), maps.Clone(s.r.synced)
+}
+
+// restoreAfterPair puts a package-level knob back to its value now when the test
+// ends. Called before newPair, its cleanup runs after the pair's cleanups have
+// stopped both sides, so no running side reads the knob while it is written; a
+// deferred restore runs before any cleanup.
+func restoreAfterPair[T any](t *testing.T, knob *T) {
+	old := *knob
+	t.Cleanup(func() { *knob = old })
 }
 
 // waitScale stretches every waitUntil limit, so the tests pass on a host busy

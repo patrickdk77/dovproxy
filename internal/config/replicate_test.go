@@ -22,6 +22,7 @@ replicate:
   doveadm:
     url: http://127.0.0.1:8081/doveadm/v1
     api_key_file: /etc/dovproxy/doveadm-api-key
+    own_field: dovproxy_replicate
   events:
     file: /var/lib/dovecot-events/replicate.jsonl
     rotate_bytes: 1048576
@@ -66,7 +67,7 @@ func TestParseReplicateFull(t *testing.T) {
 	if r.ID != "store1" || r.StateDir != "/srv/replicate" || r.Listen != "192.0.2.11:7200" || r.Peer.ID != "store2" ||
 		r.Peer.Address != "store2.example.com:7200" || r.Peer.Doveadm != "store2.example.com:24245" ||
 		r.TLS.KeyFile != "/etc/dovproxy/replicate/store1.key" || r.Doveadm.URL != "http://127.0.0.1:8081/doveadm/v1" ||
-		r.Doveadm.APIKeyFile != "/etc/dovproxy/doveadm-api-key" || r.Events.RotateBytes != 1<<20 ||
+		r.Doveadm.APIKeyFile != "/etc/dovproxy/doveadm-api-key" || r.Doveadm.OwnField != "dovproxy_replicate" || r.Events.RotateBytes != 1<<20 ||
 		r.Fsync.TTL != 2*time.Second || r.Fsync.PeerAck || r.Sync.Parallel != 8 || r.Sync.Backoff.Min != 5*time.Second ||
 		r.Sync.Backoff.Max != 5*time.Minute || r.Sweep.Interval != 30*time.Minute || r.Sweep.MaxAge != 12*time.Hour || r.Metrics.Listen != ":9200" {
 		t.Fatalf("%+v", r)
@@ -79,7 +80,7 @@ func TestParseReplicateDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, d := c.Replicate, ReplicateDefaults()
-	if r.StateDir != "/var/lib/dovproxy/replicate" || r.Listen != d.Listen || r.Doveadm.URL != d.Doveadm.URL || r.Events.RotateBytes != d.Events.RotateBytes ||
+	if r.StateDir != "/var/lib/dovproxy/replicate" || r.Listen != d.Listen || r.Doveadm.URL != d.Doveadm.URL || r.Doveadm.OwnField != "" || r.Events.RotateBytes != d.Events.RotateBytes ||
 		r.Fsync != (ReplicateFsync{TTL: 5 * time.Second, PeerAck: true}) || r.Sync != d.Sync || r.Sweep != (ReplicateSweep{Interval: time.Hour, MaxAge: 24 * time.Hour}) ||
 		r.Metrics.Listen != ":7101" {
 		t.Fatalf("%+v", r)
@@ -106,6 +107,7 @@ func TestParseReplicateRejects(t *testing.T) {
 		{strings.Replace(replMinimal, "    password_file: /pw\n", "", 1), "api_key_file or password_file"},
 		{strings.Replace(replMinimal, "    password_file: /pw\n", "    password_file: /pw\n    api_key_file: /k\n", 1), "both set"},
 		{strings.Replace(replMinimal, "    password_file: /pw\n", "    password_file: /pw\n    url: ftp://x/\n", 1), "replicate.doveadm.url"},
+		{strings.Replace(replMinimal, "    password_file: /pw\n", "    password_file: /pw\n    own_field: \"a b\"\n", 1), "replicate.doveadm.own_field"},
 		{strings.Replace(replMinimal, "  events:\n    file: /var/lib/dovecot-events/replicate.jsonl\n", "", 1), "replicate.events.file is empty"},
 		{strings.Replace(replMinimal, "/var/lib/dovecot-events/replicate.jsonl", "events.jsonl", 1), "replicate.events.file"},
 		{replMinimal + "  state_dir: rel\n", "replicate.state_dir"},

@@ -25,10 +25,12 @@ const (
 	KillFlush    = "flush"    // backend flush-cache
 	KillConfig   = "config"   // the session cache was turned off
 	KillDrain    = "drain"    // the proxy is draining
+	KillStorage  = "storage"  // the backend's fence agent reports its storage check failing
+	KillRestart  = "restart"  // the backend's fence agent reports that Dovecot restarted
 )
 
 var killReasons = [...]string{KillClosed, KillTimeout, KillBye, KillProtocol, KillProbe, KillCheckout, KillPark, KillTTL,
-	KillLimit, KillBackend, KillEpoch, KillLogin, KillReply, KillKick, KillFlush, KillConfig, KillDrain}
+	KillLimit, KillBackend, KillEpoch, KillLogin, KillReply, KillKick, KillFlush, KillConfig, KillDrain, KillStorage, KillRestart}
 
 // Stats are the cache counts for the metrics: auth calls, auth cache hits,
 // session cache hits and misses, plus parked connections and why they died. A nil

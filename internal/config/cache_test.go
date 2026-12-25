@@ -39,7 +39,7 @@ func TestCacheKeys(t *testing.T) {
 		c.Cache.Session.Probe.Interval != 30*time.Second || c.Cache.Session.Probe.Timeout != 3*time.Second {
 		t.Fatalf("parsed %+v", c.Cache)
 	}
-	var nets []string
+	nets := make([]string, 0, len(c.Cache.SourceNets))
 	for _, p := range c.Cache.SourceNets {
 		nets = append(nets, p.String())
 	}

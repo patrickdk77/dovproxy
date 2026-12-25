@@ -183,7 +183,7 @@ func TestGroupNames(t *testing.T) {
 }
 
 func fmtCurves(c []tls.CurveID) string {
-	var s []string
+	s := make([]string, 0, len(c))
 	for _, id := range c {
 		s = append(s, id.String())
 	}
@@ -253,7 +253,9 @@ func TestCAFileTypes(t *testing.T) {
 		}
 	}
 	empty := p.write(t, "empty.pem")
-	os.WriteFile(empty, []byte("# no certificate\n"), 0o600)
+	if err := os.WriteFile(empty, []byte("# no certificate\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	b := buildWith(t, p, func(st *doveconf.Settings) { st.CAFile = empty })
 	if b.Err != nil {
 		t.Errorf("CA file without a certificate: %v", b.Err)
@@ -312,14 +314,6 @@ func TestUsernameFieldNames(t *testing.T) {
 	if ok, u := b.VerifyClient([]*x509.Certificate{alice}, time.Now()); !ok || u != "" {
 		t.Errorf("msUPN: %v %q", ok, u)
 	}
-}
-
-func mustSubject(t *testing.T, cn string) []byte {
-	b, err := asn1.Marshal(pkix.Name{CommonName: cn}.ToRDNSequence())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
 }
 
 // PEM_read_bio_Parameters takes the first parameter block, and the image's
@@ -393,14 +387,25 @@ func TestAltCertificateSlots(t *testing.T) {
 		t.Errorf("alternative certificate: %d certificates in the config", len(cfg.Certificates))
 	}
 	cs, ss := net.Pipe()
-	go func() { s := probedServer(b, ss); s.Handshake(); s.Close() }()
-	cl := tls.Client(cs, &tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12})
-	if err := cl.Handshake(); err != nil {
+	for _, c := range []net.Conn{cs, ss} {
+		if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go func() {
+		s := probedServer(b, ss)
+		if err := s.HandshakeContext(t.Context()); err != nil {
+			t.Error(err)
+		}
+		_ = s.Close()
+	}()
+	cl := tls.Client(cs, &tls.Config{RootCAs: p.roots(), ServerName: "lab.test", MaxVersion: tls.VersionTLS12}) // #nosec G402 -- the test needs a TLS 1.2 peer
+	if err := cl.HandshakeContext(t.Context()); err != nil {
 		t.Error(err)
 	} else if cn := cl.ConnectionState().PeerCertificates[0].Subject.CommonName; cn != "lab.test" {
 		t.Errorf("TLS 1.2 client without SNI listing ECDSA suites first got %s", cn)
 	}
-	cs.Close()
+	_ = cs.Close()
 
 	b = buildWith(t, p, func(st *doveconf.Settings) {
 		st.RequestClientCert, st.CAFile = "no", ""

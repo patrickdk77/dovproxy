@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"dovproxy/internal/authclient"
+	"dovproxy/internal/backend"
+	"dovproxy/internal/route"
 )
 
 type pop3SASL struct{ s *Session }
@@ -79,13 +82,11 @@ func pop3ReadCmd(in input) (string, error) {
 func pop3ReadArgs(in input) (string, error) {
 	for {
 		d := in.data()
-		for i, c := range d {
-			if c == '\n' {
-				line := strings.TrimSuffix(string(d[:i]), "\r")
-				in.skip(i + 1)
-				line, _, _ = strings.Cut(line, "\x00")
-				return line, nil
-			}
+		if i := bytes.IndexByte(d, '\n'); i >= 0 {
+			line := strings.TrimSuffix(string(d[:i]), "\r")
+			in.skip(i + 1)
+			line, _, _ = strings.Cut(line, "\x00")
+			return line, nil
 		}
 		if err := in.more(); err != nil {
 			return "", err
@@ -117,7 +118,7 @@ func (s *Session) pop3(ctx context.Context) {
 			s.inputError(err)
 			return
 		}
-		if cmd == "AUTH" {
+		if cmd == kwAUTH {
 			// cmd_auth leaves the bad command count alone.
 			if s.pop3Auth(ctx) {
 				return
@@ -134,8 +135,8 @@ func (s *Session) pop3(ctx context.Context) {
 		switch cmd {
 		case "CAPA":
 			werr = s.write(s.pop3Capa(ctx))
-		case "QUIT":
-			s.write("+OK Logging out\r\n")
+		case kwQUIT:
+			_ = s.write("+OK Logging out\r\n")
 			return
 		case "STLS":
 			switch {
@@ -192,7 +193,7 @@ func (s *Session) pop3(ctx context.Context) {
 				return
 			}
 			werr = w
-		case "XCLIENT", "XOIP":
+		case kwXCLIENT, "XOIP":
 			if cmd == "XOIP" {
 				arg = "ADDR=" + arg
 			}
@@ -211,7 +212,7 @@ func (s *Session) pop3(ctx context.Context) {
 		if ok {
 			bad = 0
 		} else if bad++; bad >= maxBadCommands {
-			s.write("-ERR Too many invalid bad commands.\r\n")
+			_ = s.write("-ERR Too many invalid bad commands.\r\n")
 			return
 		}
 	}
@@ -232,7 +233,7 @@ func (s *Session) pop3XClient(args string) (bool, error) {
 		return false, s.write("-ERR Invalid parameters\r\n")
 	}
 	if !s.addressesChanged() {
-		s.write("-ERR Failed to reload configuration\r\n")
+		_ = s.write("-ERR Failed to reload configuration\r\n")
 		return true, nil
 	}
 	return false, s.write("+OK Updated\r\n")
@@ -244,11 +245,7 @@ func (s *Session) pop3Auth(ctx context.Context) bool {
 	var mech string
 	for {
 		d := in.data()
-		i := 0
-		for i < len(d) && d[i] != ' ' && d[i] != '\r' && d[i] != '\n' {
-			i++
-		}
-		if i < len(d) {
+		if i := bytes.IndexAny(d, " \r\n"); i >= 0 {
 			if i == 0 {
 				// Old-style SASL discovery, used by MS Outlook.
 				var sb strings.Builder
@@ -312,20 +309,29 @@ func (s *Session) pop3Login(ctx context.Context, mech string, ir *string, hint s
 		s.log.Info("authentication failed", "mech", mech, "user", cmp.Or(f.user, hint), "reason", f.res.String())
 		return s.write(pop3FailLine(f)) != nil
 	}
-	res, b, err := s.connectBackend(ctx, user)
+	t, err := s.afterAuth(ctx, user)
+	if line, end, ok := s.afterAuthLine("", err); ok {
+		werr := s.write(line)
+		return end || werr != nil
+	}
+	var res *backend.Result
+	var b route.Backend
+	if err == nil {
+		res, b, err = s.connectBackend(ctx, user, t)
+	}
 	if le := (*limitError)(nil); errors.As(err, &le) {
-		s.write(le.line + "\r\n")
+		_ = s.write(le.line + "\r\n")
 		return true
 	}
-	if errors.Is(err, errProxyLoop) {
-		return s.write("-ERR Account is temporarily unavailable.\r\n") != nil
-	}
 	if err != nil {
-		s.d.Metrics.TempFailure(s.ln.Proto, "backend")
-		return s.write("-ERR [SYS/TEMP] Account is temporarily unavailable.\r\n") != nil
+		reply, temp := s.proxyFailReply(err)
+		if temp {
+			s.d.Metrics.TempFailure(s.ln.Proto, "backend")
+		}
+		return s.write(reply+"\r\n") != nil
 	}
 	if err := s.write(res.Reply + "\r\n"); err != nil {
-		res.Conn.Close()
+		_ = res.Conn.Close()
 		return true
 	}
 	s.splice(res, b, user, newPOP3Tracker())

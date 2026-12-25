@@ -42,7 +42,7 @@ type handshakeAuth struct {
 
 func startHandshakeAuth(t *testing.T) *handshakeAuth {
 	a := &handshakeAuth{path: filepath.Join(t.TempDir(), "auth-client")}
-	ln, err := net.Listen("unix", a.path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", a.path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,8 +58,10 @@ func startHandshakeAuth(t *testing.T) *handshakeAuth {
 			a.conns = append(a.conns, c)
 			a.mu.Unlock()
 			go func() {
-				c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n"))
-				io.Copy(io.Discard, c)
+				if _, err := c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n")); err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, c)
 			}()
 		}
 	}()
@@ -69,9 +71,9 @@ func startHandshakeAuth(t *testing.T) *handshakeAuth {
 func (a *handshakeAuth) stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.ln.Close()
+	_ = a.ln.Close()
 	for _, c := range a.conns {
-		c.Close()
+		_ = c.Close()
 	}
 	a.conns = nil
 }
@@ -90,7 +92,9 @@ func TestPreLoginDeadlineKeptAfterAuthWait(t *testing.T) {
 	// A client that has never dialed: the next command waits for its dial.
 	cur.Store(&authclient.Client{Path: srv.path, Timeout: 5 * time.Second})
 	c.send("a LOGIN alice")
-	c.c.SetReadDeadline(time.Now().Add(6 * time.Second))
+	if err := c.c.SetReadDeadline(time.Now().Add(6 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if l := c.until("* BYE"); l[len(l)-1] != "* BYE Disconnected for inactivity." {
 		t.Errorf("half a command after an auth wait: %q", l)
 	}
@@ -117,7 +121,9 @@ func TestAuthReplacedWhileWaiting(t *testing.T) {
 	srvB := startHandshakeAuth(t)
 	cur.Store(&authclient.Client{Path: srvB.path, Timeout: 5 * time.Second})
 	a.Close()
-	c.c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := c.c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if l := c.line(); !strings.HasPrefix(l, "* CAPABILITY ") {
 		t.Errorf("after the reload replaced the auth client: %q", l)
 	}
@@ -134,7 +140,7 @@ func TestMechListRetryRule(t *testing.T) {
 		t.Fatal("asked with auth down")
 	}
 	srv := &handshakeAuth{path: path}
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +155,9 @@ func TestMechListRetryRule(t *testing.T) {
 			srv.mu.Lock()
 			srv.conns = append(srv.conns, c)
 			srv.mu.Unlock()
-			c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n"))
+			if _, err := c.Write([]byte("VERSION\t1\t3\nMECH\tPLAIN\tplaintext\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n")); err != nil {
+				_ = c.Close()
+			}
 		}
 	}()
 	if _, err := s.authMechs(ctx, false); err == nil {
@@ -169,14 +177,19 @@ func TestMechListRetryRule(t *testing.T) {
 func tlsFiles(t *testing.T, dir, name string) []byte {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		IPAddresses: []net.IP{net.ParseIP(testNoSNI)}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	testTrust(t, der)
 	kder, _ := x509.MarshalECPrivateKey(key)
-	os.WriteFile(filepath.Join(dir, name+".crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
-	os.WriteFile(filepath.Join(dir, name+".key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), 0o644)
+	if err := os.WriteFile(filepath.Join(dir, name+".crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name+".key"), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return der
 }
 
@@ -210,7 +223,7 @@ func idSend(v string) func(*Deps, *Config) {
 
 func tlsSession(t *testing.T, h *harness, crt *tls.Certificate) *client {
 	c := h.dial()
-	cfg := &tls.Config{InsecureSkipVerify: true}
+	cfg := &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI}
 	if crt != nil {
 		// Sent whatever CA names the server asks for, as an OpenSSL client sends it.
 		cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return crt, nil }

@@ -48,21 +48,12 @@ func TestCiphersProductionString(t *testing.T) {
 }
 
 func names(ids []uint16) []string {
-	var out []string
+	out := make([]string, 0, len(ids))
 	for _, id := range ids {
 		out = append(out, tls.CipherSuiteName(id))
 	}
 	slices.Sort(out)
 	return out
-}
-
-func goSupports(id, version uint16) bool {
-	for _, s := range append(tls.CipherSuites(), tls.InsecureCipherSuites()...) {
-		if s.ID == id {
-			return slices.Contains(s.SupportedVersions, version)
-		}
-	}
-	return false
 }
 
 func TestCiphersErrorsAndDefault(t *testing.T) {
@@ -129,6 +120,13 @@ func newPKI(t *testing.T) *pki {
 	return p
 }
 
+// roots is a pool with p's CA, for a client that checks a server's certificate.
+func (p *pki) roots() *x509.CertPool {
+	pool := x509.NewCertPool()
+	pool.AddCert(p.ca)
+	return pool
+}
+
 func (p *pki) leaf(t *testing.T, cn, email string, server bool) (*x509.Certificate, *ecdsa.PrivateKey) {
 	p.serial++
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -155,18 +153,20 @@ func (p *pki) leaf(t *testing.T, cn, email string, server bool) (*x509.Certifica
 
 func (p *pki) write(t *testing.T, name string, blocks ...*pem.Block) string {
 	path := filepath.Join(p.dir, name)
-	var out []byte
+	var out bytes.Buffer
 	for _, b := range blocks {
-		out = append(out, pem.EncodeToMemory(b)...)
+		if err := pem.Encode(&out, b); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(path, out, 0o600); err != nil {
+	if err := os.WriteFile(path, out.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return path
 }
 
 func (p *pki) crl(t *testing.T, revoked ...*x509.Certificate) *pem.Block {
-	var entries []x509.RevocationListEntry
+	entries := make([]x509.RevocationListEntry, 0, len(revoked))
 	for _, c := range revoked {
 		entries = append(entries, x509.RevocationListEntry{SerialNumber: c.SerialNumber, RevocationTime: time.Now()})
 	}
@@ -269,7 +269,7 @@ func TestBuildAndVerifyClient(t *testing.T) {
 }
 
 func (p *pki) crlAt(t *testing.T, this, next time.Time, number int64, revoked ...*x509.Certificate) *pem.Block {
-	var entries []x509.RevocationListEntry
+	entries := make([]x509.RevocationListEntry, 0, len(revoked))
 	for _, c := range revoked {
 		entries = append(entries, x509.RevocationListEntry{SerialNumber: c.SerialNumber, RevocationTime: this})
 	}
@@ -442,16 +442,20 @@ func TestHandshakeCANamesAndRSAKeyExchange(t *testing.T) {
 		var names [][]byte
 		go func() {
 			tc := tls.Server(sv, serverConfig(b))
-			tc.Handshake()
-			io.Copy(io.Discard, tc)
+			if err := tc.HandshakeContext(t.Context()); err != nil {
+				t.Error(err)
+			}
+			_, _ = io.Copy(io.Discard, tc)
 		}()
-		cc := tls.Client(cl, &tls.Config{InsecureSkipVerify: true, MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{id},
+		cc := tls.Client(cl, &tls.Config{RootCAs: p.roots(), ServerName: "lab.test", MaxVersion: tls.VersionTLS12, CipherSuites: []uint16{id}, // #nosec G402 -- the test needs a TLS 1.2 peer
 			GetClientCertificate: func(r *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 				names = r.AcceptableCAs
 				return &tls.Certificate{}, nil
 			}})
-		cc.SetDeadline(time.Now().Add(5 * time.Second))
-		if err := cc.Handshake(); err != nil {
+		if err := cc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := cc.HandshakeContext(t.Context()); err != nil {
 			t.Errorf("%s: %v", tls.CipherSuiteName(id), err)
 		} else if cs := cc.ConnectionState(); cs.CipherSuite != id {
 			t.Errorf("negotiated %s, want %s", tls.CipherSuiteName(cs.CipherSuite), tls.CipherSuiteName(id))
@@ -459,7 +463,7 @@ func TestHandshakeCANamesAndRSAKeyExchange(t *testing.T) {
 		if len(names) != 1 || !bytes.Equal(names[0], p.ca.RawSubject) {
 			t.Errorf("certificate request names %d CAs, want the one in ssl_server_ca_file", len(names))
 		}
-		cc.Close()
+		_ = cc.Close()
 	}
 }
 
@@ -485,9 +489,9 @@ func TestCertUsernameEncodings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var bmp []byte
-	for _, r := range "alice@example.com" {
-		bmp = append(bmp, 0, byte(r))
+	bmp := make([]byte, 0, 2*len("alice@example.com"))
+	for _, c := range []byte("alice@example.com") {
+		bmp = append(bmp, 0, c)
 	}
 	ucs4 := make([]byte, 0, 4*len(bmp)/2)
 	for i := 0; i < len(bmp); i += 2 {
@@ -626,10 +630,15 @@ func TestNoTLS12SuiteLeavesTLS13(t *testing.T) {
 	}
 	for v, want := range map[uint16]bool{tls.VersionTLS13: true, tls.VersionTLS12: false} {
 		sc, cc := net.Pipe()
-		go tls.Server(sc, serverConfig(b)).Handshake()
-		err := tls.Client(cc, &tls.Config{InsecureSkipVerify: true, MinVersion: v, MaxVersion: v}).Handshake()
-		sc.Close()
-		cc.Close()
+		for _, c := range []net.Conn{sc, cc} {
+			if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		go func() { _ = tls.Server(sc, serverConfig(b)).HandshakeContext(t.Context()) }()
+		err := tls.Client(cc, &tls.Config{RootCAs: p.roots(), ServerName: "lab.test", MinVersion: v, MaxVersion: v}).HandshakeContext(t.Context())
+		_ = sc.Close()
+		_ = cc.Close()
 		if (err == nil) != want {
 			t.Errorf("version %x: handshake error %v, want success %v", v, err, want)
 		}

@@ -113,8 +113,8 @@ func TestPOP3UserKeptAcrossSTLS(t *testing.T) {
 	c := h.dial()
 	c.line()
 	transcript(t, c, [][2]string{{"USER alice@example.com\r\n", "+OK"}, {"STLS\r\n", "+OK Begin TLS negotiation now."}})
-	tc := tls.Client(c.c, &tls.Config{InsecureSkipVerify: true})
-	if err := tc.Handshake(); err != nil {
+	tc := tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI})
+	if err := tc.HandshakeContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	tl := &client{t: t, c: tc, r: newReader(tc)}
@@ -340,15 +340,17 @@ func trustLoopback(_ *Deps, cfg *Config) {
 
 func proxyV2SSL(client byte, verify uint32, cn string) []byte {
 	b := []byte("\r\n\r\n\x00\r\nQUIT\n\x21\x11\x00\x00")
-	body := []byte{203, 0, 113, 7, 127, 0, 0, 1, 0x9c, 0x41, 0, 143}
-	sub := []byte{0x22, 0, byte(len(cn))}
+	sub := append([]byte{0x22}, chU16(len(cn))...)
 	sub = append(sub, cn...)
-	ssl := []byte{client, 0, 0, 0, 0}
+	ssl := make([]byte, 5, 5+len(sub))
+	ssl[0] = client
 	binary.BigEndian.PutUint32(ssl[1:], verify)
 	ssl = append(ssl, sub...)
-	body = append(body, 0x20, byte(len(ssl)>>8), byte(len(ssl)))
+	body := make([]byte, 0, 15+len(ssl))
+	body = append(body, 203, 0, 113, 7, 127, 0, 0, 1, 0x9c, 0x41, 0, 143, 0x20)
+	body = append(body, chU16(len(ssl))...)
 	body = append(body, ssl...)
-	binary.BigEndian.PutUint16(b[14:], uint16(len(body)))
+	copy(b[14:], chU16(len(body)))
 	return append(b, body...)
 }
 
@@ -400,7 +402,7 @@ func TestCertificateFingerprints(t *testing.T) {
 	}
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, opt)
 	c := h.dial()
-	tc := tls.Client(c.c, &tls.Config{InsecureSkipVerify: true, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: ckey}}})
+	tc := tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: ckey}}})
 	tl := &client{t: t, c: tc, r: newReader(tc)}
 	tl.line()
 	tl.send("a LOGIN alice@example.com lab-alice-pass\r\n")
@@ -416,15 +418,20 @@ func TestCertificateFingerprints(t *testing.T) {
 func writeSelfSigned(t *testing.T, dir, name string) (string, string) {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		IPAddresses: []net.IP{net.ParseIP(testNoSNI)}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	testTrust(t, der)
 	kder, _ := x509.MarshalECPrivateKey(key)
 	certFile, keyFile := filepath.Join(dir, name+".crt"), filepath.Join(dir, name+".key")
-	os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600)
-	os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), 0o600)
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	return certFile, keyFile
 }
 
@@ -438,10 +445,12 @@ func TestHandshakeBoundOnlyByPreLoginTimer(t *testing.T) {
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t),
 		func(_ *Deps, cfg *Config) { cfg.PreLoginTimeout = time.Minute })
 	c := h.dial()
-	c.c.SetDeadline(time.Now().Add(time.Minute))
+	if err := c.c.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(32 * time.Second)
-	tc := tls.Client(c.c, &tls.Config{InsecureSkipVerify: true})
-	if err := tc.Handshake(); err != nil {
+	tc := tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI})
+	if err := tc.HandshakeContext(t.Context()); err != nil {
 		t.Errorf("a handshake that starts after 32 seconds: %v", err)
 	}
 }
@@ -463,10 +472,10 @@ func TestWritesBoundByProgress(t *testing.T) {
 		cs, ss := net.Pipe()
 		pc := &progressConn{Conn: ss}
 		srv := tls.Server(pc, &tls.Config{Certificates: []tls.Certificate{crt}})
-		cl := tls.Client(cs, &tls.Config{InsecureSkipVerify: true})
+		cl := tls.Client(cs, &tls.Config{RootCAs: testRoots(), ServerName: "lab.test"})
 		hs := make(chan error, 1)
-		go func() { hs <- cl.Handshake() }()
-		if err := srv.Handshake(); err != nil {
+		go func() { hs <- cl.HandshakeContext(t.Context()) }()
+		if err := srv.HandshakeContext(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if err := <-hs; err != nil {
@@ -494,8 +503,8 @@ func TestWritesBoundByProgress(t *testing.T) {
 		case stall && (err == nil || time.Since(start) > 4*time.Second):
 			t.Errorf("a reader that stopped: %v after %v", err, time.Since(start))
 		}
-		cs.Close()
-		ss.Close()
+		_ = cs.Close()
+		_ = ss.Close()
 	}
 }
 
@@ -504,7 +513,9 @@ func newReader(c net.Conn) *bufio.Reader { return bufio.NewReader(c) }
 // readClosed reads to the end of a connection the server closed, with or without a reset.
 func readClosed(t *testing.T, c *client, within time.Duration) string {
 	t.Helper()
-	c.c.SetReadDeadline(time.Now().Add(within))
+	if err := c.c.SetReadDeadline(time.Now().Add(within)); err != nil {
+		t.Fatal(err)
+	}
 	b, err := io.ReadAll(c.r)
 	if err != nil && !strings.Contains(err.Error(), "connection reset") {
 		t.Fatalf("connection not closed within %v: %v (read %q)", within, err, b)

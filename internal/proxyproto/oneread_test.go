@@ -27,11 +27,15 @@ func TestHeaderInOneRead(t *testing.T) {
 		cl, sv := net.Pipe()
 		go func() {
 			for _, w := range c.writes {
-				cl.Write(w)
+				if _, err := cl.Write(w); err != nil {
+					return
+				}
 				time.Sleep(50 * time.Millisecond)
 			}
 		}()
-		sv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := sv.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		_, err := Read(bufio.NewReader(sv))
 		if (err == nil) != c.ok {
 			t.Errorf("%s: %v", c.name, err)
@@ -39,7 +43,7 @@ func TestHeaderInOneRead(t *testing.T) {
 		if err != nil && !errors.As(err, new(PeekError)) && err.Error() != "Failed to read full header" {
 			t.Errorf("%s: %v is not a PeekError", c.name, err)
 		}
-		cl.Close()
-		sv.Close()
+		_ = cl.Close()
+		_ = sv.Close()
 	}
 }

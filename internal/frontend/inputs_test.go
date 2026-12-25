@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
@@ -149,7 +150,9 @@ func TestByeBeforeProxyHeader(t *testing.T) {
 	s := <-h.sessions
 	time.Sleep(100 * time.Millisecond)
 	s.Bye()
-	c.c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := c.c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if b, _ := io.ReadAll(c.r); len(b) != 0 {
 		t.Errorf("BYE before the PROXY header: %q", b)
 	}
@@ -191,15 +194,21 @@ func TestLexerUTF8Runs(t *testing.T) {
 // OpenSSL refuses use_srtp in a TLS ClientHello with illegal_parameter.
 func TestUseSRTPRefused(t *testing.T) {
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t))
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	nc.Write(clientHelloWithSRTP())
+	defer func() { _ = nc.Close() }()
+	if err := nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nc.Write(clientHelloWithSRTP()); err != nil {
+		t.Fatal(err)
+	}
 	b := make([]byte, 7)
-	io.ReadFull(nc, b)
+	if _, err := io.ReadFull(nc, b); err != nil {
+		t.Fatalf("reply % x: %v", b, err)
+	}
 	if want := []byte{0x15, 3, 3, 0, 2, 2, 47}; !bytes.Equal(b, want) {
 		t.Errorf("reply % x, want % x", b, want)
 	}
@@ -207,18 +216,22 @@ func TestUseSRTPRefused(t *testing.T) {
 
 func clientHelloWithSRTP() []byte {
 	ext := func(t uint16, d []byte) []byte {
-		return append([]byte{byte(t >> 8), byte(t), byte(len(d) >> 8), byte(len(d))}, d...)
+		e := append(binary.BigEndian.AppendUint16(nil, t), chU16(len(d))...)
+		return append(e, d...)
 	}
 	exts := ext(10, []byte{0, 4, 0, 29, 0, 23})
 	exts = append(exts, ext(11, []byte{1, 0})...)
 	exts = append(exts, ext(13, []byte{0, 4, 4, 3, 8, 4})...)
 	exts = append(exts, ext(14, []byte{0, 2, 0, 1, 0})...)
-	body := []byte{3, 3}
+	body := binary.BigEndian.AppendUint16(nil, tls.VersionTLS12)
 	body = append(body, make([]byte, 32)...)
-	body = append(body, 0, 0, 4, 0xc0, 0x2b, 0x13, 0x01, 1, 0, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, 0, 0, 4, 0xc0, 0x2b, 0x13, 0x01, 1, 0)
+	body = append(body, chU16(len(exts))...)
 	body = append(body, exts...)
-	hs := append([]byte{1, 0, byte(len(body) >> 8), byte(len(body))}, body...)
-	return append([]byte{0x16, 3, 1, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+	hs := append([]byte{1, 0}, chU16(len(body))...)
+	hs = append(hs, body...)
+	rec := append([]byte{0x16, 3, 1}, chU16(len(hs))...)
+	return append(rec, hs...)
 }
 
 // A CAPABILITY before login and before STARTTLS gets the capabilities untagged.
@@ -371,14 +384,16 @@ func TestListKeysExpand(t *testing.T) {
 // SNI, as OpenSSL does when it picks the version.
 func TestNoCertAlertUsesVersionBeforeSNI(t *testing.T) {
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t), noKeyForName(t, "alt.lab.test"))
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
-	nc.SetDeadline(time.Now().Add(5 * time.Second))
-	tc := tls.Client(nc, &tls.Config{ServerName: "alt.lab.test", InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
-	err = tc.Handshake()
+	defer func() { _ = nc.Close() }()
+	if err = nc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	tc := tls.Client(nc, &tls.Config{ServerName: "alt.lab.test", RootCAs: testRoots(), MinVersion: tls.VersionTLS12})
+	err = tc.HandshakeContext(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "handshake failure") {
 		t.Errorf("client offering TLS 1.2 and 1.3: %v, want handshake_failure (40)", err)
 	}
@@ -419,13 +434,15 @@ func TestLiteralMinusBeforeSNIAndSTARTTLS(t *testing.T) {
 		}
 	}
 	h := newListenerHarness(t, Listener{Proto: "imap", Name: "imaps", SSL: true}, labUsers, withTLS(t), minus)
-	nc, err := net.Dial("tcp", h.addr)
+	nc, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", h.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tc := tls.Client(nc, &tls.Config{ServerName: "alt.lab.test", InsecureSkipVerify: true})
+	tc := tls.Client(nc, &tls.Config{ServerName: "alt.lab.test", RootCAs: testRoots()})
 	c := &client{t: t, c: tc, r: bufio.NewReader(tc)}
-	tc.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := tc.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if l := c.line(); !strings.Contains(l, "LITERAL-") {
 		t.Errorf("greeting after SNI: %q", l)
 	}
@@ -438,9 +455,11 @@ func TestLiteralMinusBeforeSNIAndSTARTTLS(t *testing.T) {
 	c.line()
 	c.send("s STARTTLS\r\n")
 	c.line()
-	tc = tls.Client(c.c, &tls.Config{InsecureSkipVerify: true})
+	tc = tls.Client(c.c, &tls.Config{RootCAs: testRoots(), ServerName: testNoSNI})
 	c = &client{t: t, c: tc, r: bufio.NewReader(tc)}
-	tc.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := tc.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	c.send("a CAPABILITY\r\n")
 	if l := strings.Join(c.until("a "), "\n"); !strings.Contains(l, "LITERAL-") {
 		t.Errorf("CAPABILITY after STARTTLS: %q", l)
@@ -456,11 +475,11 @@ func TestLiteralMinusBeforeSNIAndSTARTTLS(t *testing.T) {
 func TestChannelBindingSentOnce(t *testing.T) {
 	rec := &recorder{}
 	path := filepath.Join(t.TempDir(), "auth-client")
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -468,9 +487,11 @@ func TestChannelBindingSentOnce(t *testing.T) {
 				return
 			}
 			go func() {
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r := bufio.NewReader(c)
-				c.Write([]byte("VERSION\t1\t3\nMECH\tSCRAM-SHA-256-PLUS\tmutual-auth\tchannel-binding\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n"))
+				if _, err := c.Write([]byte("VERSION\t1\t3\nMECH\tSCRAM-SHA-256-PLUS\tmutual-auth\tchannel-binding\nSPID\t1\nCUID\t1\nCOOKIE\t00\nDONE\n")); err != nil {
+					return
+				}
 				conts := 0
 				for {
 					l, err := r.ReadString('\n')
@@ -480,14 +501,21 @@ func TestChannelBindingSentOnce(t *testing.T) {
 					l = strings.TrimSuffix(l, "\n")
 					rec.add(l)
 					f := strings.Split(l, "\t")
+					var reply string
 					switch {
 					case f[0] == "AUTH":
-						c.Write([]byte("CONT\t" + f[1] + "\t" + b64("server-first") + "\tchannel_binding=tls-exporter\n"))
+						reply = "CONT\t" + f[1] + "\t" + b64("server-first") + "\tchannel_binding=tls-exporter\n"
 					case f[0] == "CONT" && conts == 0:
 						conts++
-						c.Write([]byte("CONT\t" + f[1] + "\t" + b64("server-second") + "\n"))
+						reply = "CONT\t" + f[1] + "\t" + b64("server-second") + "\n"
 					case f[0] == "CONT":
-						c.Write([]byte("FAIL\t" + f[1] + "\n"))
+						reply = "FAIL\t" + f[1] + "\n"
+					}
+					if reply == "" {
+						continue
+					}
+					if _, err := io.WriteString(c, reply); err != nil {
+						return
 					}
 				}
 			}()

@@ -8,8 +8,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
+	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"syscall"
@@ -17,26 +20,38 @@ import (
 	"time"
 )
 
+func be16(n int) []byte {
+	if n < 0 || n > math.MaxUint16 {
+		panic(fmt.Sprintf("%d does not fit in 16 bits", n))
+	}
+	return binary.BigEndian.AppendUint16(nil, uint16(n))
+}
+
 func helloExt(typ uint16, data []byte) []byte {
-	return append([]byte{byte(typ >> 8), byte(typ), byte(len(data) >> 8), byte(len(data))}, data...)
+	ext := binary.BigEndian.AppendUint16(nil, typ)
+	ext = append(ext, be16(len(data))...)
+	return append(ext, data...)
 }
 
 // rawHello is a ClientHello record with these suites and extensions.
 func rawHello(suites []uint16, exts ...[]byte) []byte {
 	body := append([]byte{3, 3}, make([]byte, 32)...)
-	body = append(body, 0, byte(2*len(suites)>>8), byte(2*len(suites)))
+	body = append(body, 0)
+	body = append(body, be16(2*len(suites))...)
 	for _, s := range suites {
-		body = append(body, byte(s>>8), byte(s))
+		body = binary.BigEndian.AppendUint16(body, s)
 	}
 	body = append(body, 1, 0)
 	var e []byte
 	for _, x := range exts {
 		e = append(e, x...)
 	}
-	body = append(body, byte(len(e)>>8), byte(len(e)))
+	body = append(body, be16(len(e))...)
 	body = append(body, e...)
-	hs := append([]byte{1, 0, byte(len(body) >> 8), byte(len(body))}, body...)
-	return append([]byte{0x16, 3, 1, byte(len(hs) >> 8), byte(len(hs))}, hs...)
+	hs := append([]byte{1, 0}, be16(len(body))...)
+	hs = append(hs, body...)
+	rec := append([]byte{0x16, 3, 1}, be16(len(hs))...)
+	return append(rec, hs...)
 }
 
 // The JA3 string ssl_clienthello_callback builds: SSL_version()-1 before a
@@ -61,7 +76,7 @@ func TestProbeJA3(t *testing.T) {
 		helloExt(16, []byte{0, 5, 4, 'i', 'm', 'a', 'p'}),
 		helloExt(13, []byte{0, 4, 4, 3, 8, 4}),
 		helloExt(17513, nil),
-		helloExt(51, append([]byte{0, byte(len(ks))}, ks...)),
+		helloExt(51, append(be16(len(ks)), ks...)),
 		helloExt(45, []byte{1, 1}),
 		helloExt(43, []byte{4, 3, 4, 3, 3}),
 		helloExt(21, make([]byte, 8)))
@@ -108,24 +123,31 @@ func rsaSelfSigned(t testing.TB) (certPEM, keyPEM string) {
 // groups or the ones given.
 func goHello(t testing.TB, max uint16, groups ...tls.CurveID) []byte {
 	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-	go tls.Client(a, &tls.Config{ServerName: "lab.test", InsecureSkipVerify: true, MaxVersion: max, CurvePreferences: groups}).Handshake()
-	b.SetReadDeadline(time.Now().Add(5 * time.Second))
-	hdr := make([]byte, 5)
-	if _, err := io.ReadFull(b, hdr); err != nil {
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
+	go func() {
+		_ = tls.Client(a, &tls.Config{ServerName: "lab.test", MaxVersion: max, CurvePreferences: groups}).HandshakeContext(t.Context())
+	}()
+	if err := b.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	body := make([]byte, int(hdr[3])<<8|int(hdr[4]))
-	if _, err := io.ReadFull(b, body); err != nil {
+	var hdr [5]byte
+	if _, err := io.ReadFull(b, hdr[:]); err != nil {
 		t.Fatal(err)
 	}
-	return append(hdr, body...)
+	rec := make([]byte, 5+(int(hdr[3])<<8|int(hdr[4])))
+	copy(rec, hdr[:])
+	if _, err := io.ReadFull(b, rec[5:]); err != nil {
+		t.Fatal(err)
+	}
+	return rec
 }
 
-func cpuTime() time.Duration {
+func cpuTime(t testing.TB) time.Duration {
 	var ru syscall.Rusage
-	syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		t.Fatal(err)
+	}
 	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 }
 
@@ -153,7 +175,7 @@ func BenchmarkProbe(b *testing.B) {
 		}
 		hello := goHello(b, k.maxVersion, k.groups...)
 		b.Run(k.name, func(b *testing.B) {
-			start := cpuTime()
+			start := cpuTime(b)
 			for b.Loop() {
 				p, err := NewProbe(c, "imap")
 				if err != nil {
@@ -169,7 +191,7 @@ func BenchmarkProbe(b *testing.B) {
 				}
 				p.Free()
 			}
-			b.ReportMetric(float64(cpuTime()-start)/float64(b.N)/1e3, "cpu-us/op")
+			b.ReportMetric(float64(cpuTime(b)-start)/float64(b.N)/1e3, "cpu-us/op")
 		})
 	}
 }

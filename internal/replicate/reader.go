@@ -69,7 +69,7 @@ func (r *Replicator) drain(ef *evFile, warned map[string]bool) bool {
 		r.mu.Lock()
 		off := ef.rec.Offset
 		r.mu.Unlock()
-		c, err := readLines(ef.f, off)
+		c, err := readLines(ef.f, off, r.cfg.Doveadm.OwnField)
 		if err != nil {
 			if !warned["read "+ef.rec.Name] {
 				r.log.Error("reading the event file failed", "file", ef.rec.Name, "err", err)
@@ -93,15 +93,23 @@ func (r *Replicator) drain(ef *evFile, warned map[string]bool) bool {
 			if e.start.After(r.lastEvent) {
 				r.lastEvent = e.start
 			}
+			if r.refuseLocked(e.user, "event") {
+				continue
+			}
 			taken := false
 			if e.doveadm {
-				if e.start.IsZero() {
-					if !r.noTimeWarned {
-						r.noTimeWarned = true
-						r.log.Warn("a doveadm Sieve event has no start_time; add timestamps to the metric's exporter_include, with the exporter's time_format = rfc3339. Such an event is never taken for this side's own Sieve command", "file", ef.rec.Name, "user", e.user)
+				if e.start.IsZero() && !r.noTimeWarned {
+					r.noTimeWarned = true
+					cost := "Such an event is never taken for this side's own Sieve command"
+					if r.cfg.Doveadm.OwnField != "" {
+						cost = "Until then an expected event is pruned an hour after its window by the clock, and this side's own Sieve event read after that counts as a change"
 					}
-				} else {
-					taken = r.takeExpectedLocked(e.user, e.sieve.Kind, e.start)
+					r.log.Warn("a doveadm Sieve event has no start_time; add timestamps to the metric's exporter_include, with the exporter's time_format = rfc3339. "+cost, "file", ef.rec.Name, "user", e.user)
+				}
+				if e.own {
+					taken = r.takeExpectedLocked(e.user, e.sieve.Kind, e.start, true)
+				} else if r.cfg.Doveadm.OwnField == "" && !e.start.IsZero() {
+					taken = r.takeExpectedLocked(e.user, e.sieve.Kind, e.start, false)
 				}
 			}
 			if taken || e.ignore {
@@ -130,7 +138,7 @@ func (r *Replicator) openCurrent(ef *evFile, warned map[string]bool) bool {
 	}
 	fi, err := f.Stat()
 	if err != nil {
-		f.Close()
+		_ = f.Close()
 		return false
 	}
 	dev, ino := fileID(fi)
@@ -192,12 +200,12 @@ func (r *Replicator) maybeRotate(ctx context.Context, warned map[string]bool) {
 	r.mu.Lock()
 	// A name another tool gave a file, logrotate for one, is not taken over.
 	name := fmt.Sprintf("%s.%d", r.cfg.Events.File, r.seq)
-	for _, err := os.Lstat(name); err == nil; _, err = os.Lstat(name) {
+	for _, err = os.Lstat(name); err == nil; _, err = os.Lstat(name) {
 		r.seq++
 		name = fmt.Sprintf("%s.%d", r.cfg.Events.File, r.seq)
 	}
 	r.mu.Unlock()
-	if err := os.Rename(r.cfg.Events.File, name); err != nil {
+	if err = os.Rename(r.cfg.Events.File, name); err != nil {
 		if !warned["rotate"] {
 			r.log.Error("rotating the event file failed; retrying", "file", r.cfg.Events.File, "to", name, "err", err)
 			warned["rotate"] = true
@@ -216,13 +224,13 @@ func (r *Replicator) maybeRotate(ctx context.Context, warned map[string]bool) {
 		cur.rec.Name = old
 		cur.rotated, cur.reopened = true, false
 		moved := &evFile{rec: fileRec{Name: name}, rotated: true}
-		if f, err := os.Open(name); err == nil {
+		if f, err := os.Open(name); err == nil { // #nosec G304 -- the operator's path, opened as written, as Dovecot does; filepath.Clean would open another file after a symlink
 			if mfi, err := f.Stat(); err == nil {
 				moved.f = f
 				moved.rec.Dev, moved.rec.Ino = fileID(mfi)
 				moved.rec.Birth = openBirth(f)
 			} else {
-				f.Close()
+				_ = f.Close()
 			}
 		}
 		if moved.f != nil {
@@ -307,7 +315,7 @@ func (r *Replicator) retireRotated(ctx context.Context, warned map[string]bool) 
 			continue
 		}
 		r.mu.Unlock()
-		ef.f.Close()
+		_ = ef.f.Close()
 		delete(warned, "held "+ef.rec.Name)
 		// Only a file this replicator names is deleted: one that was replaced
 		// outside it keeps the name it was given there.

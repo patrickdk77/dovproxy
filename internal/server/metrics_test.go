@@ -70,11 +70,11 @@ func meteredServer(t *testing.T, extra ...string) (*Server, string) {
 	t.Setenv(fakeEnv+"_PORT", strconv.Itoa(port))
 	dir := t.TempDir()
 	conf, routes, master, yaml := filepath.Join(dir, "dovecot.conf"), filepath.Join(dir, "routes.yaml"), filepath.Join(dir, "master"), filepath.Join(dir, "dovproxy.yaml")
-	os.WriteFile(conf, []byte("# lab\n"), 0o644)
-	os.WriteFile(routes, []byte("alice@example.com: b1\n"), 0o644)
-	os.WriteFile(master, []byte("secret\n"), 0o600)
-	os.WriteFile(yaml, []byte(fmt.Sprintf("dovecot:\n  config: %s\n  doveconf: %s\n  auth:\n    client_socket: %s\nbackend:\n  static:\n    - id: b1\n      address: 127.0.0.1\n  master:\n    user: dovproxy\n    password_file: %s\nrouting:\n  file: %s\ndrain:\n  delay: 0s\n  grace: 0s\nadmin:\n  listen: 127.0.0.1:0\n%s",
-		conf, os.Args[0], authPath, master, routes, strings.Join(extra, ""))), 0o644)
+	mustWriteFile(t, conf, []byte("# lab\n"), 0o600)
+	mustWriteFile(t, routes, []byte("alice@example.com: b1\n"), 0o600)
+	mustWriteFile(t, master, []byte("secret\n"), 0o600)
+	mustWriteFile(t, yaml, []byte(fmt.Sprintf("dovecot:\n  config: %s\n  doveconf: %s\n  auth:\n    client_socket: %s\n    userdb_socket: %[4]s\n    master_socket: %[4]s\nbackend:\n  static:\n    - id: b1\n      address: 127.0.0.1\n  master:\n    user: dovproxy\n    password_file: %s\nrouting:\n  file: %s\ndrain:\n  delay: 0s\n  grace: 0s\nadmin:\n  listen: 127.0.0.1:0\n%s",
+		conf, os.Args[0], authPath, aliceUserdb(t), master, routes, strings.Join(extra, ""))), 0o600)
 	s := &Server{ConfigPath: yaml, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	t.Cleanup(s.cancel)
@@ -89,7 +89,7 @@ func meteredServer(t *testing.T, extra ...string) (*Server, string) {
 	t.Cleanup(func() {
 		s.mu.Lock()
 		for _, bl := range s.bound {
-			bl.ln.Close()
+			_ = bl.ln.Close()
 		}
 		s.mu.Unlock()
 	})
@@ -108,13 +108,15 @@ func TestMetricsConfigLoads(t *testing.T) {
 	if n := metrics.SampleCount(m.ConfigLoadSeconds); n != 1 {
 		t.Errorf("load time observations %d, want 1", n)
 	}
-	os.WriteFile(e.conf, []byte("fail\n"), 0o644)
+	mustWriteFile(t, e.conf, []byte("fail\n"), 0o600)
 	e.s.checkWatched()
 	if v := testutil.ToFloat64(m.ConfigLoads.WithLabelValues("failed")); v != 1 {
 		t.Errorf("config loads{failed} %v after a failed load, want 1", v)
 	}
-	os.WriteFile(e.s.ConfigPath, []byte("backend: [\n"), 0o644)
-	e.s.Reload("test")
+	mustWriteFile(t, e.s.ConfigPath, []byte("backend: [\n"), 0o600)
+	if err := e.s.Reload("test"); err == nil {
+		t.Error("a dovproxy.yaml that does not parse reloaded")
+	}
 	if v := testutil.ToFloat64(m.ConfigLoads.WithLabelValues("failed")); v != 2 {
 		t.Errorf("config loads{failed} %v after a dovproxy.yaml that does not parse, want 2", v)
 	}
@@ -125,11 +127,11 @@ func TestMetricsListenerBinds(t *testing.T) {
 	if v := testutil.ToFloat64(s.metrics.ListenerBinds.WithLabelValues("ok")); v != 1 {
 		t.Errorf("listener binds{ok} %v, want 1", v)
 	}
-	busy, err := net.Listen("tcp", "127.0.0.3:0")
+	busy, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.3:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer busy.Close()
+	defer func() { _ = busy.Close() }()
 	t.Setenv(fakeEnv+"_PORT", strconv.Itoa(busy.Addr().(*net.TCPAddr).Port))
 	e2 := newTestServer(t)
 	if v := testutil.ToFloat64(e2.s.metrics.ListenerBinds.WithLabelValues("failed")); v != 1 {
@@ -222,19 +224,19 @@ func TestMetricsDrainOpenSessions(t *testing.T) {
 	s.cfg = &cfg
 	s.mu.Unlock()
 	dial := func() (net.Conn, *bufio.Reader) {
-		cl, err := net.Dial("tcp", "127.0.0.3:"+port)
+		cl, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.3:"+port)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { cl.Close() })
-		cl.SetDeadline(time.Now().Add(20 * time.Second))
+		t.Cleanup(func() { _ = cl.Close() })
+		noError(t, cl.SetDeadline(time.Now().Add(20*time.Second)))
 		r := bufio.NewReader(cl)
-		r.ReadString('\n')
+		mustReadLine(t, r)
 		return cl, r
 	}
 	in, r := dial()
-	io.WriteString(in, "a LOGIN alice@example.com x\r\n")
-	if l, err := r.ReadString('\n'); l != "a OK done\r\n" {
+	mustWriteString(t, in, "a LOGIN alice@example.com x\r\n")
+	if l, err := r.ReadString('\n'); l != "a OK [CAPABILITY IMAP4rev1 SASL-IR ID] done\r\n" {
 		t.Fatalf("login: %q %v", l, err)
 	}
 	pre, _ := dial()
@@ -256,14 +258,14 @@ func TestMetricsDrainOpenSessions(t *testing.T) {
 		close(done)
 	}()
 	waitFor("the gauge to show the logged-in session", func() bool { return testutil.ToFloat64(s.metrics.DrainOpen) == 1 })
-	in.Close()
+	noError(t, in.Close())
 	waitFor("the gauge to drop when the session ends", func() bool { return testutil.ToFloat64(s.metrics.DrainOpen) == 0 })
 	select {
 	case <-done:
 		t.Fatal("the drain ended with a session open")
 	default:
 	}
-	pre.Close()
+	noError(t, pre.Close())
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
@@ -281,16 +283,16 @@ func TestMetricsDrainHeldSession(t *testing.T) {
 	s.cfg = &cfg
 	s.mu.Unlock()
 	login := func() (net.Conn, *bufio.Reader) {
-		cl, err := net.Dial("tcp", "127.0.0.3:"+port)
+		cl, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", "127.0.0.3:"+port)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { cl.Close() })
-		cl.SetDeadline(time.Now().Add(20 * time.Second))
+		t.Cleanup(func() { _ = cl.Close() })
+		noError(t, cl.SetDeadline(time.Now().Add(20*time.Second)))
 		r := bufio.NewReader(cl)
-		r.ReadString('\n')
-		io.WriteString(cl, "a LOGIN alice@example.com x\r\n")
-		if l, err := r.ReadString('\n'); l != "a OK done\r\n" {
+		mustReadLine(t, r)
+		mustWriteString(t, cl, "a LOGIN alice@example.com x\r\n")
+		if l, err := r.ReadString('\n'); l != "a OK [CAPABILITY IMAP4rev1 SASL-IR ID] done\r\n" {
 			t.Fatalf("login: %q %v", l, err)
 		}
 		return cl, r
@@ -304,9 +306,9 @@ func TestMetricsDrainHeldSession(t *testing.T) {
 		}
 	}
 	first, r := login()
-	io.WriteString(first, "b LOGOUT\r\n")
-	r.ReadString('\n')
-	r.ReadString('\n')
+	mustWriteString(t, first, "b LOGOUT\r\n")
+	mustReadLine(t, r)
+	mustReadLine(t, r)
 	waitFor("the parked connection", func() bool { return s.pool.Len() == 1 })
 	waitFor("the first session to end", func() bool { return s.SessionCount() == 0 })
 	login()
@@ -338,9 +340,9 @@ func TestMetricsEndpoint(t *testing.T) {
 	if err := s.startAdmin("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.adminSrv.Close() })
+	t.Cleanup(func() { _ = s.adminSrv.Close() })
 	rec := httptest.NewRecorder()
-	s.adminSrv.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	s.adminSrv.Handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	p := expfmt.NewTextParser(model.UTF8Validation)
 	mfs, err := p.TextToMetricFamilies(rec.Body)
 	if err != nil {

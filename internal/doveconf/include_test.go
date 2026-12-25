@@ -57,3 +57,18 @@ func TestIncludeBuiltinGroup(t *testing.T) {
 		})
 	}
 }
+
+// A built-in group defined again with a list from a file that ends in a newline:
+// doveconf -n with the labels prints the list and then an empty line, as the image does,
+// and the load refuses the include with its own text.
+func TestRedefinedGroupListFromFile(t *testing.T) {
+	fx, err := ReadFixture(readFile(t, "testdata/group-redefined.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.Out["doveconf -P -n @mailbox_defaults @metric_defaults"] = []byte("group @mailbox_defaults english {\n  mail_plugins = quota\n\n}\n")
+	_, err = (&Loader{Runner: fx}).Load(context.Background())
+	if want := "namespace inbox { }: dovproxy does not support include groups: @mailbox_defaults = english includes group @mailbox_defaults english, which the config defines again; doveconf -P -n @mailbox_defaults shows it"; err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+}
