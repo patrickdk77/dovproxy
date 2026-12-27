@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -248,17 +247,13 @@ func (c *Client) Who(ctx context.Context, b route.Backend, user string) (int, er
 // so that dsync's user lock keeps the two syncs of one user apart.
 const syncLockTimeout = "30"
 
-// Sync has from run "doveadm sync" of user with to's doveadm server, over the TCP
-// protocol on the backends' doveadm port.
-func (c *Client) Sync(ctx context.Context, from, to route.Backend, user string) error {
-	cfg := c.config()
-	if cfg == nil {
-		return ErrNoConfig
-	}
-	if cfg.TCPPort == 0 {
+// Sync has from run "doveadm sync" of user with the doveadm server of to at listener,
+// the host:port of its ssl doveadm listener, over tcps.
+func (c *Client) Sync(ctx context.Context, from, to route.Backend, listener, user string) error {
+	if listener == "" {
 		return fmt.Errorf("backend %s: %w", to.ID, errNoListener)
 	}
-	r, err := c.Run(ctx, from, user, []string{cmdSync, "-l", syncLockTimeout, "tcp:" + net.JoinHostPort(to.Address, strconv.Itoa(cfg.TCPPort))})
+	r, err := c.Run(ctx, from, user, []string{cmdSync, "-l", syncLockTimeout, "tcps:" + listener})
 	if err != nil {
 		return err
 	}

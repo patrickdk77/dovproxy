@@ -1,0 +1,32 @@
+[Unit]
+Description=dovproxy, a proxy for Dovecot backends
+After=network-online.target dovecot-auth.service
+Wants=network-online.target dovecot-auth.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=dovproxy
+Group=dovproxy
+ExecStart=/usr/local/bin/dovproxy proxy -config /etc/dovproxy/dovproxy.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM drains: up to 5s for a leader to hand off + drain.delay 5s +
+# drain.grace 30s + up to 125s for an LMTP delivery's backend reply. The doveconf
+# runs get SIGKILL only at the end.
+KillMode=mixed
+TimeoutStopSec=170
+Restart=on-failure
+RestartSec=2s
+# cluster.raft.data_dir defaults to /var/lib/dovproxy/raft.
+StateDirectory=dovproxy
+StateDirectoryMode=0750
+# Binds the mail ports below 1024 as an unprivileged user.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

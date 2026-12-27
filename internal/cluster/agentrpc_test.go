@@ -44,10 +44,10 @@ func TestAgentLeaseAndWatch(t *testing.T) {
 	if _, err := n.Assign(ctx, "alice@example.com", "b1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b9"})); err == nil || !strings.Contains(err.Error(), "not in the table") {
+	if _, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b9"})); err == nil || !strings.Contains(err.Error(), "not in the table") {
 		t.Fatalf("renewal for an unknown backend: %v", err)
 	}
-	idx, ttl, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1", Dovecot: "42", Storage: StorageReport{State: StorageReportOK}}))
+	idx, ttl, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1", Dovecot: "42", Storage: StorageReport{State: StorageReportOK}}))
 	if err != nil || idx == 0 || ttl != n.ttl() {
 		t.Fatalf("renew %d %s %v, want the leader's TTL %s", idx, ttl, err, n.ttl())
 	}
@@ -89,6 +89,45 @@ func TestAgentLeaseAndWatch(t *testing.T) {
 	}
 }
 
+// A renewal tells the agent when the table holds its lease as expired and the
+// leader's record of its lease has ended or is missing, so an agent whose clock stood
+// still self-fences. A backend whose lease the table does not hold as expired gets no
+// flag, whether or not the leader has a record of its agent. Neither does a renewal
+// after one that counted while the table still holds the lease as expired, or the
+// agent would self-fence twice.
+func TestRenewalSaysTheLeaseExpired(t *testing.T) {
+	c, n, ls := manualLeader(t, nil)
+	ac := c.agentClient(t)
+	ctx := t.Context()
+	renew := func(what string, want bool) {
+		t.Helper()
+		if _, _, expired, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil || expired != want {
+			t.Fatalf("%s: expired %v %v, want %v", what, expired, err, want)
+		}
+	}
+	if _, _, expired, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b2"})); err != nil || expired {
+		t.Fatalf("a first renewal with no record and no lease in the table: expired %v %v", expired, err)
+	}
+	renew("a first renewal", false)
+	n.evalAgents(ctx, ls, time.Now())
+	renew("a renewal of a valid lease", false)
+	ls.mu.Lock()
+	until := ls.agents["b1"].until
+	ls.mu.Unlock()
+	time.Sleep(time.Until(until) + 50*time.Millisecond)
+	n.evalAgents(ctx, ls, time.Now())
+	if r, _ := n.fsm.Backend("b1"); r.Lease != LeaseExpired {
+		t.Fatalf("the table holds b1's lease as %q once the leader's record ended", r.Lease)
+	}
+	renew("a renewal once the leader's record ended", true)
+	renew("a renewal after one that counted, while the table still holds the lease as expired", false)
+	n.ls.Store(newLeaderState(n, time.Now(), ls.term))
+	renew("a renewal to a leader with no record, while the table holds the lease as expired", true)
+	n.ls.Store(ls)
+	n.evalAgents(ctx, ls, time.Now())
+	renew("a renewal once the lease is valid again", false)
+}
+
 func TestAgentClientFindsTheLeader(t *testing.T) {
 	c := newTestCluster(t, 3)
 	c.startStatic(3, 3)
@@ -105,7 +144,7 @@ func TestAgentClientFindsTheLeader(t *testing.T) {
 	})
 	ac := c.agentClient(t)
 	for range 3 {
-		if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
+		if _, _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -306,7 +345,7 @@ func TestAgentClientOutlastsADeadLeader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	start := time.Now()
-	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+	if _, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatalf("a renewal with a dead leader cached: %v after %s", err, time.Since(start))
 	}
 	if took := time.Since(start); took > 3*time.Second {
@@ -318,7 +357,7 @@ func TestAgentClientOutlastsADeadLeader(t *testing.T) {
 	ac.mu.Unlock()
 	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err == nil {
+	if _, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err == nil {
 		t.Fatal("a renewal with no live peer")
 	}
 	ac.mu.Lock()
@@ -370,13 +409,13 @@ func TestAgentRenewalOutlastsAHungLeaderConnection(t *testing.T) {
 	ac.mu.Lock()
 	ac.leader, ac.peers = ln.Addr().String(), 2
 	ac.mu.Unlock()
-	if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil || calls.Load() != 1 {
+	if _, _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil || calls.Load() != 1 {
 		t.Fatalf("the first renewal, from the peer that still answers: %v, %d requests", err, calls.Load())
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	start := time.Now()
-	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+	if _, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatalf("a renewal with a hung leader connection: %v after %s", err, time.Since(start))
 	}
 	if took := time.Since(start); took > 3*time.Second {
@@ -434,7 +473,7 @@ func TestAgentRenewalWaitsForASlowLeader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	start := time.Now()
-	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+	if _, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatalf("a renewal with a leader that answers in 1.2s of 4s and four peers: %v after %s", err, time.Since(start))
 	}
 }
@@ -453,7 +492,7 @@ func TestAgentRenewalGivesTheOnlyPeerTheWholeTime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	start := time.Now()
-	if _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
+	if _, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatalf("a renewal with one peer that answers in 2.6s of 4s: %v after %s", err, time.Since(start))
 	}
 }

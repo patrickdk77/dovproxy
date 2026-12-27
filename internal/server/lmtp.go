@@ -20,6 +20,7 @@ type lmtpState struct {
 	hostOnce sync.Once
 	host     string
 	inFlight route.InFlight
+	cuts     lmtp.Cuts
 }
 
 var hostDomain = lmtp.HostDomain
@@ -51,6 +52,7 @@ func (s *Server) applyLMTP(cfg *config.Config, on bool) {
 		OnBackend: s.setReach,
 		Hostname:  s.lmtp.host,
 		InFlight:  &s.lmtp.inFlight,
+		Cuts:      &s.lmtp.cuts,
 	})
 }
 

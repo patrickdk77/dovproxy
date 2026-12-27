@@ -399,7 +399,9 @@ func TestCrashLosesNothing(t *testing.T) {
 				})
 				// queue some that stay queued: their syncs block
 				for i := 10; i < 13; i++ {
+					w.mu.Lock()
 					w.block[fmt.Sprintf("u%d", i)] = make(chan struct{})
+					w.mu.Unlock()
 					a.change(w, fmt.Sprintf("u%d", i), "m")
 				}
 				waitUntil(t, 5*time.Second, "blocked syncs running", func() bool { return a.counter("dovproxy_replicate_syncs_running", nil) == 3 })
@@ -504,7 +506,9 @@ func TestSurvivorSyncsStuckUsersFirst(t *testing.T) {
 				}
 				// The dead side's syncs stall, so its entries stay queued.
 				for _, u := range []string{"s1", "s2", "s3"} {
+					w.mu.Lock()
 					w.exitFor[u] = 65
+					w.mu.Unlock()
 					d.change(w, u, "stuck-"+u)
 				}
 				waitUntil(t, 5*time.Second, "stuck users in the survivor's copy", func() bool {
@@ -517,9 +521,11 @@ func TestSurvivorSyncsStuckUsersFirst(t *testing.T) {
 					mustRemoveAll(t, d.cfg.StateDir)
 					mustRemove(t, d.cfg.Events.File)
 				}
+				w.mu.Lock()
 				for _, u := range []string{"s1", "s2", "s3"} {
 					delete(w.exitFor, u)
 				}
+				w.mu.Unlock()
 				// The users fail over to the survivor, and other users change there.
 				for _, u := range []string{"o1", "o2", "o3", "s1"} {
 					s.change(w, u, "new-"+u)

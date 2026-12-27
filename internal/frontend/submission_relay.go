@@ -423,6 +423,7 @@ func (o *osslConn) Write(b []byte) (int, error) {
 
 func (o *osslConn) Close() error {
 	o.c.Shutdown()
+	_ = o.SetWriteDeadline(time.Now().Add(noticeWait))
 	_ = o.flush()
 	o.c.Free()
 	return o.Conn.Close()

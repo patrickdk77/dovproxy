@@ -74,8 +74,8 @@ func TestLoadDoveadmFixture(t *testing.T) {
 	if d.HAProxyTrustedNetworks != "203.0.113.0/24" || d.HAProxyTimeout != "3 secs" {
 		t.Errorf("haproxy settings %q %q", d.HAProxyTrustedNetworks, d.HAProxyTimeout)
 	}
-	if snap.Runs != 18 {
-		t.Errorf("runs %d, want 18", snap.Runs)
+	if snap.Runs != 14 {
+		t.Errorf("runs %d, want 14", snap.Runs)
 	}
 }
 
@@ -145,5 +145,37 @@ func TestLoadDoveadmRefuses(t *testing.T) {
 		master: "ssl = no\n"}}
 	if _, err := (&Loader{Runner: f, Doveadm: true}).Load(context.Background()); err != nil {
 		t.Errorf("an ssl listener the master skips for ssl = no: %v", err)
+	}
+}
+
+// doveadm_allowed_commands written as a block counts, at the top level and in a remote
+// block, merged with the levels above it as Dovecot merges a boollist.
+func TestDoveadmAllowedCommandsBlock(t *testing.T) {
+	none := func(_, _, _, _ string) map[string]string { return nil }
+	const listener = "service doveadm {\n  inet_listener doveadm {\n    port = 24245\n  }\n}\n"
+	a := netip.MustParseAddr
+	for _, c := range []struct {
+		name, dump string
+		remote     netip.Addr
+		want       []string
+	}{
+		{"top-level block", "doveadm_allowed_commands {\n  kick = yes\n  who = yes\n}\n" + listener, netip.Addr{}, []string{"kick", "who"}},
+		{"remote block, outside it", "doveadm_allowed_commands = who\nremote 198.51.100.0/24 {\n  doveadm_allowed_commands {\n    kick = yes\n  }\n}\n" + listener,
+			a("203.0.113.9"), []string{"who"}},
+		{"remote block, inside it", "doveadm_allowed_commands = who\nremote 198.51.100.0/24 {\n  doveadm_allowed_commands {\n    kick = yes\n  }\n}\n" + listener,
+			a("198.51.100.7"), []string{"kick", "who"}},
+		{"remote block with a no", "doveadm_allowed_commands {\n  kick = yes\n  who = yes\n}\nremote 198.51.100.0/24 {\n  doveadm_allowed_commands {\n    kick = no\n  }\n}\n" + listener,
+			a("198.51.100.7"), []string{"who"}},
+	} {
+		f := doveadmConf{&scriptConf{protos: "imap", dump: c.dump, settings: none}}
+		snap, err := (&Loader{Runner: f, Doveadm: true}).Load(context.Background())
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		got := slices.Sorted(slices.Values(snap.Doveadm.Secrets(netip.Addr{}, c.remote).Allowed))
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: allowed %q, want %q", c.name, got, c.want)
+		}
 	}
 }

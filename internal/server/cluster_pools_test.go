@@ -101,7 +101,7 @@ func poolBackends(t *testing.T, s *Server, ids ...string) {
 	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 		for _, id := range ids {
 			others := slices.DeleteFunc(slices.Clone(ids), func(o string) bool { return o == id })
-			_, _, _ = c.Renew(t.Context(), func() cluster.AgentReport {
+			_, _, _, _ = c.Renew(t.Context(), func() cluster.AgentReport {
 				return cluster.AgentReport{ID: id, Storage: cluster.StorageReport{State: cluster.StorageReportOK, Sees: others}}
 			})
 		}

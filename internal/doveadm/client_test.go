@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -446,27 +445,29 @@ func TestClientKickWhoRefuseMaskNames(t *testing.T) {
 	}
 }
 
-// Sync has the old backend run doveadm sync of the user with the new backend's doveadm
-// server, on the backends' doveadm port; a failed sync is its status.
+// Sync has the old backend run doveadm sync of the user with the new backend's ssl
+// doveadm listener over tcps; a failed sync is its status, and no listener is an
+// error before any command.
 func TestClientSync(t *testing.T) {
-	var port string
 	f := &fakeBackend{addr: "127.0.0.21", password: "pw", tcp: func(line string) []string {
 		switch line {
-		case "\talice@example.com\tsync\t-l\t30\ttcp:192.0.2.12:" + port:
+		case "\talice@example.com\tsync\t-l\t30\ttcps:mail2.example.net:24245":
 			return []string{"\n+\n"}
-		case "\tbob@example.com\tsync\t-l\t30\ttcp:[2001:db8::12]:" + port:
+		case "\tbob@example.com\tsync\t-l\t30\ttcps:[2001:db8::12]:24245":
 			return []string{"\n-TEMPFAIL\n"}
 		}
 		return []string{"\n-NOTFOUND\n"}
 	}}
 	c, b := clientFor(t, f)
-	port = strconv.Itoa(c.config().TCPPort)
-	if err := c.Sync(t.Context(), b, route.Backend{ID: "mail2", Address: "192.0.2.12"}, "alice@example.com"); err != nil {
+	if err := c.Sync(t.Context(), b, route.Backend{ID: "mail2", Address: "192.0.2.12"}, "mail2.example.net:24245", "alice@example.com"); err != nil {
 		t.Errorf("sync: %v", err)
 	}
 	var se *StatusError
-	if err := c.Sync(t.Context(), b, route.Backend{ID: "mail3", Address: "2001:db8::12"}, "bob@example.com"); !errors.As(err, &se) || se.Status != "-TEMPFAIL" {
+	if err := c.Sync(t.Context(), b, route.Backend{ID: "mail3", Address: "2001:db8::12"}, "[2001:db8::12]:24245", "bob@example.com"); !errors.As(err, &se) || se.Status != "-TEMPFAIL" {
 		t.Errorf("failed sync: %v", err)
+	}
+	if err := c.Sync(t.Context(), b, route.Backend{ID: "mail3", Address: "2001:db8::12"}, "", "bob@example.com"); !errors.Is(err, errNoListener) {
+		t.Errorf("a sync with no listener: %v", err)
 	}
 	if got := f.got(); len(got) != 2 {
 		t.Errorf("lines %q", got)

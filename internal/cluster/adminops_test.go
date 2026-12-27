@@ -38,6 +38,7 @@ func TestBackendOpsThroughAFollower(t *testing.T) {
 	c.waitLeases(0, 1, 2)
 	_, f := c.follower()
 	ctx := t.Context()
+	listeners(t, c.leader(), []string{"b1", "b2"}, []string{"b3"})
 	var se *admin.StatusError
 	if _, err := f.BackendOp(ctx, "add", "b4", admin.BackendRequest{Address: "192.0.2.14", Group: "archive", Weight: 2}); err != nil {
 		t.Fatal(err)

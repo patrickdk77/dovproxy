@@ -17,6 +17,8 @@ The agent says yes when the cluster assigns the user to its backend and its leas
 
 IMAP, POP3, LMTP, ManageSieve and submission lookups get the first rule only, and so does a lookup that sends no protocol.
 
+A move from another pool copies the mail to the new backend's own ssl doveadm listener. The agent names it in `fence.doveadm.listener` as `tcps:host:port` and sends it to the leader with each lease renewal, and a value with another scheme fails the load. Without a listener, no move that copies mail goes to the backend. `user move` refuses such a move, `flush`, `backend drain -flush` and `rebalance` leave the user where it is, and so do database fields that send the user there. The listener is an `inet_listener` of `service doveadm` with `ssl = yes`. The old backend runs the sync and checks the listener's certificate with the `ssl_client_*` settings at the top level of its dovecot.conf. Its `ssl_client_ca_file` must hold only the private CA that signs the backends' doveadm certificates, and it must not set `ssl_client_ca_dir` to a directory of public CAs. The certificate has to name the host in `listener`. A stolen agent key can name any host as its listener, and this check is all that keeps the user's mail and the old backend's `doveadm_password` from going there.
+
 ## The agent
 
 Run `dovproxy fence -config /etc/dovproxy/dovproxy.yaml` next to each backend, in a sidecar or a systemd unit. It reads the `cluster` block, to find the proxies and reach them over the cluster's mutual TLS, and the `fence` block:
@@ -39,6 +41,7 @@ fence:
   doveadm:
     address: 127.0.0.1:24245
     password_file: /etc/dovproxy/doveadm-password
+    listener: tcps:dovecot-0.mail.example:24246
 ```
 
 `fence.id` defaults to the first label of the host name, which in a StatefulSet is the pod name and the backend ID. The storage check writes `<fence.storage.path>/.dovproxy-fence/<id>`, so the path has to be on the mail volume.
@@ -76,7 +79,7 @@ The agent rereads its TLS files every 2 seconds and on SIGHUP, so a certificate 
 
 The agent holds a lease from the leader, as each proxy does, and answers no to every user once it lapses. The agent's lease runs for the smaller of its own `cluster.lease.ttl` and the leader's. Give both the same value. A longer TTL on the agent buys nothing, and a shorter one makes it lapse sooner than the leader expects.
 
-After a lapse the agent kicks every user with one `doveadm kick` of the mask `*`, lists the mail processes `doveadm who` still shows and kills each one. It answers no until one such self-fence has worked, even once the lease is back, and tries again every second until one does.
+After a lapse the agent kicks every user with one `doveadm kick` of the mask `*`, lists the mail processes `doveadm who` still shows and kills each one. It answers no until one such self-fence has worked, even once the lease is back, and tries again every second until one does. It also self-fences when a renewal reply says the leader's table holds its lease as expired while its own lease is still valid, and then answers no until a renewal sent after that reply succeeds.
 
 ## Doveadm
 

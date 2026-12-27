@@ -1099,8 +1099,70 @@ func TestSubmissionDrain(t *testing.T) {
 	}
 }
 
-// In backend mode the drain's 421 waits for the reply to a pending command.
+// In backend mode the drain's 421 waits for the backend's reply to a command the
+// client sent before the drain, and follows it.
 func TestSubmissionSplicedDrainWaitsForReply(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	got, release := make(chan struct{}), make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		r := bufio.NewReader(c)
+		send := func(s string) { _, _ = io.WriteString(c, s+"\r\n") }
+		send("220 backend.example Dovecot ready.")
+		for {
+			l, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			switch l = strings.TrimRight(l, "\r\n"); {
+			case strings.HasPrefix(l, "EHLO "):
+				send("250-backend.example\r\n250-AUTH PLAIN\r\n250-ENHANCEDSTATUSCODES\r\n250 XCLIENT ADDR PORT PROTO HELO LOGIN SESSION CLIENT-TRANSPORT TTL TIMEOUT DESTNAME DESTADDR DESTPORT FORWARD")
+			case strings.HasPrefix(l, "XCLIENT "):
+				send("220 backend.example Dovecot ready.")
+			case strings.HasPrefix(l, "AUTH PLAIN "):
+				send("235 2.7.0 Logged in.")
+			case strings.HasPrefix(l, "MAIL FROM:"):
+				close(got)
+				<-release
+				send("250 2.1.0 Ok")
+			default:
+				send("500 5.5.1 Unknown command")
+			}
+		}
+	}()
+	h := newSubmHarness(t, "backend", submLn, relayEHLO, func(_ *Deps, cfg *Config) { cfg.BackendPorts["submission"] = ln.Addr().(*net.TCPAddr).Port })
+	cl := relayLogin(t, h, "alice@example.com", "lab-alice-pass")
+	s := <-h.sessions
+	waitUntil(t, s.LoggedIn)
+	cl.send("MAIL FROM:<alice@example.com>\r\n")
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the backend never got MAIL")
+	}
+	go s.Bye()
+	if l, err := cl.tryLine(300 * time.Millisecond); err == nil {
+		t.Fatalf("the client got %q while MAIL waited for its reply", l)
+	}
+	close(release)
+	for _, want := range []string{"250 2.1.0 Ok", "421 4.3.2 proxy.example Server shutting down"} {
+		if l, err := cl.tryLine(2 * time.Second); l != want {
+			t.Fatalf("got %q (%v), want %q", l, err, want)
+		}
+	}
+}
+
+// The SMTP tracker lets a drain's 421 through only with no command, message, chunk or
+// reply line pending.
+func TestSMTPTrackerSafeOnlyBetweenCommands(t *testing.T) {
 	tr := newSMTPTracker()
 	tr.client([]byte("MAIL FROM:<a@example.com>\r\nDATA\r\n"))
 	if tr.safe() {

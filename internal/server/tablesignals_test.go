@@ -46,12 +46,18 @@ func TestTableSignalsReachTheSessionCache(t *testing.T) {
 	if got := s.stats.Snapshot().Kills[cache.KillFlush]; got != 1 {
 		t.Fatalf("%d flush kills", got)
 	}
+	putAuth(s, "alice@example.com", "bob@example.com")
 	if _, err := s.cluster.KickUser(t.Context(), "bob@example.com"); err != nil {
 		t.Fatal(err)
 	}
 	waitParked(t, s, 0, "bob's kick")
 	if got := s.stats.Snapshot().Kills[cache.KillKick]; got != 1 {
 		t.Fatalf("%d kick kills", got)
+	}
+	for end := time.Now().Add(5 * time.Second); s.authCache.Len() != 1; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d auth cache entries after bob's kick, want alice's alone", s.authCache.Len())
+		}
 	}
 }
 

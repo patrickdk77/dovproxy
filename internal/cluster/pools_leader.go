@@ -9,20 +9,24 @@ import (
 	"sync"
 	"time"
 
+	"dovproxy/internal/config"
 	"dovproxy/internal/route"
 )
 
 // Syncer copies a user's mail from one backend to another for a move between pools:
-// the old backend runs doveadm sync of the user to the new one.
+// the old backend runs doveadm sync of the user to listener, the new backend's ssl
+// doveadm listener.
 type Syncer interface {
-	Sync(ctx context.Context, from, to route.Backend, user string) error
+	Sync(ctx context.Context, from, to route.Backend, listener, user string) error
 }
 
 var errNoSyncer = errors.New("no doveadm client to copy mail between pools")
 
 type noSyncer struct{}
 
-func (noSyncer) Sync(context.Context, route.Backend, route.Backend, string) error { return errNoSyncer }
+func (noSyncer) Sync(context.Context, route.Backend, route.Backend, string, string) error {
+	return errNoSyncer
+}
 
 func (n *Node) syncer() Syncer {
 	if n.o.Syncer == nil {
@@ -301,6 +305,30 @@ func (n *Node) betweenPools(m Move) bool {
 	return copiesMail(n.fsm.PoolView(), m, r.Dead)
 }
 
+// copyListener gives the error a move of reason from backend from to backend to is
+// refused with when it copies the user's mail and the new backend has no ssl doveadm
+// listener to copy it to, nil otherwise.
+func (n *Node) copyListener(from, to, reason string) error {
+	v := n.fsm.PoolView()
+	r, _ := n.fsm.Backend(from)
+	if !copiesMail(v, Move{From: from, To: to, Reason: reason}, r.Dead) {
+		return nil
+	}
+	_, err := n.sslListener(to)
+	return err
+}
+
+// sslListener gives the host:port of backend id's ssl doveadm listener, as its fence
+// agent last reported it.
+func (n *Node) sslListener(id string) (string, error) {
+	r, _ := n.fsm.Backend(id)
+	addr, ok := config.SSLListener(r.Listener)
+	if !ok {
+		return "", fmt.Errorf("backend %s has no ssl doveadm listener; a move from another pool copies the mail with tcps: to the listener the backend's fence agent reports from fence.doveadm.listener", id)
+	}
+	return addr, nil
+}
+
 func copiesMail(v *PoolView, m Move, fromDead bool) bool {
 	if m.Reason == ReasonFailover || !v.reported || v.SamePool(m.From, m.To) {
 		return false
@@ -573,8 +601,13 @@ func (n *Node) syncMove(ctx context.Context, ls *leaderState, m Move) error {
 			}
 		}
 	}
+	listener, err := n.sslListener(m.To)
+	if err != nil {
+		n.m.moveSync(syncFailed)
+		return err
+	}
 	start := time.Now()
-	err := n.syncer().Sync(sctx, backendOf(from), backendOf(to), m.User)
+	err = n.syncer().Sync(sctx, backendOf(from), backendOf(to), listener, m.User)
 	if err == nil && sctx.Err() != nil {
 		err = sctx.Err()
 	}

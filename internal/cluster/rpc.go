@@ -24,6 +24,9 @@ type leaseReq struct {
 type leaseResp struct {
 	CommitIndex uint64 `json:"commit_index"`
 	TTLMillis   int64  `json:"ttl_ms"`
+	// Expired is set on an agent's renewal while the table holds its lease as
+	// expired and this leader holds no live lease of the agent's.
+	Expired bool `json:"lease_expired,omitempty"`
 }
 
 type stateResp struct {

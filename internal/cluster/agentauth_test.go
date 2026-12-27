@@ -156,7 +156,7 @@ func TestAgentCertificateReachesOnlyTheAgentEndpoints(t *testing.T) {
 	}
 	ac := NewAgentClient(cl, at, nil, c.opts[0].Log)
 	t.Cleanup(ac.Close)
-	if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
+	if _, _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatalf("an agent certificate's renewal: %v", err)
 	}
 	agentHC := tlsClient(t, n, agent.cert, agent.key)
@@ -186,7 +186,7 @@ func TestNoAgentCARefusesAgentCertificates(t *testing.T) {
 	if code, err := rpcStatus(t, tlsClient(t, n, agent.cert, agent.key), n, "/v1/agent/lease"); err == nil {
 		t.Fatalf("an agent certificate reached the RPC without an agent CA: %d", code)
 	}
-	if _, _, err := c.agentClient(t).Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
+	if _, _, _, err := c.agentClient(t).Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatalf("an agent with a peer certificate: %v", err)
 	}
 	cl := c.opts[0].Config
@@ -252,7 +252,7 @@ func TestAgentCertificateBoundToItsBackend(t *testing.T) {
 	}
 	ac := NewAgentClient(cl, at, nil, c.opts[0].Log)
 	t.Cleanup(ac.Close)
-	if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b2"})); err == nil || !strings.Contains(err.Error(), `does not name backend "b2"`) {
+	if _, _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b2"})); err == nil || !strings.Contains(err.Error(), `does not name backend "b2"`) {
 		t.Fatalf("an agent renewing a backend its certificate does not name: %v", err)
 	}
 }
@@ -493,7 +493,7 @@ func TestAgentRequestBodyIsCappedAt1MiB(t *testing.T) {
 	}
 	ac := NewAgentClient(cl, at, nil, c.opts[0].Log)
 	t.Cleanup(ac.Close)
-	if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1", Storage: StorageReport{State: StorageReportOK}})); err != nil {
+	if _, _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1", Storage: StorageReport{State: StorageReportOK}})); err != nil {
 		t.Fatalf("the agent's renewal with a normal body: %v", err)
 	}
 	if r := record(); r == nil || r.report.Storage.State != StorageReportOK {

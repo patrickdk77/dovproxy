@@ -2,6 +2,12 @@
 
 package main
 
-import "dovproxy/internal/server"
+import (
+	"log/slog"
+
+	"dovproxy/internal/server"
+)
 
 func labStats(*server.Server) {}
+
+func fenceStats(*slog.Logger) {}

@@ -211,15 +211,15 @@ func (c *AgentClient) post(ctx context.Context, addr, path string, req, resp any
 }
 
 // Renew renews the agent's lease and returns the leader's commit index, which the
-// agent's copy must reach before the renewal counts, and the leader's lease TTL. It
-// builds the report with rep for each peer it tries, so the report is current when it
-// is sent.
-func (c *AgentClient) Renew(ctx context.Context, rep func() AgentReport) (uint64, time.Duration, error) {
+// agent's copy must reach before the renewal counts, the leader's lease TTL, and
+// whether the leader's table holds the lease as expired. It builds the report with
+// rep for each peer it tries, so the report is current when it is sent.
+func (c *AgentClient) Renew(ctx context.Context, rep func() AgentReport) (uint64, time.Duration, bool, error) {
 	var resp leaseResp
 	if err := c.send(ctx, "/v1/agent/lease", bodyOf(func() any { return rep() }), &resp, true); err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
-	return resp.CommitIndex, time.Duration(resp.TTLMillis) * time.Millisecond, nil
+	return resp.CommitIndex, time.Duration(resp.TTLMillis) * time.Millisecond, resp.Expired, nil
 }
 
 // Watch waits on the leader for changes to the agent's backend after req.Index.

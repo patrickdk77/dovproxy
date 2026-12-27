@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"dovproxy/internal/config"
 	"dovproxy/internal/route"
 
 	"github.com/hashicorp/raft"
@@ -40,6 +41,8 @@ type AgentReport struct {
 	// Dovecot is the PID of the local Dovecot's anvil process, "" when doveadm did
 	// not answer.
 	Dovecot string `json:"dovecot,omitempty"`
+	// Listener is the backend's ssl doveadm listener, its fence.doveadm.listener.
+	Listener string `json:"listener,omitempty"`
 }
 
 // reportTextLog is how many bytes of a text field of an agent's report the leader's
@@ -149,19 +152,29 @@ func (n *Node) agentLease(ctx context.Context, rep AgentReport) (leaseResp, erro
 		n.refuseDovecot(ctx, rep)
 		return leaseResp{}, badRequest("dovecot is not a PID")
 	}
+	if _, ok := config.SSLListener(rep.Listener); rep.Listener != "" && !ok {
+		return leaseResp{}, badRequest("listener is not tcps:host:port")
+	}
 	idx, err := n.agentLeaseIndex(ctx, ls)
 	if err != nil {
 		return leaseResp{}, err
 	}
+	row, _ := n.fsm.Backend(rep.ID)
+	ttl := n.grantTTL()
 	ls.mu.Lock()
+	now := time.Now()
 	rec := ls.agents[rep.ID]
+	ended := rec == nil || !now.Before(rec.until)
 	if rec == nil {
 		rec = &agentRecord{}
 		ls.agents[rep.ID] = rec
 	}
-	rec.renewed, rec.report = time.Now(), rep
+	rec.renewed, rec.report = now, rep
+	if u := now.Add(ttl); u.After(rec.until) {
+		rec.until = u
+	}
 	ls.mu.Unlock()
-	return leaseResp{CommitIndex: idx, TTLMillis: n.grantTTL().Milliseconds()}, nil
+	return leaseResp{CommitIndex: idx, TTLMillis: ttl.Milliseconds(), Expired: row.Lease == LeaseExpired && ended}, nil
 }
 
 // refuseDovecot logs a renewal refused for its Dovecot value, at most once a minute

@@ -123,7 +123,10 @@ func (s *storageCheck) probe(seq uint64, log func(string, ...any)) {
 		s.sees, s.listed = sees, listed
 	}
 	changed := wasStalled || state != s.state
-	if state != s.state {
+	switch {
+	case wasStalled:
+		s.state, s.since = state, start.Add(d)
+	case state != s.state:
 		s.state, s.since = state, start
 	}
 	s.mu.Unlock()

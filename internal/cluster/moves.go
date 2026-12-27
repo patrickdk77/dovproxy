@@ -112,7 +112,7 @@ func (n *Node) agentAcked(ls *leaderState, backend string, index uint64, now tim
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	rec := ls.agents[backend]
-	if rec == nil || !now.Before(rec.renewed.Add(n.ttl())) {
+	if rec == nil || !now.Before(rec.until) {
 		return true
 	}
 	return rec.index >= index
@@ -471,8 +471,9 @@ func deadCopyReason(id string) string {
 // backend when ids is empty, where rendezvous hashing over the up and active backends
 // of the backend's group puts them. It leaves out, and lists, the users that already
 // have a move, those no backend of the group can take, those whose database fields, as
-// RouteWant last saw them, pin them elsewhere or put them in another group, and those
-// whose move would need a copy from their backend while it is confirmed dead.
+// RouteWant last saw them, pin them elsewhere or put them in another group, those
+// whose move would need a copy from their backend while it is confirmed dead, and
+// those whose move would copy their mail to a backend with no ssl doveadm listener.
 func (n *Node) planMoves(ids []string, reason string) ([]MoveRequest, []skippedMove) {
 	rows := n.fsm.BackendRows()
 	byID := map[string]BackendRow{}
@@ -514,6 +515,10 @@ func (n *Node) planMoves(ids []string, reason string) ([]MoveRequest, []skippedM
 				why = fmt.Sprintf("its database fields put it in group %q", w.Group)
 			case n.copiesFromDead(id, to, reason):
 				why = deadCopyReason(id)
+			default:
+				if err := n.copyListener(id, to, reason); err != nil {
+					why = err.Error()
+				}
 			}
 			if why != "" {
 				skipped = append(skipped, skippedMove{User: u, From: id, Reason: why})

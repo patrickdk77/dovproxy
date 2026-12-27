@@ -68,6 +68,9 @@ type Config struct {
 	Userdb   doveadm.UserLookup
 	Doveadm  Doveadm
 	Pools    func(users []string) map[string][]cluster.PoolTarget
+	// StorageFails reports whether the storage check fails in a pool that holds the
+	// mail of one of users; nil reports none.
+	StorageFails func(users []string) bool
 	// InFlight counts the commands in progress for each user, from the route to the
 	// last backend's answer.
 	InFlight *route.InFlight
@@ -105,6 +108,8 @@ var (
 	chunkSize = 256
 	// listRetry is how long a run waits before it lists its users again after a failure.
 	listRetry = 10 * time.Second
+	// storageWait is how often a paused run checks its pools' storage again.
+	storageWait = 2 * time.Second
 )
 
 // Scheduler starts the jobs on time and runs them while this proxy leads.
@@ -460,11 +465,38 @@ type outcome struct {
 	err  string
 }
 
+// waitStorage holds the run while the storage check fails in a pool that holds the
+// mail of one of users, and reports false when ctx ends or the lease goes first.
+func (r *run) waitStorage(ctx context.Context, users []string) bool {
+	if r.cfg.StorageFails == nil || !r.cfg.StorageFails(users) {
+		return true
+	}
+	r.log.Warn("job run paused: the storage check fails in a pool of its next users")
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(storageWait):
+		}
+		if ok, why := r.s.Store.LeaseValid(); !ok {
+			r.log.Warn("job run stopped: no lease", "reason", why)
+			return false
+		}
+		if !r.cfg.StorageFails(users) {
+			r.log.Info("job run resumed: the storage check passes")
+			return true
+		}
+	}
+}
+
 // chunk runs users through the fan-out. Each user's start goes into the log before its
 // command runs, and its result after. It reports false when the run has to stop.
 func (r *run) chunk(ctx context.Context, users []string) bool {
 	if ok, why := r.s.Store.LeaseValid(); !ok {
 		r.log.Warn("job run stopped: no lease", "reason", why)
+		return false
+	}
+	if !r.waitStorage(ctx, users) {
 		return false
 	}
 	cctx, cancel := context.WithCancel(ctx)

@@ -161,3 +161,30 @@ func TestFenceConfig(t *testing.T) {
 		}
 	}
 }
+
+// fence.doveadm.listener is optional and takes only tcps:host:port.
+func TestFenceSSLListener(t *testing.T) {
+	if c, err := ParseFence([]byte(fenceBase)); err != nil || c.Fence.Doveadm.Listener != "" {
+		t.Fatalf("no listener: %v %q", err, c.Fence.Doveadm.Listener)
+	}
+	with := func(v string) (*Config, error) {
+		return ParseFence([]byte(fenceBase + "    listener: " + v + "\n"))
+	}
+	for v, want := range map[string]string{
+		"tcps:dovecot-0.example.net:24245": "dovecot-0.example.net:24245",
+		`"tcps:[2001:db8::12]:24245"`:      "[2001:db8::12]:24245",
+	} {
+		c, err := with(v)
+		if err != nil {
+			t.Fatalf("%s: %v", v, err)
+		}
+		if a, ok := SSLListener(c.Fence.Doveadm.Listener); !ok || a != want {
+			t.Errorf("%s: %q %v, want %q", v, a, ok, want)
+		}
+	}
+	for _, v := range []string{"tcp:192.0.2.12:24245", "192.0.2.12:24245", "tcps:192.0.2.12", "tcps::24245", "tcps:192.0.2.12:"} {
+		if _, err := with(`"` + v + `"`); err == nil || !strings.Contains(err.Error(), "fence.doveadm.listener") || !strings.Contains(err.Error(), "is not tcps:host:port") {
+			t.Errorf("%s: error %v, want it refused", v, err)
+		}
+	}
+}

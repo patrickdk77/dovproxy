@@ -226,6 +226,9 @@ func (n *Node) leaderMove(ctx context.Context, req MoveRequest) (moveResp, error
 	case n.copiesFromDead(a.Backend, req.To, req.Reason):
 		return moveResp{}, badRequest(deadCopyReason(a.Backend))
 	}
+	if err := n.copyListener(a.Backend, req.To, req.Reason); err != nil {
+		return moveResp{}, badRequest(err.Error())
+	}
 	if err := n.refusedName(user); err != nil {
 		return moveResp{}, badRequest(err.Error())
 	}

@@ -177,13 +177,13 @@ func expands(raw string) bool {
 var treeKeys = map[string]bool{keySSL: true, keyListen: true, keyProtocols: true, "port": true, "haproxy": true,
 	keyLoginTrustedNetworks: true,
 	keySieveCapability:      true, keyNotifyCapability: true,
-	keyExtlistsCapability: true, keyIMAPCapability: true, keyIMAPIDSend: true}
+	keyExtlistsCapability: true, keyIMAPCapability: true, keyIMAPIDSend: true, keyDoveadmAllowedCommands: true}
 
 // listKeys print as one-line lists, which levelOf reads from Raw.
 var listKeys = map[string]bool{keyListen: true, keyProtocols: true, keyLoginTrustedNetworks: true,
 	keySieveCapability: true, keyNotifyCapability: true,
 	keyExtlistsCapability: true, keyIMAPCapability: true, keyLoginSourceIPs: true, keyLoginPlugins: true,
-	keyLMTPClientWorkarounds: true, keyMailPlugins: true}
+	keyLMTPClientWorkarounds: true, keyMailPlugins: true, keyDoveadmAllowedCommands: true}
 
 func readsKey(path []PathElem, key string) bool {
 	if n := len(path); n > 0 && path[n-1].Type == keyIMAPIDSend && path[n-1].Name == "" {

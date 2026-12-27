@@ -997,6 +997,9 @@ func (s *Server) enforceRoutes() {
 }
 
 func fileFP(p string) string {
+	if p == "" {
+		return ""
+	}
 	rp, err := filepath.EvalSymlinks(p)
 	if err != nil {
 		return p + "|missing"

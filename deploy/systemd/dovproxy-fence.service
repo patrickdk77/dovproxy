@@ -1,0 +1,24 @@
+# The fence agent next to a Dovecot backend. It starts before Dovecot and stops
+# after it, so the Lua fence has an agent to ask for as long as Dovecot runs.
+[Unit]
+Description=dovproxy fence agent for the local Dovecot backend
+After=network-online.target
+Wants=network-online.target
+Before=dovecot.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dovproxy fence -config /etc/dovproxy/dovproxy.yaml
+# Rereads the cluster TLS files.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1s
+# Root, with CAP_KILL to kill the mail processes of any user when its lease
+# lapses, and CAP_DAC_OVERRIDE to write its storage check file under
+# fence.storage.path.
+CapabilityBoundingSet=CAP_KILL CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"slices"
 	"time"
@@ -359,9 +360,9 @@ func anyRename(marks []sieveMark) bool {
 
 // renameChain follows name along the named rename marks while src lacks the
 // name it reached, one step per mark and each mark once. Each step takes the
-// mark with the lowest number above the number of the step before; a mark
-// numbered 0, one the sync observed, needs no order. It returns every name on
-// the way, name first, and the marks of the steps.
+// mark with the lowest number above the highest number of the steps before; a
+// mark numbered 0, one the sync observed, needs no order. It returns every name
+// on the way, name first, and the marks of the steps.
 func renameChain(marks []sieveMark, name string, src *SieveList) ([]string, []sieveMark) {
 	chain := []string{name}
 	var steps []sieveMark
@@ -385,7 +386,9 @@ func renameChain(marks []sieveMark, name string, src *SieveList) ([]string, []si
 			return chain, steps
 		}
 		used[next] = true
-		last = step.Seq
+		if step.Seq != 0 {
+			last = step.Seq
+		}
 		steps = append(steps, step)
 		cur = step.NewName
 		chain = append(chain, cur)
@@ -451,19 +454,21 @@ func activationMark(marks []sieveMark) bool {
 }
 
 // observedMarks are the changes side made between two reads of its list: a
-// script gone is a rename when a new script has its content and a delete
-// otherwise, and another active script is an activation. db is the ID of side's
+// script gone is a rename when a new script no other gone script took has its
+// content and a delete otherwise, and another active script is an activation. db is the ID of side's
 // state database.
 func observedMarks(side, db string, before, after *SieveList) []sieveMark {
 	var out []sieveMark
+	taken := map[string]bool{}
 	for _, n := range slices.Sorted(maps.Keys(before.Scripts)) {
 		if _, ok := after.Scripts[n]; ok {
 			continue
 		}
 		m := sieveMark{Side: side, Kind: markDelete, Name: n, DB: db}
 		for _, nn := range slices.Sorted(maps.Keys(after.Scripts)) {
-			if _, old := before.Scripts[nn]; !old && after.Scripts[nn] == before.Scripts[n] {
+			if _, old := before.Scripts[nn]; !old && !taken[nn] && after.Scripts[nn] == before.Scripts[n] {
 				m.Kind, m.NewName = markRename, nn
+				taken[nn] = true
 				break
 			}
 		}
@@ -600,7 +605,10 @@ func replayScripts(saved, src, dst *SieveList, marks []sieveMark) (renamed map[s
 		chain, steps := renameChain(marks, n, src)
 		var last uint64
 		if len(steps) > 0 {
-			last = steps[len(steps)-1].Seq
+			// A step the sync observed came after every numbered mark.
+			if last = steps[len(steps)-1].Seq; last == 0 {
+				last = math.MaxUint64
+			}
 		}
 		if end := chain[len(chain)-1]; end != n {
 			if _, ok := src.Scripts[end]; ok {
@@ -630,7 +638,17 @@ func replayScripts(saved, src, dst *SieveList, marks []sieveMark) (renamed map[s
 		default:
 			return
 		}
-		if dst.Scripts[n] != h {
+		// dst may hold it under a later name on the chain, from a replay whose sync failed.
+		at := n
+		if _, ok := dst.Scripts[n]; !ok {
+			for i := len(chain) - 1; i > 0; i-- {
+				if v, ok := dst.Scripts[chain[i]]; ok && v == h {
+					at = chain[i]
+					break
+				}
+			}
+		}
+		if dst.Scripts[at] != h {
 			return
 		}
 		if newName != "" {
@@ -638,17 +656,17 @@ func replayScripts(saved, src, dst *SieveList, marks []sieveMark) (renamed map[s
 				return
 			}
 			taken[newName] = true
-			ops = append(ops, sieveOp{Op: opRename, Name: n, NewName: newName})
+			ops = append(ops, sieveOp{Op: opRename, Name: at, NewName: newName})
 			dst.Scripts[newName] = h
-			delete(dst.Scripts, n)
-			if dst.Active == n {
+			delete(dst.Scripts, at)
+			if dst.Active == at {
 				dst.Active = newName
 			}
 			return
 		}
-		ops = append(ops, sieveOp{Op: opDelete, Name: n, IgnoreActive: dst.Active == n})
-		delete(dst.Scripts, n)
-		if dst.Active == n {
+		ops = append(ops, sieveOp{Op: opDelete, Name: at, IgnoreActive: dst.Active == at})
+		delete(dst.Scripts, at)
+		if dst.Active == at {
 			dst.Active = ""
 		}
 	}

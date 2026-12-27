@@ -64,6 +64,8 @@ static void buf_add(struct buf *b, const char *fmt, ...)
 	va_end(ap);
 	if (b->oom || n < 0)
 		return;
+	if (n >= (int)sizeof(tmp))
+		n = sizeof(tmp) - 1;
 	if (b->len + n + 1 > b->size) {
 		size_t size = (b->size + n + 1) * 2;
 		char *s = realloc(b->s, size);
@@ -202,7 +204,7 @@ static int hello_fields(SSL *ssl, struct dp_probe *p)
 	}
 	if (ja3.oom) {
 		free(ja3.s);
-		ja3.s = NULL;
+		return -1;
 	}
 	free(p->ja3);
 	p->ja3 = ja3.s != NULL ? ja3.s : strdup("");

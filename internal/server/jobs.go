@@ -37,6 +37,7 @@ func (s *Server) jobsConfig(cfg *config.Config, list map[string]jobs.Job, dcfg *
 	}
 	if s.cluster != nil {
 		jc.Pools = s.cluster.PoolTargets
+		jc.StorageFails = s.cluster.StorageFailsFor
 	}
 	if dcfg != nil && dcfg.Users != nil {
 		jc.Lister = dcfg.Users

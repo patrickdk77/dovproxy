@@ -56,6 +56,9 @@ type BackendRow struct {
 	// Dovecot is the PID of the backend's anvil process as its fence agent last
 	// reported it. Anvil lives as long as Dovecot's master process.
 	Dovecot string `json:"dovecot,omitempty"`
+	// Listener is the backend's ssl doveadm listener, tcps:host:port, as its fence
+	// agent last reported it.
+	Listener string `json:"listener,omitempty"`
 	// Dead is set by a confirmer or confirm-dead and cleared when the backend is up
 	// again or its fence agent holds a valid lease.
 	Dead   bool   `json:"dead,omitempty"`
@@ -104,6 +107,7 @@ const (
 	opBackendLease   = "backend_lease"
 	opBackendStorage = "backend_storage"
 	opBackendDovecot = "backend_dovecot"
+	opBackendListen  = "backend_listener"
 	opBackendDead    = "backend_dead"
 	opFlushCache     = "flush_cache"
 	opKick           = "kick"
@@ -452,6 +456,8 @@ func (f *FSM) applyBackend(op string, b *backendCmd) (*Result, []Change, []fsmSi
 			sigs = append(sigs, fsmSignal{backend: b.ID, reason: flushRestart})
 		}
 		r.Dovecot = b.Value
+	case opBackendListen:
+		r.Listener = b.Value
 	case opBackendDead:
 		if (r.Health != HealthDown || r.Lease != LeaseExpired) && !mirroredStallIn(f.rowsLocked(), f.view, b.ID) {
 			return fail("backend %s is %s with fence lease %s; only a down backend whose fence lease expired, or one of a pool with a mirror whose storage is stalled, can be confirmed dead", b.ID, r.Health, r.Lease)

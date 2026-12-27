@@ -95,18 +95,36 @@ func (n *Node) inFlight(user string) int {
 	return c
 }
 
+// cutDead hands OnDead each backend whose row turned dead since was, and returns the
+// backends whose rows are dead now.
+func (n *Node) cutDead(was map[string]bool) map[string]bool {
+	now := map[string]bool{}
+	for _, r := range n.fsm.BackendRows() {
+		if !r.Dead {
+			continue
+		}
+		now[r.ID] = true
+		if !was[r.ID] && n.o.OnDead != nil {
+			n.o.OnDead(r.ID)
+		}
+	}
+	return now
+}
+
 // acker acks each move in its stop step once this proxy has no LMTP transaction, login
 // or proxied doveadm command in progress for the user. It sends the full list whenever
 // the list, the leader or the Raft term changes, since a leader that wins again
-// starts with no acks.
+// starts with no acks. Before that it hands OnDead the backends that turned dead.
 func (n *Node) acker() {
 	last := ""
+	dead := map[string]bool{}
 	for {
 		select {
 		case <-n.ctx.Done():
 			return
 		case <-time.After(ackEvery):
 		}
+		dead = n.cutDead(dead)
 		var acks []moveAck
 		for _, m := range n.fsm.Moves() {
 			if m.Step != StepStop {

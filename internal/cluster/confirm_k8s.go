@@ -13,6 +13,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -23,10 +24,13 @@ const serviceAccountNamespace = "/var/run/secrets/kubernetes.io/serviceaccount/n
 
 // kubeConfirmer reads the backends' pods, named by backend ID, from a watch on the
 // pods of one namespace. A backend is dead when the watch saw its pod and then saw it
-// deleted, when its pod was created again after the backend went down, or when every
-// one of its containers terminated after that. The kubelet reports a termination, so
-// a hung node, whose kubelet reports nothing, never confirms, and a pod the watch never
-// listed settles nothing.
+// deleted, when the pod under its name was created after the backend went down or
+// after its fence agent's last renewal, or when every one of its containers
+// terminated after the backend went down, at a time the kubelet wrote. The kubelet
+// reports a termination, so a hung node, whose kubelet reports nothing, never
+// confirms, and a pod the watch never listed settles nothing. Before it answers dead
+// it reads the pod from the API server once, and that copy alone decides, so a stale
+// watch never settles a death.
 type kubeConfirmer struct {
 	// want is failover.kubernetes.namespace; ns is the namespace in use, the service
 	// account's when want is empty.
@@ -191,12 +195,12 @@ func (c *kubeConfirmer) close() {
 	c.emu.Unlock()
 }
 
-func (c *kubeConfirmer) Confirm(ctx context.Context, id string, downSince time.Time) (bool, error) {
+func (c *kubeConfirmer) Confirm(ctx context.Context, id string, downSince, renewed time.Time) (bool, error) {
 	if err := c.start(ctx); err != nil {
 		return false, err
 	}
 	c.mu.Lock()
-	lister := c.lister
+	lister, client := c.lister, c.client
 	c.mu.Unlock()
 	if lister == nil {
 		return false, errors.New("kubernetes API: the pod watch was closed")
@@ -209,28 +213,49 @@ func (c *kubeConfirmer) Confirm(ctx context.Context, id string, downSince time.T
 		c.emu.Lock()
 		deleted, known := c.gone[id]
 		c.emu.Unlock()
-		if known && deleted {
-			return true, nil
+		if !known || !deleted {
+			return false, fmt.Errorf("the pod watch never listed pod %s/%s; check failover.kubernetes.namespace and that the backend ID is the pod name", c.ns, id)
 		}
-		return false, fmt.Errorf("the pod watch never listed pod %s/%s; check failover.kubernetes.namespace and that the backend ID is the pod name", c.ns, id)
+	} else if !podDead(p, downSince, renewed) {
+		return false, c.alive(p)
 	}
-	if p.CreationTimestamp.After(downSince) {
+	p, err = client.CoreV1().Pods(c.ns).Get(ctx, id, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
-	if allEnded(p.Status.ContainerStatuses, downSince) {
-		return true, nil
+	if err != nil {
+		return false, fmt.Errorf("kubernetes API: reading pod %s/%s: %w", c.ns, id, err)
 	}
-	return false, fmt.Errorf("pod %s/%s is %s and not every one of its containers terminated after the backend went down", c.ns, id, p.Status.Phase)
+	if !podDead(p, downSince, renewed) {
+		return false, c.alive(p)
+	}
+	return true, nil
 }
 
-// allEnded reports whether every container is terminated, or terminated after since
-// and restarted.
+func (c *kubeConfirmer) alive(p *corev1.Pod) error {
+	return fmt.Errorf("pod %s/%s is %s and not every one of its containers terminated after the backend went down", c.ns, p.Name, p.Status.Phase)
+}
+
+// podDead reports whether pod p shows the backend dead: p was created after the
+// backend went down, or in a later whole second than the fence agent's last renewal,
+// so the agent that renewed ran in an earlier pod of that name, or every container of
+// p terminated. A zero renewed settles nothing.
+func podDead(p *corev1.Pod, downSince, renewed time.Time) bool {
+	created := p.CreationTimestamp.Time
+	if created.After(downSince) || !renewed.IsZero() && created.Truncate(time.Second).After(renewed.Truncate(time.Second)) {
+		return true
+	}
+	return allEnded(p.Status.ContainerStatuses, downSince)
+}
+
+// allEnded reports whether every container is terminated at a time the kubelet wrote,
+// or terminated after since and restarted.
 func allEnded(statuses []corev1.ContainerStatus, since time.Time) bool {
 	if len(statuses) == 0 {
 		return false
 	}
 	for _, s := range statuses {
-		if s.State.Terminated != nil {
+		if t := s.State.Terminated; t != nil && !t.FinishedAt.IsZero() {
 			continue
 		}
 		if t := s.LastTerminationState.Terminated; t != nil && t.FinishedAt.After(since) {

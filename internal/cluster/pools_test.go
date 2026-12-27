@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -175,6 +176,18 @@ func commitClaim(t *testing.T, n *Node, side, peer string, backends ...string) {
 	}
 }
 
+// listeners gives each backend of pools the ssl doveadm listener
+// tcps:<id>.example.net:24245, as its fence agent reports it, so a move from another
+// pool to it can copy the mail.
+func listeners(t *testing.T, n *Node, pools ...[]string) {
+	t.Helper()
+	for _, p := range pools {
+		for _, id := range p {
+			mustCommit(t, n, opBackendListen, backendCmd{ID: id, Value: "tcps:" + id + ".example.net:24245"})
+		}
+	}
+}
+
 var poolBackends = []config.StaticBackend{{ID: "b1", Address: "192.0.2.11"}, {ID: "b2", Address: "192.0.2.12"}, {ID: "m1", Address: "192.0.2.21"}}
 
 // usersPicking returns n users whose rendezvous choice between a and b is want.
@@ -299,18 +312,20 @@ func TestStorageStallRuleIsPerPool(t *testing.T) {
 // which answers ok once hold is closed. Past the script it answers ok. stopped counts
 // the syncs whose context ended first.
 type fakeSyncer struct {
-	n       *Node
-	mu      sync.Mutex
-	script  []string
-	calls   []string
-	hold    chan struct{}
-	stopped int
+	n         *Node
+	mu        sync.Mutex
+	script    []string
+	calls     []string
+	listeners []string
+	hold      chan struct{}
+	stopped   int
 }
 
-func (f *fakeSyncer) Sync(ctx context.Context, from, to route.Backend, user string) error {
+func (f *fakeSyncer) Sync(ctx context.Context, from, to route.Backend, listener, user string) error {
 	a, _ := f.n.fsm.Get(user)
 	f.mu.Lock()
 	f.calls = append(f.calls, fmt.Sprintf("%s>%s %s %s", from.ID, to.ID, user, a.State))
+	f.listeners = append(f.listeners, listener)
 	do := "ok"
 	if len(f.script) > 0 {
 		do, f.script = f.script[0], f.script[1:]
@@ -362,6 +377,7 @@ func syncSetup(t *testing.T, kick time.Duration, script ...string) (*Node, *lead
 	})
 	fs.n = n
 	layout(t, n, []string{"b1", "b2"}, []string{"b3"})
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	return n, ls, fs
 }
 
@@ -405,6 +421,12 @@ func TestMoveBetweenPoolsCopiesFirst(t *testing.T) {
 	}
 	if a, _ := n.fsm.Get("alice@example.com"); a.Backend != "b3" || a.State != StateActive {
 		t.Fatalf("alice %+v", a)
+	}
+	fs.mu.Lock()
+	got := slices.Clone(fs.listeners)
+	fs.mu.Unlock()
+	if want := "b3.example.net:24245"; !slices.Equal(got, []string{want, want}) {
+		t.Fatalf("the syncs went to %q, want b3's listener %s", got, want)
 	}
 	if got := testutil.ToFloat64(n.m.pm.syncs.WithLabelValues(syncOK)); got != 2 {
 		t.Fatalf("ok syncs %v", got)
@@ -515,7 +537,7 @@ func TestAgentReportsMakeThePools(t *testing.T) {
 	now := time.Now()
 	report := func(id, state string, sees ...string) {
 		ls.mu.Lock()
-		ls.agents[id] = &agentRecord{renewed: now, report: AgentReport{ID: id, Storage: StorageReport{State: state, Sees: sees}}}
+		ls.agents[id] = &agentRecord{renewed: now, until: now.Add(n.ttl()), report: AgentReport{ID: id, Storage: StorageReport{State: state, Sees: sees}}}
 		ls.mu.Unlock()
 		n.evalAgents(t.Context(), ls, now)
 	}
@@ -676,7 +698,7 @@ func TestStaleClaimMakesNoMirror(t *testing.T) {
 	ls.mu.Lock()
 	ls.pools.replicas["sa"] = now.Add(-limit)
 	ls.pools.replicas["sb"] = now.Add(-limit - time.Second)
-	ls.agents["m1"] = &agentRecord{renewed: now.Add(-2 * time.Second)}
+	ls.agents["m1"] = &agentRecord{renewed: now.Add(-2 * time.Second), until: now.Add(-2 * time.Second).Add(n.ttl())}
 	ls.mu.Unlock()
 	n.expireClaims(ctx, ls, now)
 	if cl, _ := n.fsm.claim("sb"); cl.Stale || len(n.fsm.PoolView().Mirrors) != 1 {
@@ -727,7 +749,7 @@ func TestDownBackendStaysInItsPool(t *testing.T) {
 	now := time.Now()
 	renew := func(id, state string, at time.Time) {
 		ls.mu.Lock()
-		ls.agents[id] = &agentRecord{renewed: at, report: AgentReport{ID: id, Storage: StorageReport{State: state}}}
+		ls.agents[id] = &agentRecord{renewed: at, until: at.Add(n.ttl()), report: AgentReport{ID: id, Storage: StorageReport{State: state}}}
 		ls.mu.Unlock()
 	}
 	sees := func(id string, at time.Time, others ...string) {
@@ -767,7 +789,7 @@ func TestSyncsWaitForTheNewAgent(t *testing.T) {
 	recs := map[string]*agentRecord{}
 	for _, id := range []string{"b1", "b3"} {
 		mustCommit(t, n, opBackendLease, backendCmd{ID: id, Value: LeaseValid, At: time.Now()})
-		recs[id] = &agentRecord{renewed: time.Now().Add(time.Hour)}
+		recs[id] = &agentRecord{renewed: time.Now().Add(time.Hour), until: time.Now().Add(time.Hour).Add(n.ttl())}
 		ls.mu.Lock()
 		ls.agents[id] = recs[id]
 		ls.mu.Unlock()
@@ -904,7 +926,7 @@ func TestConfirmDeadMovesAStalledPoolToItsMirror(t *testing.T) {
 	mustCommit(t, n, opBackendHealth, backendCmd{ID: "b1", Value: HealthUp, At: now})
 	mustCommit(t, n, opBackendLease, backendCmd{ID: "b1", Value: LeaseValid, At: now})
 	mustCommit(t, n, opBackendStorage, backendCmd{ID: "b1", Value: StorageFailing, At: now})
-	rec := &agentRecord{renewed: now.Add(time.Hour)}
+	rec := &agentRecord{renewed: now.Add(time.Hour), until: now.Add(time.Hour).Add(n.ttl())}
 	ls.mu.Lock()
 	ls.agents["b1"] = rec
 	ls.mu.Unlock()
@@ -969,7 +991,7 @@ func TestReturningBackendKeepsItsPool(t *testing.T) {
 	now := time.Now()
 	report := func(id string, at time.Time, age time.Duration, others ...string) {
 		ls.mu.Lock()
-		ls.agents[id] = &agentRecord{renewed: at, report: AgentReport{ID: id, Storage: StorageReport{State: StorageReportOK, Sees: others, SeesAge: age}}}
+		ls.agents[id] = &agentRecord{renewed: at, until: at.Add(n.ttl()), report: AgentReport{ID: id, Storage: StorageReport{State: StorageReportOK, Sees: others, SeesAge: age}}}
 		ls.mu.Unlock()
 		n.recordSees(ctx, ls, id, ls.agents[id].report.Storage, at.Add(-age), at)
 	}
@@ -1034,7 +1056,7 @@ func TestReportDuringExpiryKeepsTheClaim(t *testing.T) {
 	now := time.Now()
 	ls.mu.Lock()
 	ls.pools.replicas["sb"] = now.Add(-time.Minute)
-	ls.agents["m1"] = &agentRecord{renewed: now}
+	ls.agents["m1"] = &agentRecord{renewed: now, until: now.Add(n.ttl())}
 	ls.mu.Unlock()
 	done := make(chan error, 1)
 	ls.pools.beforeStale = func(string) {
@@ -1215,6 +1237,7 @@ func TestMovesCopyNothingUntilAnAgentReports(t *testing.T) {
 	}
 	reportSees(t, n, "b1")
 	reportSees(t, n, "b2")
+	listeners(t, n, []string{"b1"}, []string{"b2"})
 	if _, err := n.leaderMove(ctx, MoveRequest{User: alice, To: "b1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1263,6 +1286,7 @@ func TestCopiesAndOtherMovesTakeSlotsApart(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1", "b2", "b4"}, []string{"b3"})
+	listeners(t, n, []string{"b1", "b2", "b4"}, []string{"b3"})
 	ctx := t.Context()
 	const alice, bob, erin, dave = "alice@example.com", "bob@example.com", "erin@example.com", "dave@example.com"
 	for _, u := range []string{alice, dave} {
@@ -1348,7 +1372,7 @@ func TestQueuedFailoversEndWithTheConfirmation(t *testing.T) {
 				mustCommit(t, n, opBackendLease, backendCmd{ID: "b1", Value: LeaseValid, At: now})
 				mustCommit(t, n, opBackendStorage, backendCmd{ID: "b1", Value: StorageFailing, At: now})
 				ls.mu.Lock()
-				ls.agents["b1"] = &agentRecord{renewed: now.Add(time.Hour)}
+				ls.agents["b1"] = &agentRecord{renewed: now.Add(time.Hour), until: now.Add(time.Hour).Add(n.ttl())}
 				ls.mu.Unlock()
 				if _, err := n.BackendOp(t.Context(), "confirm-dead", "b1", admin.BackendRequest{}); err != nil {
 					t.Fatal(err)
@@ -1418,7 +1442,7 @@ func TestRenewBuildsTheReportForEachPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	built := 0
-	if _, _, err := ac.Renew(t.Context(), func() AgentReport {
+	if _, _, _, err := ac.Renew(t.Context(), func() AgentReport {
 		built++
 		return AgentReport{ID: "b1", Dovecot: strconv.Itoa(built)}
 	}); err != nil {
@@ -1499,6 +1523,7 @@ func TestDoneCopyGoesBackAtItsDeadline(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1", "b2"}, []string{"b3"})
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	ctx := t.Context()
 	const alice, bob = "alice@example.com", "bob@example.com"
 	if _, err := n.Assign(ctx, alice, "b1"); err != nil {
@@ -1557,6 +1582,7 @@ func TestMoveFromADeadBackendFailsOverInstead(t *testing.T) {
 			})
 			fs.n = n
 			layout(t, n, tc.pools...)
+			listeners(t, n, tc.pools...)
 			if tc.mirror {
 				commitClaim(t, n, "sp", "sm", "b1")
 				commitClaim(t, n, "sm", "sp", "b2")
@@ -1624,10 +1650,12 @@ func TestMovesWaitForAgentsThatHaveNotReported(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1"}, []string{"b3"})
+	listeners(t, n, []string{"b1"}, []string{"b3"})
 	ctx := t.Context()
 	if _, err := n.BackendOp(ctx, "add", "b2", admin.BackendRequest{Address: "192.0.2.12", Weight: 1}); err != nil {
 		t.Fatal(err)
 	}
+	listeners(t, n, []string{"b2"})
 	mustCommit(t, n, opBackendHealth, backendCmd{ID: "b2", Value: HealthUp, At: time.Now()})
 	const alice, bob = "alice@example.com", "bob@example.com"
 	if _, err := n.Assign(ctx, alice, "b2"); err != nil {
@@ -1702,6 +1730,7 @@ func TestWantOnADeadBackendAsksForNoCopy(t *testing.T) {
 		o.Backends = []config.StaticBackend{{ID: "b1", Address: "192.0.2.11"}, {ID: "b2", Address: "192.0.2.12"}, {ID: "b3", Address: "192.0.2.13"}}
 	})
 	layout(t, n, []string{"b1", "b2"}, []string{"b3"})
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	ctx := t.Context()
 	const alice, bob = "alice@example.com", "bob@example.com"
 	if _, err := n.Assign(ctx, alice, "b1"); err != nil {
@@ -1814,6 +1843,7 @@ func TestMovesOffABackendConfirmedDeadInThePassDoNotStart(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1", "b2"}, []string{"b3"})
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	ctx := t.Context()
 	const alice, carol, dave = "alice@example.com", "carol@example.com", "dave@example.com"
 	for _, u := range []string{alice, carol, dave} {
@@ -1934,6 +1964,7 @@ func TestDoneCopyIgnoresAStallInOtherPools(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1"}, []string{"b2"}, []string{"b3"})
+	listeners(t, n, []string{"b1"}, []string{"b2"}, []string{"b3"})
 	ctx := t.Context()
 	const alice = "alice@example.com"
 	if _, err := n.Assign(ctx, alice, "b1"); err != nil {
@@ -1963,6 +1994,7 @@ func TestDoneCopyOffADeadBackendStartsNoStepOnceItsPoolsMerge(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1", "b2"}, []string{"b3"})
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	ctx := t.Context()
 	const carol = "carol@example.com"
 	if _, err := n.Assign(ctx, carol, "b1"); err != nil {
@@ -2019,5 +2051,132 @@ func TestStorageWideStallBeforeAnyReportHoldsFailover(t *testing.T) {
 	}
 	if m, ok := n.fsm.Move(alice); ok {
 		t.Fatalf("alice got move %+v during a storage-wide stall before any agent reported", m)
+	}
+}
+
+// A backend's ssl doveadm listener is the fence.doveadm.listener its fence agent
+// sends with each renewal. The leader commits a changed value and an empty one clears
+// it. A renewal with another scheme or no port gets 400 and changes nothing. A record
+// the leader seeded when it took over, before the agent renewed, leaves the value.
+func TestSSLListenersComeFromTheFenceAgents(t *testing.T) {
+	c, n, ls := manualLeader(t, nil)
+	ac := c.agentClient(t)
+	ctx := t.Context()
+	renew := func(v string) error {
+		_, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1", Listener: v}))
+		n.evalAgents(ctx, ls, time.Now())
+		return err
+	}
+	has := func(what, want string) {
+		t.Helper()
+		if r, _ := n.fsm.Backend("b1"); r.Listener != want {
+			t.Fatalf("%s: b1's listener %q, want %q", what, r.Listener, want)
+		}
+	}
+	if _, err := n.sslListener("b1"); err == nil || !strings.Contains(err.Error(), "backend b1 has no ssl doveadm listener") {
+		t.Fatalf("before any renewal: %v", err)
+	}
+	if err := renew("tcps:[2001:db8::11]:24245"); err != nil {
+		t.Fatal(err)
+	}
+	has("a renewal", "tcps:[2001:db8::11]:24245")
+	if got, err := n.sslListener("b1"); err != nil || got != "[2001:db8::11]:24245" {
+		t.Fatalf("the listener a move copies to: %q %v", got, err)
+	}
+	idx := n.fsm.Applied()
+	if err := renew("tcps:[2001:db8::11]:24245"); err != nil || n.fsm.Applied() != idx {
+		t.Fatalf("an unchanged listener: %v, index %d then %d", err, idx, n.fsm.Applied())
+	}
+	if err := renew("tcps:b1.example.net:24245"); err != nil {
+		t.Fatal(err)
+	}
+	has("a changed listener", "tcps:b1.example.net:24245")
+	now := time.Now()
+	ls.mu.Lock()
+	ls.agents["b1"] = &agentRecord{renewed: now, until: now.Add(n.newLeaderWait())}
+	ls.mu.Unlock()
+	n.evalAgents(ctx, ls, now)
+	has("a record seeded at takeover", "tcps:b1.example.net:24245")
+	for _, v := range []string{"tcp:b1.example.net:24245", "b1.example.net:24245", "tcps:b1.example.net"} {
+		if err := renew(v); err == nil || !strings.Contains(err.Error(), "listener is not tcps:host:port") {
+			t.Fatalf("a renewal with listener %q: %v", v, err)
+		}
+	}
+	has("refused renewals", "tcps:b1.example.net:24245")
+	if err := renew(""); err != nil {
+		t.Fatal(err)
+	}
+	has("an empty listener", "")
+}
+
+// A move between pools needs the new backend's ssl doveadm listener. user move refuses
+// one to a backend with none, with an error that names the backend and
+// fence.doveadm.listener, and a flush leaves its users where they are with that
+// reason; a move inside a pool needs none. Database fields that send a user to such a
+// backend keep it where it is. Once the backend's fence agent reports the listener,
+// the moves go ahead.
+func TestMoveBetweenPoolsNeedsTheNewBackendsListener(t *testing.T) {
+	_, n, _ := manualLeader(t, func(o *Options) {
+		o.Admin = &fakeAdmin{}
+		o.Backends = []config.StaticBackend{{ID: "b1", Address: "192.0.2.11"}, {ID: "b2", Address: "192.0.2.12"}, {ID: "b3", Address: "192.0.2.13"}}
+	})
+	layout(t, n, []string{"b1", "b2"}, []string{"b3"})
+	ctx := t.Context()
+	for _, u := range []string{"alice@example.com", "bob@example.com"} {
+		if _, err := n.Assign(ctx, u, "b1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := n.leaderMove(ctx, MoveRequest{User: "alice@example.com", To: "b3"})
+	var se *admin.StatusError
+	if !errors.As(err, &se) || se.Code != http.StatusBadRequest || !strings.Contains(err.Error(), "backend b3 has no ssl doveadm listener") ||
+		!strings.Contains(err.Error(), "fence.doveadm.listener") {
+		t.Fatalf("a move to a backend with no listener: %v", err)
+	}
+	if _, err := n.leaderMove(ctx, MoveRequest{User: "alice@example.com", To: "b2"}); err != nil {
+		t.Fatalf("a move inside the pool: %v", err)
+	}
+	for _, id := range []string{"b1", "b2"} {
+		mustCommit(t, n, opBackendAdmin, backendCmd{ID: id, Value: AdminDraining})
+	}
+	plan, skipped := n.planMoves([]string{"b1"}, ReasonFlush)
+	if i := slices.IndexFunc(skipped, func(s skippedMove) bool { return s.User == "bob@example.com" }); len(plan) != 0 || i < 0 ||
+		!strings.Contains(skipped[i].Reason, "backend b3 has no ssl doveadm listener") {
+		t.Fatalf("a flush to a backend with no listener: plan %+v skipped %+v", plan, skipped)
+	}
+	if b, _, err := n.RouteWant(ctx, "bob@example.com", route.Want{Backend: "b3"}); err != nil || b.ID != "b1" {
+		t.Fatalf("fields that pin bob to b3, a backend with no listener: %v %v, want b1", b, err)
+	}
+	if _, busy := n.fsm.Move("bob@example.com"); busy {
+		t.Fatal("fields that pin bob to b3 queued a move with no listener to copy to")
+	}
+	listeners(t, n, []string{"b3"})
+	if plan, _ := n.planMoves([]string{"b1"}, ReasonFlush); !slices.ContainsFunc(plan, func(m MoveRequest) bool { return m.User == "bob@example.com" && m.To == "b3" }) {
+		t.Fatalf("a flush once b3 has a listener: %+v", plan)
+	}
+	if _, err := n.leaderMove(ctx, MoveRequest{User: "bob@example.com", To: "b3"}); err != nil {
+		t.Fatalf("a move once b3 has a listener: %v", err)
+	}
+}
+
+// A copy whose new backend lost its listener after the move was queued fails, and
+// the move goes back to the queue.
+func TestCopyWithNoListenerGoesBackToTheQueue(t *testing.T) {
+	n, ls, fs := syncSetup(t, 0)
+	ctx := t.Context()
+	if _, err := n.Assign(ctx, "alice@example.com", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.leaderMove(ctx, MoveRequest{User: "alice@example.com", To: "b3"}); err != nil {
+		t.Fatal(err)
+	}
+	mustCommit(t, n, opBackendListen, backendCmd{ID: "b3"})
+	n.runMoves(ctx, ls, time.Now())
+	waitUntil(t, 5*time.Second, "the copy back in the queue", func() bool {
+		m, ok := n.fsm.Move("alice@example.com")
+		return ok && m.Step == StepQueued && m.Tries == 1
+	})
+	if got := fs.got(); len(got) != 0 {
+		t.Fatalf("syncs %v with no listener", got)
 	}
 }

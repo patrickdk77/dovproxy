@@ -475,6 +475,10 @@ var mailInits = map[string][]initStep{
 			if first > next && first+next > 0 {
 				return usageError("min_first_recent_uid > min_next_uid")
 			}
+			// A uint32 sum that wraps to 0 passes the check above and fails mailbox_update's assertion.
+			if first > 0 && next > 0 && first > next && first+next == 0 {
+				return crashError(errUpdateAssert)
+			}
 			return nil
 		},
 		need(cmdMailboxUpdate, paramMailbox), mailboxNames(paramMailbox)},
@@ -526,6 +530,11 @@ var mailInits = map[string][]initStep{
 // errCrash is what the master process logs for a doveadm server process that crashes,
 // without the process's pid.
 const errCrash = "service(doveadm): child killed with signal 11 (core dumped)"
+
+// errUpdateAssert is the panic of mailbox_update's assertion, which the command line
+// prints.
+const errUpdateAssert = "Panic: file mail-storage.c: line 2355 (mailbox_update): assertion failed: " +
+	"(update->min_next_uid == 0 || update->min_first_recent_uid == 0 || update->min_first_recent_uid <= update->min_next_uid)"
 
 // hexValid is whether hex_to_binary takes s: pairs of hex digits.
 func hexValid(s string) bool {

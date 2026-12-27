@@ -464,9 +464,9 @@ func (c cmdParams) parseValues(args []string) (argValues, error) {
 			}
 			add(p, o.arg)
 		case '?':
-			return argValues{}, usagef("Unexpected or incomplete option: -%c", byte(o.optopt&0xff))
+			return argValues{}, usagef("Unexpected or incomplete option: -%s", []byte{byte(o.optopt & 0xff)})
 		case ':':
-			return argValues{}, usagef("Option not followed by argument: -%c", byte(o.optopt&0xff))
+			return argValues{}, usagef("Option not followed by argument: -%s", []byte{byte(o.optopt & 0xff)})
 		default:
 			for _, p := range c.params {
 				if p.short == 0 || int(p.short) != o.c {

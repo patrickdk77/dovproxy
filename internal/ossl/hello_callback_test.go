@@ -42,12 +42,23 @@ func TestHelloCallbackOutOfMemory(t *testing.T) {
 	if got, want := run(), fmt.Sprintf("result %d <nil> []", ProbeName); got != want {
 		t.Fatalf("control without the failing strndup: %s, want %s", got, want)
 	}
+	got, out, err := shimRun(t, "TestHelloCallbackOutOfMemory", oomChild, "testdata/oomshim/strndup.c")
+	if err != nil || !strings.HasPrefix(got, fmt.Sprintf("result %d <nil> [", ProbeRefuse)) || !bytes.HasSuffix([]byte(got), []byte("02 02 50]")) {
+		t.Fatalf("with strndup failing for the name: %q, %v\n%s", got, err, out)
+	}
+}
+
+// shimRun runs this binary's test named test in a child process, with child set in its
+// environment and the C file shim built and preloaded. It returns the child's last
+// line that starts with "result ", its output and its error.
+func shimRun(t *testing.T, test, child, shim string) (string, []byte, error) {
+	t.Helper()
 	so := filepath.Join(t.TempDir(), "oomshim.so")
-	if out, err := exec.CommandContext(t.Context(), "gcc", "-shared", "-fPIC", "-o", so, "testdata/oomshim/strndup.c").CombinedOutput(); err != nil { // #nosec G204 -- runs gcc to build the test's shim
+	if out, err := exec.CommandContext(t.Context(), "gcc", "-shared", "-fPIC", "-o", so, shim).CombinedOutput(); err != nil { // #nosec G204 -- runs gcc to build the test's shim
 		t.Fatalf("gcc: %v\n%s", err, out)
 	}
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHelloCallbackOutOfMemory$") // #nosec G204 G702 -- runs this test's own binary
-	cmd.Env = append(os.Environ(), oomChild+"=1", "LD_PRELOAD="+so)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+test+"$") // #nosec G204 G702 -- runs this test's own binary
+	cmd.Env = append(os.Environ(), child+"=1", "LD_PRELOAD="+so)
 	out, err := cmd.CombinedOutput()
 	got := ""
 	for _, l := range strings.Split(string(out), "\n") {
@@ -55,7 +66,5 @@ func TestHelloCallbackOutOfMemory(t *testing.T) {
 			got = l
 		}
 	}
-	if err != nil || !strings.HasPrefix(got, fmt.Sprintf("result %d <nil> [", ProbeRefuse)) || !bytes.HasSuffix([]byte(got), []byte("02 02 50]")) {
-		t.Fatalf("with strndup failing for the name: %q, %v\n%s", got, err, out)
-	}
+	return got, out, err
 }

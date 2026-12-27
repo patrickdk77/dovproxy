@@ -82,7 +82,16 @@ func TestPassdbProxyMakesNoRequest(t *testing.T) {
 			t.Fatal("the session's passdb variables have the pass field")
 		}
 	}
-	if strings.Contains(logs.String(), "client-secret") || slices.ContainsFunc(h.backend.all(), func(l string) bool { return strings.Contains(l, "client-secret") }) {
+	// The backend login's PLAIN response is base64, after AUTHENTICATE PLAIN or alone
+	// on a line.
+	sent := func(l string) bool {
+		f := strings.Fields(l)
+		return strings.Contains(l, "client-secret") || len(f) > 0 && strings.Contains(unb64(f[len(f)-1]), "client-secret")
+	}
+	if !slices.ContainsFunc(h.backend.all(), func(l string) bool { return strings.HasPrefix(l, "P2 AUTHENTICATE PLAIN ") }) {
+		t.Fatalf("no PLAIN response in the backend's lines %q", h.backend.all())
+	}
+	if strings.Contains(logs.String(), "client-secret") || slices.ContainsFunc(h.backend.all(), sent) {
 		t.Fatal("the client's password left the auth reply")
 	}
 }

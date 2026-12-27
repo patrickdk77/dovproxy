@@ -207,11 +207,16 @@ type tlsConn struct {
 	cond   *sync.Cond
 	fed    uint64
 	closed bool
-	// rmu is held by the one goroutine that reads r; wmu keeps writes to the socket in
-	// the order cl produced them.
-	rmu sync.Mutex
-	wmu sync.Mutex
-	buf []byte
+	// rmu is held by the one goroutine that reads r. pending is what cl produced and no
+	// goroutine has written yet, in order; queued and written count the chunks put in
+	// and taken out. wmu is held by the goroutine that writes them to the socket, which
+	// never waits for it while it holds mu, so Close never waits behind a blocked write.
+	rmu     sync.Mutex
+	wmu     sync.Mutex
+	pending [][]byte
+	queued  uint64
+	written uint64
+	buf     []byte
 }
 
 func newTLSConn(c net.Conn, r io.Reader, cl *ossl.Client) *tlsConn {
@@ -220,18 +225,34 @@ func newTLSConn(c net.Conn, r io.Reader, cl *ossl.Client) *tlsConn {
 	return t
 }
 
-// flushUnlock sends what cl wrote and releases t.mu, which the caller holds.
+// flushUnlock queues what cl wrote, releases t.mu, which the caller holds, and sends
+// the queue up to that output.
 func (t *tlsConn) flushUnlock() error {
-	out := t.cl.Output()
-	if len(out) == 0 {
-		t.mu.Unlock()
+	if out := t.cl.Output(); len(out) > 0 {
+		t.pending = append(t.pending, out)
+		t.queued++
+	}
+	mine, sent := t.queued, t.written >= t.queued
+	t.mu.Unlock()
+	if sent {
 		return nil
 	}
 	t.wmu.Lock()
-	t.mu.Unlock()
 	defer t.wmu.Unlock()
-	_, err := t.Conn.Write(out)
-	return err
+	for {
+		t.mu.Lock()
+		if t.written >= mine {
+			t.mu.Unlock()
+			return nil
+		}
+		out := t.pending[0]
+		t.pending = t.pending[1:]
+		t.written++
+		t.mu.Unlock()
+		if _, err := t.Conn.Write(out); err != nil {
+			return err
+		}
+	}
 }
 
 // more waits for bytes from the host: it reads r, or waits for the read another
@@ -353,8 +374,9 @@ func (t *tlsConn) Close() error {
 	out := t.cl.Output()
 	t.cl.Free()
 	t.cond.Broadcast()
+	idle := len(t.pending) == 0
 	t.mu.Unlock()
-	if len(out) > 0 && t.wmu.TryLock() {
+	if len(out) > 0 && idle && t.wmu.TryLock() {
 		_ = t.SetWriteDeadline(time.Now().Add(noticeWait))
 		_, _ = t.Conn.Write(out)
 		t.wmu.Unlock()

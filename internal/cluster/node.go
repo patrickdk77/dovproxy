@@ -63,6 +63,8 @@ type Options struct {
 	// OnFlush and OnKick get the table's flush signals for parked connections.
 	OnFlush func(backend, reason string)
 	OnKick  func(user string)
+	// OnDead gets each backend whose row this proxy's table shows turn dead.
+	OnDead func(backend string)
 	// DNS, Probe, Moves and Failover are the backend.dns, backend.probe, moves and
 	// failover blocks.
 	DNS      config.BackendDNSList

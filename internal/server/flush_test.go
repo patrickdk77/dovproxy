@@ -8,7 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"dovproxy/internal/authclient"
 	"dovproxy/internal/cache"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // parkOn parks one connection to the fake backend at port for user on backend.
@@ -69,9 +72,21 @@ func TestFlushSignalsCloseParkedConnections(t *testing.T) {
 	}
 	parkOn(t, s, port, "alice@example.com", "b1")
 	parkOn(t, s, port, "bob@example.com", "b2")
+	putAuth(s, "alice@example.com", "bob@example.com")
 	s.onKick("alice@example.com")
 	if s.pool.Len() != 1 || s.stats.Snapshot().Kills[cache.KillKick] != 1 {
 		t.Fatalf("kick: %d parked, %d kicks", s.pool.Len(), s.stats.Snapshot().Kills[cache.KillKick])
+	}
+	if n, d := s.authCache.Len(), testutil.ToFloat64(s.metrics.AuthCacheDrops.WithLabelValues("kick")); n != 1 || d != 1 {
+		t.Fatalf("kick: %d auth cache entries left, %v counted as kick drops; want bob's left and alice's dropped", n, d)
+	}
+}
+
+// putAuth gives each user one auth cache entry.
+func putAuth(s *Server, users ...string) {
+	s.authCache.SetTTL(time.Minute)
+	for i, u := range users {
+		s.authCache.Put([32]byte{byte(i + 1)}, u, authclient.Reply{})
 	}
 }
 

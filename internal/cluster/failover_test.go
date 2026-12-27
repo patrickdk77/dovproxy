@@ -25,7 +25,7 @@ type gateConfirmer struct {
 
 func (g *gateConfirmer) Name() string         { return "command" }
 func (g *gateConfirmer) Retry() time.Duration { return 0 }
-func (g *gateConfirmer) Confirm(ctx context.Context, _ string, _ time.Time) (bool, error) {
+func (g *gateConfirmer) Confirm(ctx context.Context, _ string, _, _ time.Time) (bool, error) {
 	g.calls.Add(1)
 	select {
 	case <-g.release:
@@ -40,7 +40,7 @@ type failingConfirmer struct{ calls atomic.Int32 }
 
 func (f *failingConfirmer) Name() string         { return "command" }
 func (f *failingConfirmer) Retry() time.Duration { return 0 }
-func (f *failingConfirmer) Confirm(context.Context, string, time.Time) (bool, error) {
+func (f *failingConfirmer) Confirm(context.Context, string, time.Time, time.Time) (bool, error) {
 	f.calls.Add(1)
 	return false, errors.New("BMC unreachable")
 }
@@ -173,7 +173,7 @@ type onceConfirmer struct {
 
 func (o *onceConfirmer) Name() string         { return "command" }
 func (o *onceConfirmer) Retry() time.Duration { return 0 }
-func (o *onceConfirmer) Confirm(ctx context.Context, _ string, _ time.Time) (bool, error) {
+func (o *onceConfirmer) Confirm(ctx context.Context, _ string, _, _ time.Time) (bool, error) {
 	if o.calls.Add(1) > 1 {
 		return false, errors.New("cannot tell")
 	}
@@ -355,8 +355,8 @@ func TestAgentReportsLoggedAfterTheCommit(t *testing.T) {
 	})
 	fls := newLeaderState(f, time.Now(), 0)
 	now := time.Now()
-	fls.agents["b1"] = &agentRecord{renewed: now, report: AgentReport{ID: "b1", Storage: StorageReport{State: StorageReportFailed}, Dovecot: "200"}}
-	fls.agents["b2"] = &agentRecord{renewed: now, report: AgentReport{ID: "b2", Storage: StorageReport{State: StorageReportOK}}}
+	fls.agents["b1"] = &agentRecord{renewed: now, until: now.Add(f.ttl()), report: AgentReport{ID: "b1", Storage: StorageReport{State: StorageReportFailed}, Dovecot: "200"}}
+	fls.agents["b2"] = &agentRecord{renewed: now, until: now.Add(f.ttl()), report: AgentReport{ID: "b2", Storage: StorageReport{State: StorageReportOK}}}
 	f.evalAgents(t.Context(), fls, now)
 	for _, line := range []string{"storage check fails", "storage check passes again", "Dovecot restarted"} {
 		if strings.Contains(c.logs[fi].String(), line) {
@@ -545,8 +545,8 @@ func TestValidLeaseLogsTheClearedDeadMark(t *testing.T) {
 	longDead(t, n, "b1")
 	now := time.Now()
 	ls.mu.Lock()
-	ls.agents["b1"] = &agentRecord{renewed: now}
-	ls.agents["b2"] = &agentRecord{renewed: now}
+	ls.agents["b1"] = &agentRecord{renewed: now, until: now.Add(n.ttl())}
+	ls.agents["b2"] = &agentRecord{renewed: now, until: now.Add(n.ttl())}
 	ls.mu.Unlock()
 	n.evalAgents(t.Context(), ls, now)
 	if r, _ := n.fsm.Backend("b1"); r.Dead || r.Lease != LeaseValid {
@@ -712,7 +712,7 @@ func TestValidLeaseLogsAMarkSetAfterTheLeaderLooked(t *testing.T) {
 	mustCommit(t, n, opBackendLease, backendCmd{ID: "b1", Value: LeaseExpired, At: at})
 	now := time.Now()
 	ls.mu.Lock()
-	ls.agents["b1"] = &agentRecord{renewed: now}
+	ls.agents["b1"] = &agentRecord{renewed: now, until: now.Add(n.ttl())}
 	ls.mu.Unlock()
 	armed.Store(true)
 	n.evalAgents(t.Context(), ls, now)
@@ -771,6 +771,7 @@ func TestConfirmDeadCountsUsersWhoseFieldsSendThemNowhere(t *testing.T) {
 func TestConfirmDeadLeavesOutUsersWhoseMoveFailoverKeeps(t *testing.T) {
 	_, n, ls := manualLeader(t, func(o *Options) { o.Admin = &fakeAdmin{} })
 	ctx := t.Context()
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	startMove(t, n, ls, "carol@example.com", "b1", "b2")
 	for _, u := range []string{"alice@example.com", "bob@example.com", "dave@example.com", "erin@example.com", "frank@example.com"} {
 		if _, err := n.Assign(ctx, u, "b1"); err != nil {
@@ -841,7 +842,7 @@ func TestStorageFailureLineCutsALongError(t *testing.T) {
 	now := time.Now()
 	long := strings.Repeat("e", 1<<16)
 	ls.mu.Lock()
-	ls.agents["b2"] = &agentRecord{renewed: now, report: AgentReport{ID: "b2", Storage: StorageReport{State: StorageReportFailed, Error: long}}}
+	ls.agents["b2"] = &agentRecord{renewed: now, until: now.Add(l.ttl()), report: AgentReport{ID: "b2", Storage: StorageReport{State: StorageReportFailed, Error: long}}}
 	ls.mu.Unlock()
 	l.evalAgents(t.Context(), ls, now)
 	logs := c.logs[slices.Index(c.nodes, l)].String()
@@ -931,6 +932,7 @@ func TestAnAdminMoveTakesTheQueuedFailoversPlace(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1"}, []string{"b3"}, []string{"m1"})
+	listeners(t, n, []string{"m1"})
 	commitClaim(t, n, "sp", "sm", "b1")
 	commitClaim(t, n, "sm", "sp", "m1")
 	ctx := t.Context()

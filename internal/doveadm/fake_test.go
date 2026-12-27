@@ -68,6 +68,24 @@ func (f *fakeBackend) connCount() int {
 	return f.conns
 }
 
+func (f *fakeBackend) sentPasswords() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.passwords...)
+}
+
+func (f *fakeBackend) authHeaders() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.auths...)
+}
+
+func (f *fakeBackend) peakRunning() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.peak
+}
+
 func (f *fakeBackend) posts() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

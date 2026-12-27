@@ -1,0 +1,22 @@
+# The replicator on a storage server whose pool has a mirror. It runs as root
+# in Dovecot's PID namespace: rotating the event file reads /proc/<pid>/fd of
+# Dovecot's processes.
+[Unit]
+Description=dovproxy replicator, keeps this storage server's mail in sync with its mirror
+After=network-online.target dovecot.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dovproxy replicate -config /etc/dovproxy/dovproxy.yaml
+# Rereads its TLS files and doveadm secret, and asks doveconf again.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2s
+# replicate.state_dir defaults to /var/lib/dovproxy/replicate.
+StateDirectory=dovproxy/replicate
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,10 +35,19 @@ type FenceMetrics struct {
 }
 
 // FenceDoveadm is the local Dovecot's doveadm listener, which the agent kicks users
-// and lists processes through.
+// and lists processes through. Listener is the backend's own ssl doveadm listener,
+// tcps:host:port, which a move from another pool copies the user's mail to.
 type FenceDoveadm struct {
 	Address      string `yaml:"address"`
 	PasswordFile string `yaml:"password_file"`
+	Listener     string `yaml:"listener"`
+}
+
+// SSLListener reports whether v is tcps:host:port and gives its host:port.
+func SSLListener(v string) (string, bool) {
+	scheme, addr := ReplicatePeer{Doveadm: v}.DoveadmDest()
+	h, p, err := net.SplitHostPort(addr)
+	return addr, scheme == "tcps" && err == nil && h != "" && p != ""
 }
 
 func fenceDefaults() Fence {
@@ -109,6 +119,9 @@ func (c *Config) validateFence() error {
 	}
 	if f.Doveadm.PasswordFile == "" {
 		add("fence.doveadm.password_file is empty")
+	}
+	if _, ok := SSLListener(f.Doveadm.Listener); f.Doveadm.Listener != "" && !ok {
+		add("fence.doveadm.listener %q is not tcps:host:port", f.Doveadm.Listener)
 	}
 	cl := &c.Cluster
 	switch {

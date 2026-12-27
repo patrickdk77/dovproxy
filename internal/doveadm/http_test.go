@@ -254,8 +254,8 @@ func TestHTTPPerUser(t *testing.T) {
 	if got := b.posts(); !slices.Equal(got, []string{`[["mailboxList",{"user":"BOB@example.com","mailboxMask":["*"]},"t2"]]`}) {
 		t.Errorf("mail2 got %q", got)
 	}
-	if want := "Basic " + base64.StdEncoding.EncodeToString([]byte("doveadm:secret-2")); a.auths[0] != want {
-		t.Errorf("mail1 got %q", a.auths[0])
+	if want, got := "Basic "+base64.StdEncoding.EncodeToString([]byte("doveadm:secret-2")), a.authHeaders(); len(got) == 0 || got[0] != want {
+		t.Errorf("mail1 got %q", got)
 	}
 	out = tp.post(t, `[["mailboxList",{"user":"nobody@example.com"},"t3"],["reload",{},"t4"],["mailboxList",{"user":"nosuch@example.com"},"t5"],["reload",{},"t6"]]`)
 	if want := `[["error",{"type":"exitCode","exitCode":75},"t3"],["error",{"type":"unknownMethod","exitCode":75},"t4"],` +
@@ -314,8 +314,8 @@ func TestHTTPFanout(t *testing.T) {
 	if want := `[["doveadmResponse",[` + strings.Join(rows, ",") + `],"m"]]`; out != want {
 		t.Errorf("got  %s\nwant %s", out, want)
 	}
-	if a.peak != FanoutPerBackend {
-		t.Errorf("mail1 ran %d at once, want %d", a.peak, FanoutPerBackend)
+	if n := a.peakRunning(); n != FanoutPerBackend {
+		t.Errorf("mail1 ran %d at once, want %d", n, FanoutPerBackend)
 	}
 	reached := map[string]int{}
 	for _, p := range append(a.posts(), b.posts()...) {

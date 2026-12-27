@@ -28,9 +28,10 @@ import (
 )
 
 // RPC is the agent's link to the leader; cluster.AgentClient is one. Renew gives the
-// leader's commit index and lease TTL.
+// leader's commit index, its lease TTL, and whether its table holds the lease as
+// expired.
 type RPC interface {
-	Renew(ctx context.Context, rep func() cluster.AgentReport) (uint64, time.Duration, error)
+	Renew(ctx context.Context, rep func() cluster.AgentReport) (uint64, time.Duration, bool, error)
 	Watch(ctx context.Context, req cluster.WatchRequest) (cluster.WatchResponse, error)
 }
 
@@ -73,12 +74,20 @@ type Agent struct {
 	anvil     atomic.Pointer[string]
 	leaderTTL atomic.Int64
 	// lapsed makes every check a no. It is set when the lease lapses and cleared once
-	// the lease is valid and no self-fence is pending.
+	// the lease is valid, no self-fence is pending, and the lease ends after
+	// untilAtFlag and at or after flagEnd.
 	lapsed atomic.Bool
+	// After a lapse a renewal's flag started, flagEnd is the flag's time plus the
+	// effective TTL and untilAtFlag the lease's end then, so only a renewal sent after
+	// the flag clears lapsed. Zero for none.
+	flagEnd, untilAtFlag time.Time
 	// pending is the number of the lapse whose self-fence has not succeeded yet, 0
-	// for none.
+	// for none. lapses counts the lapses.
 	pending atomic.Uint64
+	lapses  atomic.Uint64
 	fencing atomic.Bool
+	// lapseWake wakes the monitor for a lapse it did not see itself.
+	lapseWake chan struct{}
 	// fenceErr and kickErr are the last self-fence and kick failures logged, so a
 	// failure that repeats every second is logged once. Only the one self-fence in
 	// flight touches them.
@@ -93,7 +102,7 @@ func New(o Options) *Agent {
 		o.kill = func(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
 	}
 	a := &Agent{o: o, id: o.Fence.ID, log: o.Log, users: map[string]uint64{}, wake: make(chan struct{}), grants: map[string]grant{},
-		reg: o.Registry, start: time.Now()}
+		reg: o.Registry, start: time.Now(), lapseWake: make(chan struct{}, 1)}
 	if a.reg == nil {
 		a.reg = prometheus.NewRegistry()
 	}
@@ -108,12 +117,28 @@ func New(o Options) *Agent {
 	return a
 }
 
+// renew runs one renewal. When the leader's table holds the lease as expired while
+// this agent still holds it, the agent self-fences before the renewal counts: its
+// clock missed the lapse. It answers no until a renewal sent after this one counts.
 func (a *Agent) renew(ctx context.Context) (uint64, time.Duration, error) {
-	idx, ttl, err := a.o.RPC.Renew(ctx, func() cluster.AgentReport {
-		return cluster.AgentReport{ID: a.id, Storage: a.store.report(), Dovecot: *a.anvil.Load()}
+	idx, ttl, expired, err := a.o.RPC.Renew(ctx, func() cluster.AgentReport {
+		return cluster.AgentReport{ID: a.id, Storage: a.store.report(), Dovecot: *a.anvil.Load(), Listener: a.o.Fence.Doveadm.Listener}
 	})
 	if err == nil && ttl > 0 {
 		a.leaderTTL.Store(int64(ttl))
+	}
+	if err == nil && expired {
+		a.mu.Lock()
+		now := time.Now()
+		if ok, until, _ := a.lease.Valid(now); ok && !a.lapsed.Load() {
+			eff := a.o.TTL
+			if ttl > 0 {
+				eff = min(eff, ttl)
+			}
+			a.flagEnd, a.untilAtFlag = now.Add(eff), until
+			a.lapseLocked(now, "the leader's table holds the lease as expired")
+		}
+		a.mu.Unlock()
 	}
 	return idx, ttl, err
 }
@@ -148,9 +173,9 @@ func (a *Agent) waitIndex(ctx context.Context, idx uint64) error {
 // apply brings the copy up to resp. A user that leaves the backend or changes epoch
 // ends its grant.
 func (a *Agent) apply(resp cluster.WatchResponse) {
-	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := time.Now()
 	mine := func(u cluster.AgentUser) bool { return u.Backend == a.id && u.State == cluster.StateActive }
 	if resp.Reset {
 		next := map[string]uint64{}
@@ -186,12 +211,20 @@ func (a *Agent) apply(resp cluster.WatchResponse) {
 	a.wake = make(chan struct{})
 }
 
+// endGrantLocked ends user's grant at now, or at the lease's end if that came first,
+// and never before the grant started.
 func (a *Agent) endGrantLocked(user string, now time.Time, why string) {
 	g, ok := a.grants[user]
 	if !ok {
 		return
 	}
 	delete(a.grants, user)
+	if valid, until, _ := a.lease.Valid(now); !valid && !until.IsZero() && until.Before(now) {
+		now = until
+	}
+	if now.Before(g.start) {
+		now = g.start
+	}
 	a.log.Info("fence grant ended", "user", user, "backend", a.id, "epoch", g.epoch,
 		"start", g.start.Format(time.RFC3339Nano), "end", now.Format(time.RFC3339Nano), "why", why)
 }
@@ -204,9 +237,8 @@ func (a *Agent) Check(user string) (uint64, bool, string) { return a.CheckProtoc
 // doveadm also gets a yes for a user of the mirror pool and for a user whose move
 // copies the mail to this backend's pool.
 func (a *Agent) CheckProtocol(user, protocol string) (uint64, bool, string) {
-	now := time.Now()
 	key := route.NormalizeUser(user)
-	if ok, _, why := a.lease.Valid(now); !ok || a.lapsed.Load() {
+	if ok, _, why := a.lease.Valid(time.Now()); !ok || a.lapsed.Load() {
 		if why == "" {
 			why = "the lease lapsed"
 		}
@@ -215,6 +247,7 @@ func (a *Agent) CheckProtocol(user, protocol string) (uint64, bool, string) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	now := time.Now()
 	if ok, _, _ := a.lease.Valid(now); !ok || a.lapsed.Load() {
 		a.m.check(false)
 		return 0, false, "no valid lease: the lease lapsed"
@@ -269,36 +302,31 @@ func (a *Agent) watch(ctx context.Context) {
 // process doveadm who still lists. With no lease from the start, the lapse comes one
 // TTL after start. After a lapse the agent answers no until one self-fence has
 // succeeded, and a self-fence that fails runs again until one does, whether or not
-// the lease came back.
+// the lease came back. After a lapse a renewal's flag started, it also answers no
+// until the lease ends after untilAtFlag and at or after flagEnd.
 func (a *Agent) monitor(ctx context.Context) {
-	var lapse uint64
 	held := false
 	for ctx.Err() == nil {
+		a.mu.Lock()
 		now := time.Now()
 		ok, until, why := a.lease.Valid(now)
 		switch {
 		case ok:
 			held = true
-			if a.pending.Load() == 0 && a.lapsed.Swap(false) {
+			if a.pending.Load() == 0 && until.After(a.untilAtFlag) && !until.Before(a.flagEnd) && a.lapsed.Swap(false) {
+				a.flagEnd, a.untilAtFlag = time.Time{}, time.Time{}
 				a.log.Info("lease valid; answering fence checks", "until", until)
 			}
-		case until.IsZero() && lapse == 0 && now.Before(a.start.Add(a.o.TTL)):
-		case held || lapse == 0:
+		case until.IsZero() && a.lapses.Load() == 0 && now.Before(a.start.Add(a.o.TTL)):
+		case held || a.lapses.Load() == 0:
 			held = false
-			lapse++
-			a.lapsed.Store(true)
-			a.pending.Store(lapse)
 			end := now
 			if !until.IsZero() && until.Before(now) {
 				end = until
 			}
-			a.mu.Lock()
-			for u := range a.grants {
-				a.endGrantLocked(u, end, "lease lapsed")
-			}
-			a.mu.Unlock()
-			a.log.Warn("self-fencing: the lease lapsed", "reason", why)
+			a.lapseLocked(end, why)
 		}
+		a.mu.Unlock()
 		if p := a.pending.Load(); p != 0 && a.fencing.CompareAndSwap(false, true) {
 			go func() {
 				defer a.fencing.Store(false)
@@ -316,11 +344,30 @@ func (a *Agent) monitor(ctx context.Context) {
 				}
 			}()
 		}
-		if ok && a.pending.Load() == 0 {
-			sleep(ctx, until.Sub(now))
+		if ok && a.pending.Load() == 0 && !a.lapsed.Load() {
+			select {
+			case <-ctx.Done():
+			case <-time.After(until.Sub(now)):
+			case <-a.lapseWake:
+			}
 		} else {
 			sleep(ctx, 100*time.Millisecond)
 		}
+	}
+}
+
+// lapseLocked starts a self-fence: every check gets no until one self-fence has
+// succeeded, and every grant ends at end.
+func (a *Agent) lapseLocked(end time.Time, why string) {
+	a.lapsed.Store(true)
+	a.pending.Store(a.lapses.Add(1))
+	for u := range a.grants {
+		a.endGrantLocked(u, end, "lease lapsed")
+	}
+	a.log.Warn("self-fencing: the lease lapsed", "reason", why)
+	select {
+	case a.lapseWake <- struct{}{}:
+	default:
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 type fakeRPC struct {
 	mu      sync.Mutex
 	fail    bool
+	expired bool
 	commit  uint64
 	ttl     time.Duration
 	reports []cluster.AgentReport
@@ -36,15 +37,23 @@ type fakeRPC struct {
 	waits   []time.Duration
 }
 
-func (f *fakeRPC) Renew(_ context.Context, rep func() cluster.AgentReport) (uint64, time.Duration, error) {
+func (f *fakeRPC) Renew(_ context.Context, rep func() cluster.AgentReport) (uint64, time.Duration, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reports = append(f.reports, rep())
 	f.sent = append(f.sent, time.Now())
 	if f.fail {
-		return 0, 0, errors.New("no leader")
+		return 0, 0, false, errors.New("no leader")
 	}
-	return f.commit, f.ttl, nil
+	expired := f.expired
+	f.expired = false
+	return f.commit, f.ttl, expired, nil
+}
+
+func (f *fakeRPC) setExpired() {
+	f.mu.Lock()
+	f.expired = true
+	f.mu.Unlock()
 }
 
 func (f *fakeRPC) Watch(ctx context.Context, req cluster.WatchRequest) (cluster.WatchResponse, error) {
@@ -349,6 +358,17 @@ func TestRenewalsCarryAnvilAndStorage(t *testing.T) {
 	waitFor(t, 5*time.Second, "a renewal without anvil's PID", func() bool { return e.rpc.lastReport().Dovecot == "" })
 }
 
+func TestRenewalsCarryTheSSLListener(t *testing.T) {
+	e := newEnv(t, 500*time.Millisecond)
+	e.a.o.Fence.Doveadm.Listener = "tcps:b1.example.net:24245"
+	e.rpc.watch <- copy5
+	e.run(t)
+	waitFor(t, 5*time.Second, "a renewal with the ssl doveadm listener", func() bool {
+		r := e.rpc.lastReport()
+		return r.ID == "b1" && r.Listener == "tcps:b1.example.net:24245"
+	})
+}
+
 func TestFenceHandler(t *testing.T) {
 	e := newEnv(t, time.Second)
 	e.rpc.watch <- copy5
@@ -457,6 +477,9 @@ func TestStorageCheck(t *testing.T) {
 	}
 	close(block)
 	waitFor(t, 2*time.Second, "an ok check after the stall", func() bool { return s.report().State == cluster.StorageReportOK })
+	if r := s.report(); r.Since.Before(stalled.Since) {
+		t.Fatalf("ok since %v, before the stall began at %v", r.Since, stalled.Since)
+	}
 	waitFor(t, 2*time.Second, "two results after the stall began", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -484,6 +507,33 @@ func TestGrantsEndWhenTheLeaseEnded(t *testing.T) {
 	waitFor(t, 3*time.Second, "the lapse", func() bool { return strings.Contains(e.log.String(), "why=\"lease lapsed\"") })
 	_, until, _ := e.a.lease.Valid(time.Now())
 	if want := "end=" + until.Format(time.RFC3339Nano) + " "; !strings.Contains(e.log.String(), want) {
+		t.Fatalf("the grant did not end at the lease's end %s:\n%s", until.Format(time.RFC3339Nano), e.log.String())
+	}
+}
+
+// An agent that learns of a move only after its lease ran out, as one thawed from a
+// freeze does before its monitor sees the lapse, ends the grant at the lease's end.
+func TestGrantEndsNoLaterThanTheLease(t *testing.T) {
+	e := newEnv(t, 2*time.Second)
+	e.a.apply(copy5)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.a.lease.Run(ctx)
+	}()
+	waitFor(t, 5*time.Second, "a valid lease", func() bool { ok, _, _ := e.a.lease.Valid(time.Now()); return ok })
+	cancel()
+	<-done
+	e.a.lapsed.Store(false)
+	if !e.check("alice@example.com") {
+		t.Fatalf("no yes with a valid lease:\n%s", e.log.String())
+	}
+	_, until, _ := e.a.lease.Valid(time.Now())
+	time.Sleep(time.Until(until) + 300*time.Millisecond)
+	e.a.apply(cluster.WatchResponse{Index: 6, Reset: true, Users: []cluster.AgentUser{{User: "alice@example.com", Backend: "b2", Epoch: 5, State: cluster.StateActive}}})
+	want := `msg="fence grant ended" user=alice@example.com backend=b1 epoch=3 `
+	if !strings.Contains(e.log.String(), want) || !strings.Contains(e.log.String(), " end="+until.Format(time.RFC3339Nano)+" ") {
 		t.Fatalf("the grant did not end at the lease's end %s:\n%s", until.Format(time.RFC3339Nano), e.log.String())
 	}
 }
@@ -746,4 +796,227 @@ func TestWatchWaitsForTheLeadersHold(t *testing.T) {
 	if w > 1300*time.Millisecond || w < 1000*time.Millisecond {
 		t.Fatalf("a poll waits %s with a 2s leader TTL and a 10s own TTL, want 1.2s", w)
 	}
+}
+
+// An agent whose clock missed the lapse, as one in a VM that stood paused does, still
+// holds its lease when the leader's table holds it as expired. The renewal's flag
+// makes it self-fence at once: its grants end and every user is kicked. It answers no
+// on the old lease, and still no once the flagged renewal counts, until a renewal sent
+// after the flag counts. An agent that holds no lease yet ignores the flag.
+func TestSelfFenceWhenTheLeaderSawTheLeaseExpire(t *testing.T) {
+	e := newEnv(t, 5*time.Second)
+	e.rpc.setExpired()
+	e.rpc.watch <- copy5
+	e.run(t)
+	e.leased(t)
+	if !e.check("alice@example.com") {
+		t.Fatal("no yes with a lease")
+	}
+	if got := testutil.ToFloat64(e.a.m.selfFences); got != 0 || strings.Contains(e.log.String(), "self-fencing") {
+		t.Fatalf("an agent that held no lease self-fenced on the flag: %v self-fences\n%s", got, e.log.String())
+	}
+	e.rpc.mu.Lock()
+	e.rpc.commit, e.rpc.expired = 6, true
+	flagged := len(e.rpc.sent)
+	e.rpc.mu.Unlock()
+	e.a.lease.RenewNow()
+	waitFor(t, 2*time.Second, "the self-fence", func() bool { return testutil.ToFloat64(e.a.m.selfFences) == 1 })
+	ok, before, _ := e.a.lease.Valid(time.Now())
+	if !ok || time.Until(before) < time.Second {
+		t.Fatalf("the agent's own lease is valid %v until %s; the test needs it valid", ok, before)
+	}
+	log := e.log.String()
+	for _, want := range []string{`msg="self-fencing: the lease lapsed" reason="the leader's table holds the lease as expired"`,
+		`msg="fence grant ended" user=alice@example.com backend=b1 epoch=3`} {
+		if !strings.Contains(log, want) {
+			t.Errorf("no %q:\n%s", want, log)
+		}
+	}
+	e.dc.mu.Lock()
+	kicks := slices.Clone(e.dc.kicks)
+	e.dc.mu.Unlock()
+	if !slices.Equal(kicks, []string{"*"}) {
+		t.Fatalf("kicks %v, want one kick of every user", kicks)
+	}
+	noYes := func(when string) {
+		t.Helper()
+		for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if e.check("alice@example.com") {
+				t.Fatalf("a yes %s", when)
+			}
+		}
+	}
+	noYes("on the old lease after the self-fence")
+	e.rpc.mu.Lock()
+	e.rpc.commit = 7
+	e.rpc.mu.Unlock()
+	e.rpc.watch <- cluster.WatchResponse{Index: 6}
+	waitFor(t, 2*time.Second, "the flagged renewal to count", func() bool { _, until, _ := e.a.lease.Valid(time.Now()); return until.After(before) })
+	waitFor(t, 2*time.Second, "a renewal sent after the flag", func() bool {
+		e.rpc.mu.Lock()
+		defer e.rpc.mu.Unlock()
+		return len(e.rpc.sent) > flagged+1
+	})
+	noYes("once the flagged renewal counted, before a renewal sent after the flag did")
+	e.rpc.watch <- cluster.WatchResponse{Index: 7}
+	waitFor(t, 2*time.Second, "a yes once a renewal sent after the flag counts", func() bool { return e.check("alice@example.com") })
+	e.rpc.mu.Lock()
+	sent := e.rpc.sent[flagged]
+	e.rpc.mu.Unlock()
+	if _, until, _ := e.a.lease.Valid(time.Now()); !until.After(sent.Add(5 * time.Second)) {
+		t.Fatalf("a yes on a lease until %s, no longer than the flagged renewal sent at %s grants", until, sent)
+	}
+}
+
+// A flagged reply whose TTL is shorter than the one the lease held at the flag came
+// with makes flag time plus TTL end before that lease. The agent still answers no
+// until a renewal sent after the flag gives a lease that ends later than the one it
+// held at the flag.
+func TestSelfFenceOutlastsALongerLeaseFromBeforeTheFlag(t *testing.T) {
+	e := newEnv(t, 5*time.Second)
+	e.rpc.ttl = 5 * time.Second
+	e.rpc.watch <- copy5
+	e.run(t)
+	e.leased(t)
+	if !e.check("alice@example.com") {
+		t.Fatal("no yes with a lease")
+	}
+	e.rpc.mu.Lock()
+	e.rpc.ttl, e.rpc.expired = 2*time.Second, true
+	e.rpc.mu.Unlock()
+	e.a.lease.RenewNow()
+	waitFor(t, 2*time.Second, "the self-fence", func() bool { return testutil.ToFloat64(e.a.m.selfFences) == 1 })
+	ok, before, _ := e.a.lease.Valid(time.Now())
+	if !ok || time.Until(before) < 2*time.Second+500*time.Millisecond {
+		t.Fatalf("the agent's lease is valid %v until %s; the test needs it to end over 2.5s from now, after the flag plus the 2s TTL", ok, before)
+	}
+	for end := before.Add(-2*time.Second - 200*time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if e.check("alice@example.com") {
+			_, until, _ := e.a.lease.Valid(time.Now())
+			t.Fatalf("a yes on a lease until %s, %s before the one held at the flag ends", until, time.Until(before).Round(time.Millisecond))
+		}
+	}
+	waitFor(t, 3*time.Second, "a yes once a renewal sent after the flag outlasts the lease held then", func() bool { return e.check("alice@example.com") })
+	if _, until, _ := e.a.lease.Valid(time.Now()); !until.After(before) {
+		t.Fatalf("a yes on a lease until %s, no later than the one held at the flag, until %s", until, before)
+	}
+}
+
+// grantTimes returns the start and end of the first grant of user the log shows as
+// ended.
+func grantTimes(t *testing.T, log, user string) (time.Time, time.Time) {
+	t.Helper()
+	for _, l := range strings.Split(log, "\n") {
+		if !strings.Contains(l, `msg="fence grant ended" user=`+user+" ") {
+			continue
+		}
+		var start, end time.Time
+		for _, f := range strings.Fields(l) {
+			if v, ok := strings.CutPrefix(f, "start="); ok {
+				start, _ = time.Parse(time.RFC3339Nano, v)
+			}
+			if v, ok := strings.CutPrefix(f, "end="); ok {
+				end, _ = time.Parse(time.RFC3339Nano, v)
+			}
+		}
+		if start.IsZero() || end.IsZero() {
+			t.Fatalf("a grant line without its times: %s", l)
+		}
+		return start, end
+	}
+	t.Fatalf("no ended grant of %s:\n%s", user, log)
+	return time.Time{}, time.Time{}
+}
+
+// leaseOnly gives e's agent a valid lease of its TTL with copy5 applied, and runs
+// nothing else of the agent: no renewals, no monitor.
+func (e *env) leaseOnly(t *testing.T) time.Time {
+	t.Helper()
+	e.a.apply(copy5)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.a.lease.Run(ctx)
+	}()
+	waitFor(t, 5*time.Second, "a valid lease", func() bool { ok, _, _ := e.a.lease.Valid(time.Now()); return ok })
+	cancel()
+	<-done
+	e.a.lapsed.Store(false)
+	_, until, _ := e.a.lease.Valid(time.Now())
+	return until
+}
+
+// A grant ends no earlier than it started, whatever time its end is given.
+func TestGrantEndsNoEarlierThanItsStart(t *testing.T) {
+	e := newEnv(t, time.Second)
+	start := time.Now()
+	e.a.mu.Lock()
+	e.a.grants["alice@example.com"] = grant{epoch: 3, start: start}
+	e.a.endGrantLocked("alice@example.com", start.Add(-time.Second), "moved")
+	e.a.mu.Unlock()
+	if s, end := grantTimes(t, e.log.String(), "alice@example.com"); end.Before(s) {
+		t.Fatalf("the grant ended at %s, before its start %s", end.Format(time.RFC3339Nano), s.Format(time.RFC3339Nano))
+	}
+}
+
+// apply reads the clock once it holds the lock, so a grant a check started while apply
+// waited for the lock ends after it started.
+func TestApplyReadsTheClockUnderTheLock(t *testing.T) {
+	e := newEnv(t, 2*time.Second)
+	e.leaseOnly(t)
+	e.a.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.a.apply(cluster.WatchResponse{Index: 6, Reset: true, Users: []cluster.AgentUser{{User: "alice@example.com", Backend: "b2", Epoch: 5, State: cluster.StateActive}}})
+	}()
+	time.Sleep(50 * time.Millisecond)
+	e.a.grants["alice@example.com"] = grant{epoch: 3, start: time.Now()}
+	e.a.mu.Unlock()
+	<-done
+	if s, end := grantTimes(t, e.log.String(), "alice@example.com"); !end.After(s) {
+		t.Fatalf("the grant ended at %s, not after its start %s", end.Format(time.RFC3339Nano), s.Format(time.RFC3339Nano))
+	}
+}
+
+// A check that waited for the lock while the lease ran out answers no: it tests the
+// lease again with the time it took the lock.
+func TestCheckReadsTheClockUnderTheLock(t *testing.T) {
+	e := newEnv(t, 500*time.Millisecond)
+	until := e.leaseOnly(t)
+	if time.Until(until) < 200*time.Millisecond {
+		t.Fatalf("the lease ends in %s; the test needs more", time.Until(until))
+	}
+	e.a.mu.Lock()
+	got := make(chan bool, 1)
+	go func() {
+		_, ok, _ := e.a.Check("alice@example.com")
+		got <- ok
+	}()
+	time.Sleep(time.Until(until) + 100*time.Millisecond)
+	e.a.mu.Unlock()
+	if <-got {
+		t.Fatal("a check that took the lock after the lease ended answered yes")
+	}
+}
+
+// The monitor reads the lease once it holds the lock, so it decides on a lapse only
+// with the lock held, and a renewal that lands before it gets the lock ends no grant.
+func TestMonitorDecidesUnderTheLock(t *testing.T) {
+	e := newEnv(t, 400*time.Millisecond)
+	e.rpc.watch <- copy5
+	e.run(t)
+	e.leased(t)
+	e.rpc.setFail(true)
+	time.Sleep(150 * time.Millisecond)
+	e.a.mu.Lock()
+	_, until, _ := e.a.lease.Valid(time.Now())
+	time.Sleep(time.Until(until) + 300*time.Millisecond)
+	lapsed := e.a.lapsed.Load()
+	e.a.mu.Unlock()
+	if lapsed {
+		t.Fatal("the monitor decided on the lapse without the lock")
+	}
+	waitFor(t, 3*time.Second, "the self-fence", func() bool { return testutil.ToFloat64(e.a.m.selfFences) == 1 })
 }

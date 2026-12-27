@@ -1,0 +1,22 @@
+# Dovecot with only the auth service, next to dovproxy on a proxy host. It reads
+# /etc/dovecot-auth/dovecot.conf, which includes the shared dovecot.conf and then
+# the auth role, so dovproxy's doveconf never sees the role.
+[Unit]
+Description=Dovecot auth service for dovproxy
+After=network-online.target
+Wants=network-online.target
+Conflicts=dovecot.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dovecot -F -c /etc/dovecot-auth/dovecot.conf
+ExecReload=/bin/kill -HUP $MAINPID
+# The auth role's unix listeners for dovproxy.
+RuntimeDirectory=dovecot-auth
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

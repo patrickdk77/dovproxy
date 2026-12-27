@@ -465,8 +465,7 @@ func (r *requestReader) command() (httpCmd, error) {
 	} else if c.mail != "" && !isListed {
 		ck = pluginJSONCheck()
 	}
-	mail := ck != nil
-	if !mail {
+	if ck == nil {
 		ck = listed.newJSONCheck()
 	}
 	for dec.More() {
@@ -475,10 +474,8 @@ func (r *requestReader) command() (httpCmd, error) {
 			return c, r.ascended(ck, err)
 		}
 		key, _ := t.(string)
-		if ck != nil {
-			if err = ck.key(key); err != nil {
-				return c, err
-			}
+		if err = ck.key(key); err != nil {
+			return c, err
 		}
 		start := dec.InputOffset()
 		var v json.RawMessage
@@ -494,7 +491,7 @@ func (r *requestReader) command() (httpCmd, error) {
 				ck.refuse()
 			}
 			v, err = r.value()
-			if err == nil && ck != nil {
+			if err == nil {
 				err = ck.value(v)
 			}
 		}
@@ -509,7 +506,7 @@ func (r *requestReader) command() (httpCmd, error) {
 	if _, err := r.token(); err != nil {
 		return c, err
 	}
-	c.invalid = ck != nil && ck.invalid
+	c.invalid = ck.invalid
 	if c.mail != "" && !c.invalid {
 		c.crash = crashAt(c.mail, ck.vals)
 	}

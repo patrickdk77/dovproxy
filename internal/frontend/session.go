@@ -1959,6 +1959,13 @@ func (s *Session) connectBackend(ctx context.Context, user string, t *target) (*
 		return s.backendLogin(ctx, user, t, lt, timeout)
 	})
 	if err != nil {
+		// The old backend's fence may refuse a login begun before this proxy saw the move.
+		if !lt.direct {
+			if cur, rerr := route.Now(s.d.Router, t.key); rerr != nil || cur != b {
+				s.log.Warn("login refused: the route changed during the login", "user", user, "backend", b.ID, "err", err)
+				return nil, b, &tempError{"route changed"}
+			}
+		}
 		if te := (*tempError)(nil); !errors.As(err, &te) {
 			s.log.Warn("login refused", "user", user, "backend", lt.b.ID, "addr", lt.addr, "err", err)
 		}

@@ -113,6 +113,8 @@ type client struct {
 	// payload is a message or chunk the backend has started to read and not all of.
 	payload bool
 	caps    map[string][]string
+	// release takes the connection out of Cuts once it closes.
+	release func()
 }
 
 // newClient starts a session on c; name is the address it dialed, which lib-smtp names
@@ -508,10 +510,15 @@ func (c *client) quit() {
 		_, _ = c.w.WriteString("QUIT\r\n")
 		_ = c.w.Flush()
 	}
-	_ = c.conn.Close()
+	c.close()
 }
 
-func (c *client) close() { _ = c.conn.Close() }
+func (c *client) close() {
+	_ = c.conn.Close()
+	if c.release != nil {
+		c.release()
+	}
+}
 
 // end closes a session that failed as smtp_client_connection_disconnect does: with QUIT,
 // unless the backend is in the middle of a message.

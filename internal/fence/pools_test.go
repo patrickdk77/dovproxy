@@ -202,11 +202,11 @@ type retryRPC struct {
 	got     []cluster.AgentReport
 }
 
-func (r *retryRPC) Renew(_ context.Context, rep func() cluster.AgentReport) (uint64, time.Duration, error) {
+func (r *retryRPC) Renew(_ context.Context, rep func() cluster.AgentReport) (uint64, time.Duration, bool, error) {
 	r.got = append(r.got, rep())
 	r.between()
 	r.got = append(r.got, rep())
-	return 0, 0, nil
+	return 0, 0, false, nil
 }
 
 func TestRenewalBuildsTheReportWhenSent(t *testing.T) {

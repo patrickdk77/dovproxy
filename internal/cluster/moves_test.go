@@ -90,6 +90,7 @@ func TestOlderMoveOffADeadBackendSkipsTheKick(t *testing.T) {
 func TestQueuedMoveCanBeRedirectedOrCancelled(t *testing.T) {
 	_, n, ls := manualLeader(t, nil)
 	ctx := t.Context()
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	for u, b := range map[string]string{"alice@example.com": "b1", "bob@example.com": "b1"} {
 		if _, err := n.Assign(ctx, u, b); err != nil {
 			t.Fatal(err)
@@ -476,6 +477,7 @@ func TestAMoveThatCopiesTakesNoShortcutOffADeadBackend(t *testing.T) {
 	})
 	fs.n = n
 	layout(t, n, []string{"b1", "b2"}, []string{"b3"})
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	ctx := t.Context()
 	const alice = "alice@example.com"
 	if _, err := n.Assign(ctx, alice, "b1"); err != nil {

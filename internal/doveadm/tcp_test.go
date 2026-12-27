@@ -119,11 +119,11 @@ func TestTCPPerUserRouting(t *testing.T) {
 	if got := b.got(); !slices.Equal(got, []string{"x\tproxy-ttl=5\tBOB@example.com\tmailbox list\t--"}) {
 		t.Errorf("mail2 got %q", got)
 	}
-	if a.passwords[0] != "secret-2" || b.passwords[0] != "secret-3" {
-		t.Errorf("passwords sent %q %q", a.passwords, b.passwords)
+	if ap, bp := a.sentPasswords(), b.sentPasswords(); len(ap) == 0 || len(bp) == 0 || ap[0] != "secret-2" || bp[0] != "secret-3" {
+		t.Errorf("passwords sent %q %q", ap, bp)
 	}
-	if a.conns != 2 {
-		t.Errorf("mail1 got %d connections for two commands, want one each", a.conns)
+	if n := a.connCount(); n != 2 {
+		t.Errorf("mail1 got %d connections for two commands, want one each", n)
 	}
 }
 
@@ -273,8 +273,8 @@ func TestTCPTempFailures(t *testing.T) {
 	c.expect("\x03\xfe\x00L\x04doveadm(127.0.0.1,bob@example.com): dovproxy: backend mail2: doveadm authentication failed\n" + toMain + "\n-TEMPFAIL\n")
 	c.send(mailboxListLine + "\n")
 	c.expect("INBOX\t\n+\n")
-	if a.conns != 2 {
-		t.Errorf("mail1 got %d connections, want a new one after the broken reply", a.conns)
+	if n := a.connCount(); n != 2 {
+		t.Errorf("mail1 got %d connections, want a new one after the broken reply", n)
 	}
 }
 

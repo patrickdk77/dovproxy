@@ -86,7 +86,7 @@ func (s *Server) checkCluster(cfg *config.Config, initial bool) (*cluster.TLS, e
 	}
 	n, err := cluster.New(cluster.Options{Config: cfg.Cluster, Backends: cfg.Backend.Static, TLS: t,
 		Reachable: s.reachable, Log: s.Log, Registry: s.metrics.Reg,
-		OnChange: s.onAssignment, OnReset: s.onTableReset, OnFlush: s.onFlush, OnKick: s.onKick,
+		OnChange: s.onAssignment, OnReset: s.onTableReset, OnFlush: s.onFlush, OnKick: s.onKick, OnDead: s.onDead,
 		DNS: cfg.Backend.DNS, Probe: cfg.Backend.Probe, Moves: cfg.Moves, Failover: cfg.Failover, Admin: s.backendAdmin(),
 		Syncer: s.syncer(), InFlight: s.inFlight, DoveadmInFlight: s.doveadmInFlight.Count})
 	if err != nil {
@@ -173,6 +173,15 @@ func (s *Server) onFlush(backend, reason string) {
 
 func (s *Server) onKick(user string) {
 	s.pool.DropUser(user, cache.KillKick)
+	s.metrics.AuthCacheDropped("kick", s.authCache.DropUser(user))
+}
+
+// onDead ends this proxy's LMTP sessions to a backend confirmed dead, so their
+// recipients get their failure now and the backend's moves need not wait for them.
+func (s *Server) onDead(backend string) {
+	if n := s.lmtp.cuts.Cut(backend); n > 0 {
+		s.Log.Warn("closed the LMTP connections to a backend confirmed dead", "backend", backend, "count", n)
+	}
 }
 
 // backendsReady fails readiness when this proxy reaches none of the backends a

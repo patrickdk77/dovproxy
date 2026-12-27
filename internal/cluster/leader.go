@@ -60,18 +60,22 @@ type probeReport struct {
 
 type agentRecord struct {
 	renewed time.Time
-	index   uint64
-	report  AgentReport
+	// until is the end of the lease this leader granted the agent. It never moves
+	// back.
+	until  time.Time
+	index  uint64
+	report AgentReport
 }
 
 func newLeaderState(n *Node, now time.Time, term uint64) *leaderState {
 	ls := &leaderState{n: n, since: now, term: term, probes: map[string]*probeReport{}, acks: map[string]map[string]uint64{},
 		agents: map[string]*agentRecord{}, confirms: map[string]*confirmRun{}, failedOver: map[string]time.Time{}, workers: map[string]bool{}}
 	// An agent the table holds as valid may hold a lease the last leader granted.
-	// It counts as renewed now, so it expires no earlier than that lease.
+	// It counts as renewed now with a lease of newLeaderWait, so it expires no
+	// earlier than that lease.
 	for _, r := range n.fsm.BackendRows() {
 		if r.Lease == LeaseValid {
-			ls.agents[r.ID] = &agentRecord{renewed: now}
+			ls.agents[r.ID] = &agentRecord{renewed: now, until: now.Add(n.newLeaderWait())}
 		}
 	}
 	return ls
@@ -334,16 +338,15 @@ func (n *Node) majorityUp(ls *leaderState, now time.Time) ([]string, bool) {
 }
 
 // evalAgents commits the changes the fence agents' renewals show: lease state,
-// storage check state and Dovecot's anvil PID.
+// storage check state, Dovecot's anvil PID and the ssl doveadm listener.
 func (n *Node) evalAgents(ctx context.Context, ls *leaderState, now time.Time) {
-	ttl := n.ttl()
 	for _, r := range n.fsm.BackendRows() {
 		ls.mu.Lock()
 		rec := ls.agents[r.ID]
 		var report AgentReport
 		var until, listed time.Time
 		if rec != nil {
-			report, until, listed = rec.report, rec.renewed.Add(ttl), rec.listed()
+			report, until, listed = rec.report, rec.until, rec.listed()
 		}
 		ls.mu.Unlock()
 		if rec == nil {
@@ -383,6 +386,9 @@ func (n *Node) evalAgents(ctx context.Context, ls *leaderState, now time.Time) {
 			if n.commitB(ctx, opBackendDovecot, backendCmd{ID: r.ID, Value: report.Dovecot}) == nil && r.Dovecot != "" {
 				n.log.Warn("Dovecot restarted on the backend", "backend", r.ID, "anvil_pid", report.Dovecot, "was", r.Dovecot)
 			}
+		}
+		if report.ID != "" && report.Listener != r.Listener {
+			_ = n.commitB(ctx, opBackendListen, backendCmd{ID: r.ID, Value: report.Listener})
 		}
 	}
 }
@@ -514,6 +520,10 @@ func (n *Node) confirmed(ctx context.Context, ls *leaderState, c Confirmer, r Ba
 		return false
 	}
 	cr.running, cr.next = true, now.Add(c.Retry())
+	var renewed time.Time
+	if rec := ls.agents[r.ID]; rec != nil {
+		renewed = rec.renewed
+	}
 	if ls.wg != nil {
 		ls.wg.Add(1)
 	}
@@ -522,7 +532,7 @@ func (n *Node) confirmed(ctx context.Context, ls *leaderState, c Confirmer, r Ba
 			defer ls.wg.Done()
 		}
 		cctx, cancel := context.WithTimeout(ctx, commandTimeout)
-		dead, err := c.Confirm(cctx, r.ID, r.HealthSince)
+		dead, err := c.Confirm(cctx, r.ID, r.HealthSince, renewed)
 		cancel()
 		ls.mu.Lock()
 		cr.running, cr.done, cr.dead, cr.err = false, true, dead, err

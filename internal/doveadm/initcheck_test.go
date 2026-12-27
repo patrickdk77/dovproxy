@@ -141,7 +141,7 @@ func TestCheckUserCommandInits(t *testing.T) {
 		{[]string{"mailbox", "cache", "remove"}, "doveadm mailbox cache remove [-u <user>|-A] [-S <socket_path>] <search string>"},
 		{[]string{"mailbox", "cache", "purge"}, "Missing mailbox"},
 		{[]string{"mailbox", "update", "--min-next-uid", "5", "--min-first-recent-uid", "10", "INBOX"}, "min_first_recent_uid > min_next_uid"},
-		{[]string{"mailbox", "update", "--min-next-uid", "1", "--min-first-recent-uid", "4294967295", "INBOX"}, ""},
+		{[]string{"mailbox", "update", "--min-next-uid", "1", "--min-first-recent-uid", "4294967295", "INBOX"}, errUpdateAssert},
 		{[]string{"mailbox", "update", "--mailbox-guid", "zz", "INBOX"}, "doveadm mailbox update [-u <user>|-A] [-S <socket_path>] [--mailbox-guid guid] [--uid-validity uid] [--min-next-uid uid] [--min-first-recent-uid uid] [--min-highest-modseq seq] [--min-highest-pvt-modseq seq] <mailbox>"},
 		{[]string{"mailbox", "update", "--uid-validity", "4294967296", "INBOX"}, "Invalid parameter: Invalid number: 4294967296"},
 		{[]string{"mailbox", "update"}, "doveadm mailbox update [-u <user>|-A] [-S <socket_path>] [--mailbox-guid guid] [--uid-validity uid] [--min-next-uid uid] [--min-first-recent-uid uid] [--min-highest-modseq seq] [--min-highest-pvt-modseq seq] <mailbox>"},

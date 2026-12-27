@@ -33,7 +33,8 @@ commands:
   user import -backend <id> (-file <routing file> | -stdin | -userdb)
                                  assign users that have no assignment yet to a backend
   user move <user> <backend>     move a user to another backend
-  user kick <user>               disconnect a user and close their parked connections
+  user kick <user>               disconnect a user, close their parked connections and drop
+                                 their auth cache entries
   users <backend>                the users assigned to a backend
   backend list                   the backends with their health, admin and lease states
   backend add <id> <address> [-group <group>] [-weight <weight>]

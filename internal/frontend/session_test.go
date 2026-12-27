@@ -765,17 +765,31 @@ func TestSieve(t *testing.T) {
 	}
 }
 
+// A drain before the login sends each login process's shutdown line and closes the
+// connection.
 func TestByeBeforeLogin(t *testing.T) {
-	h := newHarness(t, "imap", labUsers)
-	c := h.dial()
-	c.line()
-	s := <-h.sessions
-	s.Bye()
-	if l := c.line(); l != "* BYE Server shutting down" {
-		t.Errorf("bye %q", l)
-	}
-	if _, err := c.r.ReadString('\n'); err == nil {
-		t.Error("connection still open after BYE")
+	for _, c := range []struct{ proto, want string }{
+		{"imap", "* BYE Server shutting down"},
+		{"pop3", "-ERR Server shutting down"},
+		{"sieve", `BYE (TRYLATER) "Server shutting down"`},
+	} {
+		t.Run(c.proto, func(t *testing.T) {
+			h := newHarness(t, c.proto, labUsers)
+			cl := h.dial()
+			if c.proto == "sieve" {
+				cl.until("OK ")
+			} else {
+				cl.line()
+			}
+			s := <-h.sessions
+			s.Bye()
+			if l := cl.line(); l != c.want {
+				t.Errorf("bye %q, want %q", l, c.want)
+			}
+			if _, err := cl.r.ReadString('\n'); err == nil {
+				t.Error("connection still open after BYE")
+			}
+		})
 	}
 }
 

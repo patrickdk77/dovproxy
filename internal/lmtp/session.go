@@ -62,6 +62,8 @@ type Deps struct {
 	// InFlight counts each user's open transactions, from the RCPT that routes the user
 	// to the end of the transaction.
 	InFlight *route.InFlight
+	// Cuts holds the backend connections, which outlive a reload's new Deps.
+	Cuts *Cuts
 }
 
 // ClientConn is one accepted client connection, after its PROXY header.

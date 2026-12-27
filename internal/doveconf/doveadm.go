@@ -39,6 +39,8 @@ type Doveadm struct {
 
 var doveadmSecretNames = []string{"doveadm_password", "doveadm_api_key"}
 
+const keyDoveadmAllowedCommands = "doveadm_allowed_commands"
+
 // Secrets are the secrets for a connection between local and remote, as settings_get
 // evaluates the local and remote filters for the doveadm server's connection event. Zero
 // addresses give the settings outside every local and remote block.
@@ -135,17 +137,9 @@ func (l *Loader) loadDoveadm(ctx context.Context, snap *Snapshot, dump, defaults
 			var s DoveadmSecrets
 			s.Password, _ = blk.Get("doveadm_password")
 			s.APIKey, _ = blk.Get("doveadm_api_key")
-			snap.Runs++
-			blk, err = l.namedQuery(ctx, RunOpts{}, filters, []string{"doveadm_allowed_commands"})
-			if err != nil {
+			f := ctxKey{proto: "doveadm", group: g, remote: r}.filter()
+			if s.Allowed, err = mergedList(dump, defaults, f, keyDoveadmAllowedCommands); err != nil {
 				return nil, err
-			}
-			for _, kv := range blk.Settings {
-				if kv.Key == "doveadm_allowed_commands" {
-					if s.Allowed, err = parseBoollistString(kv.Raw); err != nil {
-						return nil, fmt.Errorf("doveadm_allowed_commands: %w", err)
-					}
-				}
 			}
 			d.secrets[[2]string{g, r}] = s
 		}

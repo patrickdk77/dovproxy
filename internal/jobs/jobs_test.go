@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -754,6 +755,57 @@ func TestJobRoutesWithTheFieldsWant(t *testing.T) {
 	defer wr.mu.Unlock()
 	if w := wr.wants["a1@example.com"]; w != (route.Want{Backend: "mail2"}) {
 		t.Errorf("want %+v", w)
+	}
+	s.stopAll()
+}
+
+// stallRouter fails every route with the storage check's error while stalled is set.
+type stallRouter struct {
+	fakeRouter
+	stalled *atomic.Bool
+}
+
+func (r *stallRouter) Route(user string) (route.Backend, error) {
+	if r.stalled.Load() {
+		return route.Backend{}, errors.New("mail1: the backend's storage check fails")
+	}
+	return r.fakeRouter.Route(user)
+}
+
+// A run waits while its users' pools fail their storage check, keeps its cursor and
+// goes on by itself once the check passes, with no user failed.
+func TestRunPausesWhileTheStorageFails(t *testing.T) {
+	old := storageWait
+	storageWait = 20 * time.Millisecond
+	t.Cleanup(func() { storageWait = old })
+	var stalled atomic.Bool
+	stalled.Store(true)
+	c := &fakeCluster{st: &jobstate.State{}, leader: "p1"}
+	d := &fakeDoveadm{}
+	users := []string{"a1@example.com", "a2@example.com", "b1@example.com"}
+	cfg := newCfg(t, users, d, nil, mustJob(t, "purge", "0 3 * * *", 2))
+	cfg.Router = &stallRouter{stalled: &stalled}
+	cfg.StorageFails = func([]string) bool { return stalled.Load() }
+	s := &Scheduler{Store: view{c, "p1"}, Log: quiet}
+	s.SetConfig(cfg)
+	if _, err := (view{c, "p1"}).StartJob(t.Context(), "purge"); err != nil {
+		t.Fatal(err)
+	}
+	s.tick(t.Context())
+	time.Sleep(300 * time.Millisecond)
+	j := c.job("purge")
+	if j == nil || j.Current == nil || j.Current.Failures != 0 || j.Current.Done != 0 {
+		t.Fatalf("during the stall: %+v", j)
+	}
+	for _, u := range users {
+		if n := d.count(u); n != 0 {
+			t.Fatalf("%s ran %d times during the stall", u, n)
+		}
+	}
+	stalled.Store(false)
+	waitFor(t, "the run to end", ended(c, "purge", 1))
+	if end := c.job("purge").History[0]; end.Done != len(users) || end.Failures != 0 {
+		t.Fatalf("run: %+v", end)
 	}
 	s.stopAll()
 }

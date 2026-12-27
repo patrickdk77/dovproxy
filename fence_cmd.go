@@ -32,6 +32,7 @@ func runFence(args []string) int {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	fenceStats(log)
 	cfg, err := config.LoadFence(*path)
 	if err != nil {
 		log.Error("startup failed", "err", err)

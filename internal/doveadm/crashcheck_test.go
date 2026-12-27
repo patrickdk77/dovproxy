@@ -61,6 +61,8 @@ func TestEveryCrashOnEveryPath(t *testing.T) {
 		{[]string{"mailbox", "update", "-V", "4294967296", "INBOX"}, `["mailboxUpdate",{"user":"bob@example.com","uidValidity":-1,"mailbox":"INBOX"},"t"]`},
 		{[]string{"mailbox", "update", "-N", "4294967296", "INBOX"}, `["mailboxUpdate",{"user":"bob@example.com","minNextUid":4294967296,"mailbox":"INBOX"},"t"]`},
 		{[]string{"mailbox", "update", "-R", "4294967296", "INBOX"}, `["mailboxUpdate",{"user":"bob@example.com","minFirstRecentUid":-1,"mailbox":"INBOX"},"t"]`},
+		{[]string{"mailbox", "update", "--min-next-uid", "1", "--min-first-recent-uid", "4294967295", "INBOX"},
+			`["mailboxUpdate",{"user":"bob@example.com","minNextUid":1,"minFirstRecentUid":4294967295,"mailbox":"INBOX"},"t"]`},
 		{nil, `["mailboxUpdate",{"user":"bob@example.com","minHighestModseq":-1,"mailbox":"INBOX"},"t"]`},
 		{nil, `["mailboxUpdate",{"user":"bob@example.com","minHighestPvtModseq":-1,"mailbox":"INBOX"},"t"]`},
 		{[]string{"save", "-U", "4294967296", "/etc/hostname"}, `["save",{"user":"bob@example.com","uid":-1,"file":"x"},"t"]`},

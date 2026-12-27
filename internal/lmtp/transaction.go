@@ -2,6 +2,7 @@ package lmtp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -405,20 +406,32 @@ func (s *session) connect(bs *backendSession) (*client, error) {
 		return nil, err
 	}
 	start := time.Now()
-	conn, err := dialBackend(s.ctx, s.d.Dial, bs.addr)
+	cut, done := s.d.Cuts.track(bs.id)
+	dctx, dcancel := context.WithCancel(s.ctx)
+	stopDial := context.AfterFunc(cut, dcancel)
+	conn, err := dialBackend(dctx, s.d.Dial, bs.addr)
+	stopDial()
+	dcancel()
 	if err != nil {
+		done()
 		if s.d.OnBackend != nil {
 			s.d.OnBackend(bs.id, false)
 		}
 		s.log.Warn("backend session failed", "backend", bs.id, "addr", bs.addr, "err", err)
 		return nil, err
 	}
+	raw := conn
+	stop := context.AfterFunc(cut, func() { shutdown(raw) })
 	s.d.Metrics.BackendDial(bs.id, time.Since(start))
 	conn = s.d.Metrics.BackendConn(conn, bs.id, "lmtp")
 	if s.d.OnBackend != nil {
 		s.d.OnBackend(bs.id, true)
 	}
 	c := newClient(conn, bs.addr)
+	c.release = func() {
+		stop()
+		done()
+	}
 	if err := c.handshake(s.myDomain, bs.xc); err != nil {
 		c.end()
 		s.log.Warn("backend session failed", "backend", bs.id, "stage", "handshake", "err", err)

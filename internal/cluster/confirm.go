@@ -15,8 +15,9 @@ const commandTimeout = 60 * time.Second
 // and the move waits for confirm-dead.
 type Confirmer interface {
 	Name() string
-	// Confirm reports whether backend id, down since downSince, is dead.
-	Confirm(ctx context.Context, id string, downSince time.Time) (bool, error)
+	// Confirm reports whether backend id, down since downSince, is dead. renewed is
+	// its fence agent's last renewal as this leader recorded it, zero for none.
+	Confirm(ctx context.Context, id string, downSince, renewed time.Time) (bool, error)
 	// Retry is how long the leader waits before it asks again.
 	Retry() time.Duration
 }
@@ -28,7 +29,7 @@ type commandConfirmer struct{ path string }
 func (c *commandConfirmer) Name() string         { return "command" }
 func (c *commandConfirmer) Retry() time.Duration { return confirmRetry }
 
-func (c *commandConfirmer) Confirm(ctx context.Context, id string, _ time.Time) (bool, error) {
+func (c *commandConfirmer) Confirm(ctx context.Context, id string, _, _ time.Time) (bool, error) {
 	cmd := exec.CommandContext(ctx, c.path, id) // #nosec G204 -- runs the operator's failover.command, without a shell
 	out := &headWriter{max: 500}
 	cmd.Stdout, cmd.Stderr = out, out

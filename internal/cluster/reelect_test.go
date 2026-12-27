@@ -177,11 +177,11 @@ func TestAgentLeaseNeedsTheTermsFirstEntry(t *testing.T) {
 		t.Fatal("the leader state's term is not the current term")
 	}
 	n.ls.Store(newLeaderState(n, time.Now(), ls.term-1))
-	if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err == nil || !strings.Contains(err.Error(), "has not committed") {
+	if _, _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err == nil || !strings.Contains(err.Error(), "has not committed") {
 		t.Fatalf("a renewal before the term's first entry: %v", err)
 	}
 	n.ls.Store(ls)
-	if _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
+	if _, _, _, err := ac.Renew(t.Context(), reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatal(err)
 	}
 }

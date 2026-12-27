@@ -41,6 +41,7 @@ func TestParseArgs(t *testing.T) {
 		{"mailbox list", []string{"--zzz"}, "Unexpected or incomplete option: -", nil},
 		{"mailbox list", []string{"--subscriptions=yes"}, "Unexpected or incomplete option: -s", nil},
 		{"mailbox list", []string{"--u"}, "Unexpected or incomplete option: -", nil},
+		{"mailbox list", []string{"-\xc3"}, "Unexpected or incomplete option: -\xc3", nil},
 		{"mailbox list", []string{"--subs"}, "", []string{"subscriptions"}},
 		{"mailbox list", []string{"-uA"}, "", []string{"user"}},
 		{"mailbox list", []string{"-s", "--", "-Z"}, "", []string{"subscriptions", "mailbox-mask"}},

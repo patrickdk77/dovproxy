@@ -55,6 +55,7 @@ func TestRouteWantPinUnavailable(t *testing.T) {
 func TestRouteWantRequestsTheMove(t *testing.T) {
 	_, n, _ := manualLeader(t, nil)
 	ctx := t.Context()
+	listeners(t, n, []string{"b1", "b2"}, []string{"b3"})
 	if _, err := n.Assign(ctx, "alice@example.com", "b1"); err != nil {
 		t.Fatal(err)
 	}

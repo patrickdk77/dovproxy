@@ -17,6 +17,7 @@ func TestWatchCarriesTheDoveadmGrants(t *testing.T) {
 	layout(t, n, []string{"b1", "b2"}, []string{"m1"}, []string{"m2"}, []string{"q1"})
 	commitClaim(t, n, "sb", "sm", "m2")
 	commitClaim(t, n, "sm", "sb", "m1")
+	listeners(t, n, []string{"b1", "b2"})
 	ctx := t.Context()
 	for u, b := range map[string]string{"carol@example.net": "b2", "mia@example.com": "m1", "max@example.com": "m2", "quinn@example.com": "q1", "dave@example.com": "q1"} {
 		if _, err := n.Assign(ctx, u, b); err != nil {

@@ -66,7 +66,7 @@ type fakeConfirmer struct {
 
 func (f *fakeConfirmer) Name() string         { return "command" }
 func (f *fakeConfirmer) Retry() time.Duration { return time.Hour }
-func (f *fakeConfirmer) Confirm(context.Context, string, time.Time) (bool, error) {
+func (f *fakeConfirmer) Confirm(context.Context, string, time.Time, time.Time) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -236,7 +236,7 @@ func TestMoveWaitsForTheOldFenceAgent(t *testing.T) {
 	_, n, ls := manualLeader(t, func(o *Options) { o.Admin = &fakeAdmin{} })
 	mustCommit(t, n, opBackendLease, backendCmd{ID: "b1", Value: LeaseValid, At: time.Now()})
 	ls.mu.Lock()
-	ls.agents["b1"] = &agentRecord{renewed: time.Now()}
+	ls.agents["b1"] = &agentRecord{renewed: time.Now(), until: time.Now().Add(n.ttl())}
 	ls.mu.Unlock()
 	m := startMove(t, n, ls, "alice@example.com", "b1", "b2")
 	waitUntil(t, 5*time.Second, "this proxy's own ack", func() bool { return n.proxiesAcked(ls, m.User, m.Epoch, time.Now()) })
@@ -264,13 +264,13 @@ func TestMoveCountsAnExpiredAgentAsAcked(t *testing.T) {
 	_, n, ls := manualLeader(t, nil)
 	mustCommit(t, n, opBackendLease, backendCmd{ID: "b1", Value: LeaseValid, At: time.Now()})
 	ls.mu.Lock()
-	ls.agents["b1"] = &agentRecord{renewed: time.Now().Add(-time.Minute)}
+	ls.agents["b1"] = &agentRecord{renewed: time.Now().Add(-time.Minute), until: time.Now().Add(-time.Minute).Add(n.ttl())}
 	ls.mu.Unlock()
 	if !n.agentAcked(ls, "b1", 1<<40, time.Now()) {
 		t.Fatal("an agent whose lease ran out holds a move")
 	}
 	ls.mu.Lock()
-	ls.agents["b1"].renewed = time.Now()
+	ls.agents["b1"].renewed, ls.agents["b1"].until = time.Now(), time.Now().Add(n.ttl())
 	ls.mu.Unlock()
 	if n.agentAcked(ls, "b1", 1<<40, time.Now()) {
 		t.Fatal("an agent with a valid lease and an old copy acked")
@@ -300,7 +300,7 @@ func TestMoveFinishesOnTheNewAgentsAck(t *testing.T) {
 	_, n, ls := manualLeader(t, func(o *Options) { o.Admin = &fakeAdmin{} })
 	mustCommit(t, n, opBackendLease, backendCmd{ID: "b2", Value: LeaseValid, At: time.Now()})
 	ls.mu.Lock()
-	ls.agents["b2"] = &agentRecord{renewed: time.Now()}
+	ls.agents["b2"] = &agentRecord{renewed: time.Now(), until: time.Now().Add(n.ttl())}
 	ls.mu.Unlock()
 	m := startMove(t, n, ls, "alice@example.com", "b1", "b2")
 	waitUntil(t, 5*time.Second, "this proxy's own ack", func() bool { return n.proxiesAcked(ls, m.User, m.Epoch, time.Now()) })
@@ -308,7 +308,7 @@ func TestMoveFinishesOnTheNewAgentsAck(t *testing.T) {
 	waitUntil(t, 5*time.Second, "activate", func() bool { return moveOf(t, n, m.User).Step == StepActivate })
 	act := moveOf(t, n, m.User)
 	ls.mu.Lock()
-	ls.agents["b2"].renewed = time.Now()
+	ls.agents["b2"].renewed, ls.agents["b2"].until = time.Now(), time.Now().Add(n.ttl())
 	ls.mu.Unlock()
 	n.runMoves(t.Context(), ls, time.Now())
 	if _, ok := n.fsm.Move(m.User); !ok {
@@ -327,7 +327,7 @@ func TestMoveActivateDeadlineFinishes(t *testing.T) {
 	_, n, ls := manualLeader(t, func(o *Options) { o.Admin = &fakeAdmin{} })
 	mustCommit(t, n, opBackendLease, backendCmd{ID: "b2", Value: LeaseValid, At: time.Now()})
 	ls.mu.Lock()
-	ls.agents["b2"] = &agentRecord{renewed: time.Now().Add(time.Hour)}
+	ls.agents["b2"] = &agentRecord{renewed: time.Now().Add(time.Hour), until: time.Now().Add(time.Hour).Add(n.ttl())}
 	ls.mu.Unlock()
 	m := startMove(t, n, ls, "alice@example.com", "b1", "b2")
 	waitUntil(t, 5*time.Second, "this proxy's own ack", func() bool { return n.proxiesAcked(ls, m.User, m.Epoch, time.Now()) })
@@ -557,7 +557,7 @@ func TestAgentRenewalsReachTheTable(t *testing.T) {
 	now := time.Now()
 	stalled := now.Add(-3 * time.Second)
 	ls.mu.Lock()
-	ls.agents["b1"] = &agentRecord{renewed: now, report: AgentReport{ID: "b1", Dovecot: "100",
+	ls.agents["b1"] = &agentRecord{renewed: now, until: now.Add(n.ttl()), report: AgentReport{ID: "b1", Dovecot: "100",
 		Storage: StorageReport{State: StorageReportStalled, Since: stalled}}}
 	ls.mu.Unlock()
 	n.evalAgents(t.Context(), ls, now)
@@ -708,7 +708,7 @@ func TestFirstContactWaitsForTheAgent(t *testing.T) {
 	_, n, ls := manualLeader(t, nil)
 	mustCommit(t, n, opBackendLease, backendCmd{ID: "b1", Value: LeaseValid, At: time.Now()})
 	ls.mu.Lock()
-	ls.agents["b1"] = &agentRecord{renewed: time.Now()}
+	ls.agents["b1"] = &agentRecord{renewed: time.Now(), until: time.Now().Add(n.ttl())}
 	ls.mu.Unlock()
 	go func() {
 		time.Sleep(300 * time.Millisecond)

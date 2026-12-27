@@ -72,7 +72,7 @@ func (n *Node) route(ctx context.Context, user string, w *route.Want) (route.Bac
 					if r, _ := n.fsm.Backend(to); want.Backend != "" && r.Pool == "" {
 						return route.Backend{}, 0, fmt.Errorf("%w: %q", route.ErrPinUnavailable, want.Backend)
 					}
-					if n.copiesFromDead(a.Backend, to, ReasonWant) {
+					if n.copiesFromDead(a.Backend, to, ReasonWant) || n.copyListener(a.Backend, to, ReasonWant) != nil {
 						return n.resolve(a)
 					}
 					n.requestMove(ctx, key, to)
