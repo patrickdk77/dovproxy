@@ -62,9 +62,10 @@ type agentRecord struct {
 	renewed time.Time
 	// until is the end of the lease this leader granted the agent. It never moves
 	// back.
-	until  time.Time
-	index  uint64
-	report AgentReport
+	until   time.Time
+	index   uint64
+	watched bool
+	report  AgentReport
 }
 
 func newLeaderState(n *Node, now time.Time, term uint64) *leaderState {

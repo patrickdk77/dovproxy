@@ -30,7 +30,9 @@ type leaseResp struct {
 }
 
 type stateResp struct {
-	ExistingState bool `json:"existing_state"`
+	ExistingState bool   `json:"existing_state"`
+	LastTerm      uint64 `json:"last_term"`
+	LastIndex     uint64 `json:"last_index"`
 }
 
 type assignReq struct {
@@ -105,8 +107,14 @@ func (n *Node) rpcHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/raft-state", func(w http.ResponseWriter, r *http.Request) {
 		n.serve(w, r, nil, func() (any, error) {
-			has, err := n.hasState()
-			return stateResp{ExistingState: has}, err
+			select {
+			case n.askOne <- struct{}{}:
+				defer func() { <-n.askOne }()
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+			pos, err := n.lastEntry()
+			return stateResp{ExistingState: pos.index > 0, LastTerm: pos.term, LastIndex: pos.index}, err
 		})
 	})
 	mux.HandleFunc("POST /v1/assign", func(w http.ResponseWriter, r *http.Request) {

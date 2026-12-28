@@ -220,7 +220,7 @@ func TestClusterTLSFilesAreWatched(t *testing.T) {
 	mustWriteFile(t, master, []byte("secret\n"), 0o600)
 	raftAddr := freePort(t)
 	mustWriteFile(t, yaml, []byte(fmt.Sprintf("dovecot:\n  config: %s\n  doveconf: %s\n  auth:\n    client_socket: %s\nbackend:\n  static:\n    - id: b1\n      address: 127.0.0.1\n  master:\n    user: dovproxy\n    password_file: %s\n"+
-		"cluster:\n  id: p1\n  raft:\n    listen: %s\n    data_dir: %s\n    peers:\n      - id: p1\n        address: %s\n  rpc:\n    listen: %s\n"+
+		"cluster:\n  id: p1\n  raft:\n    listen: %s\n    data_dir: %s\n    store: dir\n    peers:\n      - id: p1\n        address: %s\n  rpc:\n    listen: %s\n"+
 		"  tls:\n    ca_file: %s\n    cert_file: %s\n    key_file: %s\n  lease:\n    ttl: 2s\n",
 		conf, os.Args[0], authPath, master, raftAddr, t.TempDir(), raftAddr, freePort(t),
 		filepath.Join(tlsDir, "ca.pem"), filepath.Join(tlsDir, "cert.pem"), filepath.Join(tlsDir, "key.pem"))), 0o600)

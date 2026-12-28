@@ -453,7 +453,7 @@ func TestLoadTLSNamesTheKey(t *testing.T) {
 
 func TestSingleProxyWithoutTLS(t *testing.T) {
 	dir := t.TempDir()
-	cl := config.Cluster{ID: "p1", Raft: config.ClusterRaft{Listen: "127.0.0.1:1", DataDir: dir,
+	cl := config.Cluster{ID: "p1", Raft: config.ClusterRaft{Listen: "127.0.0.1:1", Store: config.RaftStoreDir, DataDir: dir,
 		Peers: []config.ClusterPeer{{ID: "p1", Address: "192.0.2.21:7000"}}, Voters: 5},
 		RPC: config.ClusterRPC{Listen: "127.0.0.1:1"}, Lease: config.ClusterLease{TTL: 2 * time.Second}}
 	n, err := New(Options{Config: cl, Backends: testBackends, Log: slog.New(slog.NewTextHandler(&syncBuf{}, nil)), tune: fastRaft})

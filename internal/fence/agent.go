@@ -204,7 +204,7 @@ func (a *Agent) apply(resp cluster.WatchResponse) {
 		}
 	}
 	a.applyPoolsLocked(resp)
-	if resp.Index > a.index {
+	if resp.Reset || resp.Index > a.index {
 		a.index = resp.Index
 	}
 	close(a.wake)
@@ -277,7 +277,7 @@ func (a *Agent) watch(ctx context.Context) {
 	for ctx.Err() == nil {
 		a.mu.Lock()
 		idx := a.index
-		if a.pg.reset {
+		if a.pg.reset || fails > 0 {
 			idx = 0
 		}
 		a.mu.Unlock()

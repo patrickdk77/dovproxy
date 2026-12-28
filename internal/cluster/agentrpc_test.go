@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -494,5 +495,237 @@ func TestAgentRenewalGivesTheOnlyPeerTheWholeTime(t *testing.T) {
 	start := time.Now()
 	if _, _, _, err := ac.Renew(ctx, reportOf(AgentReport{ID: "b1"})); err != nil {
 		t.Fatalf("a renewal with one peer that answers in 2.6s of 4s: %v after %s", err, time.Since(start))
+	}
+}
+
+// An agent whose copy is from a table that started over, so its index is above
+// anything the new table applied, gets the whole new copy, and the leader records the
+// index of that copy, not the old one.
+func TestWatchAfterTheTableStartedOver(t *testing.T) {
+	c := newTestCluster(t, 1)
+	cl := c.clusterConfig(0, c.peerList(1), 1)
+	cl.Raft.Store, cl.Raft.DataDir = config.RaftStoreMemory, ""
+	c.start(0, cl, nil)
+	c.waitLeases(0)
+	for i := range 20 {
+		if _, err := c.nodes[0].Assign(t.Context(), fmt.Sprintf("old%d@example.com", i), "b1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ac := c.agentClient(t)
+	w, err := ac.Watch(t.Context(), WatchRequest{ID: "b1"})
+	if err != nil || !w.Reset || len(w.Users) != 20 {
+		t.Fatalf("first watch %+v %v", w, err)
+	}
+	c.stop(0)
+	n := c.start(0, cl, nil)
+	c.waitLeases(0)
+	if _, err = n.Assign(t.Context(), "new@example.com", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	if a := n.fsm.Applied(); a >= w.Index {
+		t.Fatalf("the new table applied %d, the old one %d", a, w.Index)
+	}
+	var r WatchResponse
+	waitUntil(t, 10*time.Second, "a watch on the new leader", func() bool {
+		r, err = ac.Watch(t.Context(), WatchRequest{ID: "b1", Index: w.Index})
+		return err == nil
+	})
+	if !r.Reset || len(r.Users) != 1 || r.Users[0].User != "new@example.com" || r.Index > n.fsm.Applied() {
+		t.Fatalf("watch with the old table's index %d: %+v", w.Index, r)
+	}
+	ls := n.ls.Load()
+	ls.mu.Lock()
+	idx := ls.agents["b1"].index
+	ls.mu.Unlock()
+	if idx >= w.Index {
+		t.Fatalf("the leader records index %d for the agent, the old table's", idx)
+	}
+}
+
+// An agent's first watch to a leader gets a whole copy, even with an index the leader
+// has applied, and its next watch only the changes after it.
+func TestFirstWatchToALeaderIsAReset(t *testing.T) {
+	c := newTestCluster(t, 1)
+	cl := c.clusterConfig(0, c.peerList(1), 1)
+	cl.Raft.Store, cl.Raft.DataDir = config.RaftStoreMemory, ""
+	n := c.start(0, cl, nil)
+	c.waitLeases(0)
+	if _, err := n.Assign(t.Context(), "alice@example.com", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	ac := c.agentClient(t)
+	idx := n.fsm.Applied()
+	w, err := ac.Watch(t.Context(), WatchRequest{ID: "b1", Index: idx})
+	if err != nil || !w.Reset || len(w.Users) != 1 || w.Users[0].User != "alice@example.com" || w.Index < idx {
+		t.Fatalf("the first watch, with the applied index %d: %+v %v", idx, w, err)
+	}
+	got := make(chan WatchResponse, 1)
+	go func() {
+		r, _ := ac.Watch(t.Context(), WatchRequest{ID: "b1", Index: w.Index})
+		got <- r
+	}()
+	ls := n.ls.Load()
+	waitUntil(t, 5*time.Second, "the next watch's index at the leader", func() bool {
+		ls.mu.Lock()
+		defer ls.mu.Unlock()
+		return ls.agents["b1"].index == w.Index
+	})
+	if _, err = n.Assign(t.Context(), "bob@example.com", "b1"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-got:
+		if r.Reset || len(r.Users) != 1 || r.Users[0].User != "bob@example.com" {
+			t.Fatalf("the next watch: %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next watch did not return on a change")
+	}
+}
+
+// A leader that can't confirm its leadership with a majority answers every watch that
+// would get a whole copy with an error, not a copy that could be older than the agent's:
+// the agent's first watch to it, a watch with an index above the one it applied, and a
+// later watch that asks for the whole copy.
+// The leader lease of 1 s keeps the leader in office while the watch waits for the
+// check, and the watch goes out once the heartbeats sent before the cut are answered,
+// since raft counts those for the check too.
+func TestWatchResetNeedsTheLeadershipCheck(t *testing.T) {
+	c := newTestCluster(t, 3)
+	cut := newPeerCut(t, c, 3)
+	peers := c.peerList(3)
+	for i := range 3 {
+		c.start(i, c.clusterConfig(i, peers, 3), func(o *Options) {
+			o.mapAddr = cut.mapAddr(i)
+			o.tune = func(rc *raft.Config) {
+				fastRaft(rc)
+				rc.HeartbeatTimeout, rc.ElectionTimeout, rc.LeaderLeaseTimeout = time.Second, time.Second, time.Second
+			}
+		})
+	}
+	c.waitLeases(0, 1, 2)
+	cutOff := func(what string, prime bool, index func(*Node) uint64) {
+		t.Helper()
+		l := -1
+		waitUntil(t, 20*time.Second, "a leader with its leader state", func() bool {
+			for i, n := range c.nodes {
+				if n.isLeader() && n.ls.Load() != nil {
+					l = i
+					return true
+				}
+			}
+			return false
+		})
+		n := c.nodes[l]
+		if prime {
+			if w, err := n.agentWatch(t.Context(), WatchRequest{ID: "b1"}); err != nil || !w.Reset {
+				t.Fatalf("%s: the agent's first watch: %+v %v", what, w, err)
+			}
+		}
+		for j := range 3 {
+			if j != l {
+				cut.cut(l, j)
+				defer cut.heal(l, j)
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+		w, err := n.agentWatch(t.Context(), WatchRequest{ID: "b1", Index: index(n)})
+		if !errors.Is(err, errNotLeader) || !strings.Contains(err.Error(), "leadership check failed") {
+			t.Errorf("%s: a leader cut off from the others answered %+v %v", what, w, err)
+		}
+	}
+	cutOff("the agent's first watch, with the applied index", false, func(n *Node) uint64 { return n.fsm.Applied() })
+	cutOff("a watch with an index above the applied one", true, func(*Node) uint64 { return 1 << 40 })
+	cutOff("a later watch that asks for the whole copy", true, func(*Node) uint64 { return 0 })
+}
+
+// Three of five voters on memory go at once, right after their leader committed an
+// assignment the other two never got. The agent's copy holds it, at an index the new
+// leader reaches with the entries it writes when it takes over. The agent's first
+// watch to the new leader gets a whole copy without it, and its next watch no reset.
+func TestWatchAfterAMajorityLossDropsTheLostEntries(t *testing.T) {
+	c := newTestCluster(t, 5)
+	cut := newPeerCut(t, c, 5)
+	peers := c.peerList(5)
+	start := func(i int) {
+		cl := c.clusterConfig(i, peers, 5)
+		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Bootstrap = config.RaftStoreMemory, "", []string{"p1"}
+		c.start(i, cl, func(o *Options) { o.mapAddr = cut.mapAddr(i) })
+	}
+	for i := range 5 {
+		start(i)
+	}
+	waitUntil(t, 30*time.Second, "five voters under p1, on every proxy", func() bool {
+		if !c.nodes[0].isLeader() {
+			return false
+		}
+		for _, n := range c.nodes {
+			m := members(t, n)
+			if len(m) != 5 {
+				c.nodes[0].Reload(c.nodes[0].o.Config, Settings{Backends: testBackends}, nil)
+				return false
+			}
+			for _, s := range m {
+				if s != raft.Voter {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	c.waitLeases(0, 1, 2, 3, 4)
+	waitUntil(t, 10*time.Second, "p4 and p5 to hold p1's log", func() bool {
+		last := c.nodes[0].raft().LastIndex()
+		return c.nodes[3].raft().LastIndex() == last && c.nodes[4].raft().LastIndex() == last
+	})
+	cut.cut(0, 3)
+	cut.cut(0, 4)
+	const lost = "lost@example.com"
+	if _, err := c.nodes[0].Assign(t.Context(), lost, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	ac := c.agentClient(t)
+	w, err := ac.Watch(t.Context(), WatchRequest{ID: "b1"})
+	holds := func(r WatchResponse) bool {
+		return slices.ContainsFunc(r.Users, func(u AgentUser) bool { return u.User == lost })
+	}
+	if err != nil || !w.Reset || !holds(w) {
+		t.Fatalf("the agent's copy from p1: %+v %v", w, err)
+	}
+	for i := range 3 {
+		c.stop(i)
+	}
+	cut.heal(0, 3)
+	cut.heal(0, 4)
+	for i := range 3 {
+		start(i)
+	}
+	var l *Node
+	waitUntil(t, 30*time.Second, "p4 or p5 to lead", func() bool {
+		for _, n := range c.nodes[3:] {
+			if n.isLeader() && n.ls.Load() != nil {
+				l = n
+				return true
+			}
+		}
+		return false
+	})
+	if _, ok := l.fsm.Get(lost); ok {
+		t.Fatal("the new leader holds the assignment the lost voters held")
+	}
+	if a := l.fsm.Applied(); a < w.Index {
+		t.Fatalf("the new leader applied %d, below the agent's index %d; the test needs a copy it reaches", a, w.Index)
+	}
+	var r WatchResponse
+	waitUntil(t, 10*time.Second, "a watch on the new leader", func() bool {
+		r, err = ac.Watch(t.Context(), WatchRequest{ID: "b1", Index: w.Index})
+		return err == nil
+	})
+	if !r.Reset || holds(r) {
+		t.Fatalf("the first watch to the new leader, with the agent's index %d: %+v", w.Index, r)
+	}
+	if next, err := ac.Watch(t.Context(), WatchRequest{ID: "b1", Index: r.Index}); err != nil || next.Reset {
+		t.Fatalf("the next watch to the new leader: %+v %v", next, err)
 	}
 }

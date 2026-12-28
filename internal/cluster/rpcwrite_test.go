@@ -258,6 +258,9 @@ func TestAReplyTheClientNeverReadsEndsAtTheLeaseTTL(t *testing.T) {
 		}
 		return stalled{what, conn, from}
 	}
+	if _, err := n.agentWatch(ctx, WatchRequest{ID: "b1"}); err != nil {
+		t.Fatal(err)
+	}
 	idx := n.fsm.Applied()
 	cases := []stalled{
 		send("a watch's reset of 1000 users", agent, "/v1/agent/watch", WatchRequest{ID: "b1"}),
@@ -441,6 +444,9 @@ func TestPipelinedRepliesTheClientNeverReadsEndAtTheWriteTimeout(t *testing.T) {
 	br := bufio.NewReader(conn)
 	if err := renewOn(conn, br, ttl); err != nil {
 		t.Fatalf("the renewal before the watch: %v", err)
+	}
+	if _, err := n.agentWatch(t.Context(), WatchRequest{ID: "b1"}); err != nil {
+		t.Fatal(err)
 	}
 	idx := n.fsm.Applied()
 	body := fmt.Appendf(nil, `{"id":"b1","index":%d}`, idx)

@@ -17,7 +17,7 @@ KillMode=mixed
 TimeoutStopSec=170
 Restart=on-failure
 RestartSec=2s
-# cluster.raft.data_dir defaults to /var/lib/dovproxy/raft.
+# With cluster.raft.store: dir, data_dir defaults to /var/lib/dovproxy/raft.
 StateDirectory=dovproxy
 StateDirectoryMode=0750
 # Binds the mail ports below 1024 as an unprivileged user.

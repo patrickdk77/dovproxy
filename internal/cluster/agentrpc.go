@@ -204,16 +204,28 @@ func (n *Node) agentWatch(ctx context.Context, req WatchRequest) (WatchResponse,
 	if req.ID == "" {
 		return WatchResponse{}, badRequest("no id")
 	}
+	if req.Index > n.fsm.Applied() {
+		req.Index = 0
+	}
 	ls.mu.Lock()
 	rec := ls.agents[req.ID]
 	if rec == nil {
 		rec = &agentRecord{}
 		ls.agents[req.ID] = rec
 	}
+	if !rec.watched {
+		rec.watched = true
+		req.Index = 0
+	}
 	if req.Index > rec.index {
 		rec.index = req.Index
 	}
 	ls.mu.Unlock()
+	if req.Index == 0 {
+		if _, err := n.agentLeaseIndex(ctx, ls); err != nil {
+			return WatchResponse{}, err
+		}
+	}
 	n.fsm.waitAfter(ctx, req.Index, n.ttl()/2)
 	if !n.isLeader() {
 		return WatchResponse{}, errNotLeader

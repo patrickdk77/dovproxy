@@ -263,6 +263,8 @@ func (p *statePeer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(rpcErr{Error: "the store read failed"})
 	case "true":
 		_ = json.NewEncoder(w).Encode(stateResp{ExistingState: true})
+	case "later":
+		_ = json.NewEncoder(w).Encode(stateResp{ExistingState: true, LastTerm: 7, LastIndex: 900})
 	default:
 		_ = json.NewEncoder(w).Encode(stateResp{})
 	}
@@ -353,21 +355,65 @@ func TestPeerStatesRecordsEveryFailure(t *testing.T) {
 	}
 }
 
-// A proxy whose stores gain a Raft term while it waits for a listed peer, as a vote
-// request leaves one, logs that it did not bootstrap.
-func TestStateBeforeBootstrapIsNoBootstrap(t *testing.T) {
-	c := newTestCluster(t, 2)
-	p := newStatePeer(t, c, 1, "500")
-	n := c.start(0, c.clusterConfig(0, c.peerList(2), 2), nil)
-	waitUntil(t, 10*time.Second, "the reason", func() bool { return strings.Contains(c.logs[0].String(), silentP2) })
-	if err := n.store.SetUint64([]byte("CurrentTerm"), 5); err != nil {
-		t.Fatal(err)
+// A proxy whose stores gain a Raft term and no log while it waits for a listed peer,
+// as a vote whose candidate went away leaves, drops the term, keeps the vote, and
+// bootstraps once every peer answers that it has no state. One whose stores gain a log entry logs that it did
+// not bootstrap.
+func TestStateBeforeBootstrap(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		gain       func(*Node) error
+		boot       bool
+	}{
+		{"term", "a raft term with no log appeared before bootstrap; dropped it",
+			func(n *Node) error {
+				if err := n.store.SetUint64(keyLastVoteTerm, 5); err != nil {
+					return err
+				}
+				return n.store.SetUint64(keyCurrentTerm, 5)
+			}, true},
+		{"log", "raft state appeared before bootstrap; waiting to be added",
+			func(n *Node) error { return n.logs.StoreLog(&raft.Log{Index: 1, Term: 1, Type: raft.LogCommand}) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newTestCluster(t, 2)
+			p := newStatePeer(t, c, 1, "500")
+			n := c.start(0, c.clusterConfig(0, c.peerList(2), 2), nil)
+			waitUntil(t, 10*time.Second, "the reason", func() bool { return strings.Contains(c.logs[0].String(), silentP2) })
+			if err := tc.gain(n); err != nil {
+				t.Fatal(err)
+			}
+			p.set("false")
+			waitUntil(t, 10*time.Second, tc.want, func() bool { return strings.Contains(c.logs[0].String(), tc.want) })
+			if tc.boot {
+				if v, err := n.store.GetUint64(keyLastVoteTerm); err != nil || v != 5 {
+					t.Fatalf("the vote's term after the drop: %d %v", v, err)
+				}
+				waitUntil(t, 10*time.Second, "the bootstrap", func() bool { return strings.Contains(c.logs[0].String(), "bootstrapped the cluster") })
+				return
+			}
+			time.Sleep(discoverEvery + 500*time.Millisecond)
+			if l := c.logs[0].String(); strings.Contains(l, "bootstrapped the cluster") {
+				t.Fatalf("p1 log:\n%s", lastLines(l, 30))
+			}
+		})
 	}
+}
+
+// A bootstrap proxy that hears that a peer has Raft state keeps asking, and says so
+// once. Once no peer has any, which a peer with the memory store reaches by a restart,
+// it bootstraps.
+func TestBootstrapAsksAgainAfterAPeerHadState(t *testing.T) {
+	c := newTestCluster(t, 2)
+	p := newStatePeer(t, c, 1, "true")
+	c.start(0, c.clusterConfig(0, c.peerList(2), 1), nil)
+	const has = "a peer already has raft state; waiting to be added"
+	waitUntil(t, 10*time.Second, "the wait", func() bool { return strings.Contains(c.logs[0].String(), has) })
+	time.Sleep(2*discoverEvery + 500*time.Millisecond)
 	p.set("false")
-	waitUntil(t, 10*time.Second, "the failed bootstrap", func() bool {
-		return strings.Contains(c.logs[0].String(), "raft state appeared before bootstrap; waiting to be added")
-	})
-	if l := c.logs[0].String(); strings.Contains(l, "bootstrapped the cluster") {
+	waitUntil(t, 10*time.Second, "the bootstrap", func() bool { return strings.Contains(c.logs[0].String(), "bootstrapped the cluster") })
+	if l := c.logs[0].String(); strings.Count(l, has) != 1 {
 		t.Fatalf("p1 log:\n%s", lastLines(l, 30))
 	}
 }

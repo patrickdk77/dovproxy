@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestClusterBlockDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !c.ClusterSet || c.Cluster.Raft.Listen != ":7000" || c.Cluster.RPC.Listen != ":7001" || c.Cluster.Raft.Voters != 5 ||
-		c.Cluster.Lease.TTL != 10*time.Second || c.Cluster.Raft.DataDir != "/var/lib/dovproxy/raft" || c.Cluster.RPCPort() != "7001" {
+		c.Cluster.Lease.TTL != 10*time.Second || c.Cluster.Raft.Store != RaftStoreMemory || c.Cluster.Raft.DataDir != "" || c.Cluster.RPCPort() != "7001" {
 		t.Fatalf("cluster: %+v", c.Cluster)
 	}
 	if c.Backend.Static[0].Weight() != 2.5 || c.Backend.Static[1].Weight() != 1 {
@@ -102,8 +103,8 @@ func TestClusterConfigErrors(t *testing.T) {
 		{"id not in peers", "cluster:\n  id: p9\n" + three + tls, []string{`cluster.id "p9" is not in cluster.raft.peers`}},
 		{"bad peer", "cluster:\n  id: p1\n  raft:\n    peers:\n      - id: p1\n        address: 192.0.2.21\n      - id: p1\n        address: \":7000\"\n" + tls,
 			[]string{`cluster.raft.peers[0].address "192.0.2.21" is not host:port`, `cluster.raft.peers[1].id "p1" is listed twice`, `cluster.raft.peers[1].address ":7000" is not host:port`}},
-		{"bad values", "cluster:\n  id: p1\n  raft:\n    listen: nowhere\n    data_dir: \"\"\n    voters: 0\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n  rpc:\n    listen: \":0\"\n  lease:\n    ttl: 0s\n",
-			[]string{"cluster.raft.listen", "cluster.raft.data_dir is empty", "cluster.raft.voters must be at least 1", "cluster.rpc.listen", "cluster.lease.ttl must be at least 1s"}},
+		{"bad values", "cluster:\n  id: p1\n  raft:\n    listen: nowhere\n    voters: 0\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n  rpc:\n    listen: \":0\"\n  lease:\n    ttl: 0s\n",
+			[]string{"cluster.raft.listen", "cluster.raft.voters must be at least 1", "cluster.rpc.listen", "cluster.lease.ttl must be at least 1s"}},
 		{"half the tls files", "cluster:\n  id: p1\n  raft:\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n  tls:\n    ca_file: /etc/dovproxy/ca.pem\n",
 			[]string{"cluster.tls needs ca_file, cert_file and key_file together"}},
 		{"unknown key", "cluster:\n  id: p1\n  raft:\n    peer: []\n", []string{"field peer not found"}},
@@ -172,7 +173,72 @@ func TestClusterRestartKeys(t *testing.T) {
 		t.Fatalf("live settings need a restart: %v", k)
 	}
 	b.ID, b.RPC.Listen, b.TLS.CAFile = "p2", ":9001", "/etc/dovproxy/ca.pem"
-	if k := ClusterRestartKeys(&a, &b); !slices.Equal(k, []string{"cluster.id", "cluster.rpc.listen", "cluster.tls"}) {
+	b.Raft.Store, b.Raft.Valkey.Addresses = RaftStoreValkey, []string{"valkey.example:6379"}
+	if k := ClusterRestartKeys(&a, &b); !slices.Equal(k, []string{"cluster.id", "cluster.raft.store", "cluster.raft.valkey", "cluster.rpc.listen", "cluster.tls"}) {
 		t.Fatalf("restart keys %v", k)
+	}
+}
+
+const oneRaftPeer = "cluster:\n  id: p1\n  raft:\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n"
+
+// cluster.raft.store defaults to memory; dir keeps data_dir, which defaults to
+// /var/lib/dovproxy/raft; valkey takes its block with defaults for the rest.
+func TestClusterRaftStore(t *testing.T) {
+	load := func(raft string) *Config {
+		t.Helper()
+		c, err := Parse([]byte(clusterBase + strings.Replace(oneRaftPeer, "  raft:\n", "  raft:\n"+raft, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if r := load("    store: dir\n").Cluster.Raft; r.Store != RaftStoreDir || r.DataDir != "/var/lib/dovproxy/raft" {
+		t.Fatalf("dir without data_dir: %+v", r)
+	}
+	if r := load("    store: dir\n    data_dir: /srv/raft\n").Cluster.Raft; r.DataDir != "/srv/raft" {
+		t.Fatalf("dir with data_dir: %+v", r)
+	}
+	v := load("    store: valkey\n    valkey:\n      addresses: [\"valkey.example:6379\"]\n").Cluster.Raft
+	if v.Store != RaftStoreValkey || v.DataDir != "" || v.Valkey.Prefix != "dovproxy:raft:" || v.Valkey.Database != 0 ||
+		v.Valkey.Timeout != (RaftValkeyTimeout{Connect: 5 * time.Second, Command: 5 * time.Second}) ||
+		v.Valkey.Wait != (RaftValkeyWait{Timeout: time.Second}) {
+		t.Fatalf("valkey: %+v", v)
+	}
+	full := load("    store: valkey\n    valkey:\n      addresses: [\"192.0.2.31:6379\", \"192.0.2.32:6379\"]\n      user: dovproxy\n" +
+		"      password_file: /etc/dovproxy/valkey-password\n      database: 2\n      prefix: \"mail:\"\n" +
+		"      tls:\n        ca_file: /etc/dovproxy/valkey-ca.pem\n        cert_file: /etc/dovproxy/valkey.pem\n        key_file: /etc/dovproxy/valkey.key\n" +
+		"      timeout:\n        connect: 2s\n        command: 3s\n      wait:\n        replicas: 1\n        timeout: 250ms\n").Cluster.Raft.Valkey
+	want := "{Addresses:[192.0.2.31:6379 192.0.2.32:6379] User:dovproxy PasswordFile:/etc/dovproxy/valkey-password Database:2 Prefix:mail: " +
+		"TLS:{CAFile:/etc/dovproxy/valkey-ca.pem CertFile:/etc/dovproxy/valkey.pem KeyFile:/etc/dovproxy/valkey.key} Timeout:{Connect:2s Command:3s} Wait:{Replicas:1 Timeout:250ms}}"
+	if fmt.Sprintf("%+v", full) != want {
+		t.Fatalf("valkey block:\n%+v\nwant\n%+v", full, want)
+	}
+}
+
+func TestClusterRaftStoreErrors(t *testing.T) {
+	vk := "    store: valkey\n    valkey:\n      addresses: [\"valkey.example:6379\"]\n"
+	cases := []struct{ name, raft, want string }{
+		{"unknown store", "    store: disk\n", `cluster.raft.store "disk" is not memory, dir or valkey`},
+		{"data_dir with memory", "    data_dir: /var/lib/dovproxy/raft\n", "cluster.raft.data_dir is set but cluster.raft.store is memory; set store: dir"},
+		{"data_dir with valkey", vk + "    data_dir: /srv/raft\n", "cluster.raft.data_dir is set but cluster.raft.store is valkey"},
+		{"valkey block with dir", "    store: dir\n    valkey:\n      addresses: [\"valkey.example:6379\"]\n", "cluster.raft.valkey.addresses is set but cluster.raft.store is dir"},
+		{"no addresses", "    store: valkey\n", "cluster.raft.valkey.addresses is empty"},
+		{"bad address", "    store: valkey\n    valkey:\n      addresses: [\"valkey.example\"]\n", `cluster.raft.valkey.addresses[0] "valkey.example" is not host:port`},
+		{"negative database", vk + "      database: -1\n", "cluster.raft.valkey.database must be at least 0"},
+		{"brace in prefix", vk + "      prefix: \"a{b}:\"\n", `cluster.raft.valkey.prefix "a{b}:" must not hold { or }`},
+		{"cert without key", vk + "      tls:\n        ca_file: /etc/ca.pem\n        cert_file: /etc/c.pem\n", "cluster.raft.valkey.tls needs cert_file and key_file together"},
+		{"cert without ca", vk + "      tls:\n        cert_file: /etc/c.pem\n        key_file: /etc/c.key\n", "cluster.raft.valkey.tls.cert_file needs ca_file"},
+		{"zero connect timeout", vk + "      timeout:\n        connect: 0s\n", "cluster.raft.valkey.timeout.connect must be greater than zero"},
+		{"zero command timeout", vk + "      timeout:\n        command: 0s\n", "cluster.raft.valkey.timeout.command must be greater than zero"},
+		{"negative replicas", vk + "      wait:\n        replicas: -1\n", "cluster.raft.valkey.wait.replicas must be at least 0"},
+		{"wait without timeout", vk + "      wait:\n        replicas: 1\n        timeout: 0s\n", "cluster.raft.valkey.wait.timeout must be at least 1ms"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Parse([]byte(clusterBase + strings.Replace(oneRaftPeer, "  raft:\n", "  raft:\n"+c.raft, 1)))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("error %v, want %q", err, c.want)
+			}
+		})
 	}
 }

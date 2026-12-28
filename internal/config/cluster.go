@@ -28,13 +28,56 @@ type Cluster struct {
 	Lease ClusterLease `yaml:"lease"`
 }
 
+// The values of cluster.raft.store.
+const (
+	RaftStoreMemory = "memory"
+	RaftStoreDir    = "dir"
+	RaftStoreValkey = "valkey"
+)
+
+const defaultRaftDataDir = "/var/lib/dovproxy/raft"
+
 type ClusterRaft struct {
-	Listen    string        `yaml:"listen"`
+	Listen string `yaml:"listen"`
+	Store  string `yaml:"store"`
+	// DataDir is where store dir keeps the Raft data; empty for the other stores.
 	DataDir   string        `yaml:"data_dir"`
+	Valkey    RaftValkey    `yaml:"valkey"`
 	Peers     []ClusterPeer `yaml:"peers"`
 	DNS       string        `yaml:"dns"`
 	Voters    int           `yaml:"voters"`
 	Bootstrap []string      `yaml:"bootstrap"`
+}
+
+// RaftValkey is where store valkey keeps this proxy's Raft log, stable store and
+// snapshot: keys that start with Prefix, then the proxy's ID as a hash tag.
+type RaftValkey struct {
+	Addresses    []string          `yaml:"addresses"`
+	User         string            `yaml:"user"`
+	PasswordFile string            `yaml:"password_file"`
+	Database     int               `yaml:"database"`
+	Prefix       string            `yaml:"prefix"`
+	TLS          RaftValkeyTLS     `yaml:"tls"`
+	Timeout      RaftValkeyTimeout `yaml:"timeout"`
+	Wait         RaftValkeyWait    `yaml:"wait"`
+}
+
+type RaftValkeyTLS struct {
+	CAFile   string `yaml:"ca_file"`
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+}
+
+type RaftValkeyTimeout struct {
+	Connect time.Duration `yaml:"connect"`
+	Command time.Duration `yaml:"command"`
+}
+
+// RaftValkeyWait makes each write wait until Replicas replicas have it, for up to
+// Timeout; 0 replicas waits for none.
+type RaftValkeyWait struct {
+	Replicas int           `yaml:"replicas"`
+	Timeout  time.Duration `yaml:"timeout"`
 }
 
 type ClusterPeer struct {
@@ -72,7 +115,8 @@ type ClusterLease struct {
 
 func clusterDefaults() Cluster {
 	return Cluster{
-		Raft:  ClusterRaft{Listen: ":7000", DataDir: "/var/lib/dovproxy/raft", Voters: 5},
+		Raft: ClusterRaft{Listen: ":7000", Store: RaftStoreMemory, Voters: 5, Valkey: RaftValkey{Prefix: "dovproxy:raft:",
+			Timeout: RaftValkeyTimeout{Connect: 5 * time.Second, Command: 5 * time.Second}, Wait: RaftValkeyWait{Timeout: time.Second}}},
 		RPC:   ClusterRPC{Listen: ":7001"},
 		Lease: ClusterLease{TTL: 10 * time.Second},
 	}
@@ -148,9 +192,7 @@ func (c *Config) validateCluster(add func(string, ...any)) {
 	if cl.ID == "" {
 		add("cluster.id is empty and the host name gives none")
 	}
-	if cl.Raft.DataDir == "" {
-		add("cluster.raft.data_dir is empty")
-	}
+	cl.validateRaftStore(add)
 	if !validHostPort(cl.Raft.Listen, false) {
 		add("cluster.raft.listen %q is not host:port", cl.Raft.Listen)
 	}
@@ -220,6 +262,62 @@ func (c *Config) validateCluster(add func(string, ...any)) {
 	}
 }
 
+func (cl *Cluster) validateRaftStore(add func(string, ...any)) {
+	r := &cl.Raft
+	switch r.Store {
+	case RaftStoreMemory, RaftStoreValkey:
+		if r.DataDir != "" {
+			add("cluster.raft.data_dir is set but cluster.raft.store is %s; set store: dir to keep the Raft data there", r.Store)
+		}
+	case RaftStoreDir:
+		if r.DataDir == "" {
+			r.DataDir = defaultRaftDataDir
+		}
+	default:
+		add("cluster.raft.store %q is not memory, dir or valkey", r.Store)
+		return
+	}
+	v := &r.Valkey
+	if r.Store != RaftStoreValkey {
+		if len(v.Addresses) > 0 {
+			add("cluster.raft.valkey.addresses is set but cluster.raft.store is %s", r.Store)
+		}
+		return
+	}
+	if len(v.Addresses) == 0 {
+		add("cluster.raft.valkey.addresses is empty")
+	}
+	for i, a := range v.Addresses {
+		if !validHostPort(a, true) {
+			add("cluster.raft.valkey.addresses[%d] %q is not host:port", i, a)
+		}
+	}
+	if v.Database < 0 {
+		add("cluster.raft.valkey.database must be at least 0")
+	}
+	if strings.ContainsAny(v.Prefix, "{}") {
+		add("cluster.raft.valkey.prefix %q must not hold { or }; dovproxy adds the proxy's ID as the hash tag", v.Prefix)
+	}
+	if (v.TLS.CertFile == "") != (v.TLS.KeyFile == "") {
+		add("cluster.raft.valkey.tls needs cert_file and key_file together")
+	}
+	if v.TLS.CertFile != "" && v.TLS.CAFile == "" {
+		add("cluster.raft.valkey.tls.cert_file needs ca_file")
+	}
+	if v.Timeout.Connect <= 0 {
+		add("cluster.raft.valkey.timeout.connect must be greater than zero")
+	}
+	if v.Timeout.Command <= 0 {
+		add("cluster.raft.valkey.timeout.command must be greater than zero")
+	}
+	if v.Wait.Replicas < 0 {
+		add("cluster.raft.valkey.wait.replicas must be at least 0")
+	}
+	if v.Wait.Replicas > 0 && v.Wait.Timeout < time.Millisecond {
+		add("cluster.raft.valkey.wait.timeout must be at least 1ms")
+	}
+}
+
 // ClusterRestartKeys names the cluster settings that differ between a and b and take
 // effect only on restart.
 func ClusterRestartKeys(a, b *Cluster) []string {
@@ -228,7 +326,8 @@ func ClusterRestartKeys(a, b *Cluster) []string {
 		k    string
 		x, y string
 	}{{"cluster.id", a.ID, b.ID}, {"cluster.raft.listen", a.Raft.Listen, b.Raft.Listen},
-		{"cluster.raft.data_dir", a.Raft.DataDir, b.Raft.DataDir}, {"cluster.raft.dns", a.Raft.DNS, b.Raft.DNS},
+		{"cluster.raft.store", a.Raft.Store, b.Raft.Store}, {"cluster.raft.data_dir", a.Raft.DataDir, b.Raft.DataDir},
+		{"cluster.raft.valkey", fmt.Sprintf("%+v", a.Raft.Valkey), fmt.Sprintf("%+v", b.Raft.Valkey)}, {"cluster.raft.dns", a.Raft.DNS, b.Raft.DNS},
 		{"cluster.rpc.listen", a.RPC.Listen, b.RPC.Listen}, {"cluster.tls", fmt.Sprint(a.TLS.CAFile != ""), fmt.Sprint(b.TLS.CAFile != "")}} {
 		if kv.x != kv.y {
 			out = append(out, kv.k)

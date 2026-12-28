@@ -425,3 +425,20 @@ func TestRaisedTTLIsCommittedBeforeItIsGranted(t *testing.T) {
 		return true
 	})
 }
+
+// A write whose log write fails on the leader may be in the leader's store all the
+// same, and may still commit, so its answer is lost rather than a failure.
+func TestALeaderLogWriteFailureIsALostAnswer(t *testing.T) {
+	c := newTestCluster(t, 3)
+	gate := &gatedLogs{}
+	c.startUnderP1([]time.Duration{2 * time.Second, 2 * time.Second, 2 * time.Second}, func(i int, o *Options) {
+		if i == 0 {
+			gate.gate(o)
+		}
+	})
+	c.waitLeases(0, 1, 2)
+	gate.fail.Store(true)
+	if _, err := c.nodes[0].Assign(t.Context(), "pat@example.com", "b2"); err == nil || !strings.Contains(err.Error(), lostAnswer) {
+		t.Fatalf("an assign whose log write failed on the leader: %v, want the lost answer", err)
+	}
+}

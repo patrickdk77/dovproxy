@@ -32,6 +32,8 @@ docker build --build-arg BUILD_VERSION=<version> -t dovproxy:<version> .
 
 `make test` runs go vet and the unit tests with the race detector in the same container. `CGO_CPUS` picks the CPUs the container may use.
 
+The Valkey store's tests need a real Valkey. `DOVPROXY_TEST_VALKEY` names a standalone one with exactly one replica. One test detaches that replica with `REPLICAOF NO ONE`, then points it back at the `DOVPROXY_TEST_VALKEY` address, which the replica must reach. The test reaches the replica at the address the primary's `ROLE` reply lists, and skips if nothing answers there. `DOVPROXY_TEST_VALKEY_CLUSTER` names a one-node cluster that holds every slot and has no replica. `DOVPROXY_TEST_VALKEY_TLS` names one that takes only TLS and requires a client certificate, and `DOVPROXY_TEST_VALKEY_TLS_DIR` a directory inside the repository with its `ca.crt`, a `client.crt` and `client.key` from that CA, and an unrelated CA as `other.crt`. `DOVPROXY_TEST_VALKEY_MOVE` names a Valkey cluster of two primaries as `<first>,<second>`. The first holds every slot and has one replica. The second holds no slot and has no replica. Start both with `cluster-allow-replica-migration no`, so the second stays a primary when the test hands its slot back. A test whose variable is unset skips. `make test` passes none of them, so run them with `sh scripts/cgo.sh env DOVPROXY_TEST_VALKEY=<host:port> ... go test -run Valkey ./internal/cluster/`.
+
 ## Run
 
 ```
@@ -90,7 +92,6 @@ A cluster replaces the routing file. Each proxy lists the same peers, and its ow
 ```yaml
 cluster:
   raft:
-    data_dir: /var/lib/dovproxy/raft
     bootstrap: [proxy1, proxy2, proxy3]
     peers:
       - id: proxy1
@@ -108,9 +109,9 @@ admin:
   token_file: /etc/dovproxy/admin-token
 ```
 
-A proxy with an empty `data_dir` bootstraps a cluster only when `bootstrap` names it. It first asks every peer it knows whether it has Raft state, and bootstraps only once every one of them has answered that it has none. A peer that doesn't answer keeps it waiting, whether `bootstrap` names that peer or not, and the proxy asks again every 2 seconds. Every other proxy waits until the leader adds it, so a proxy added to the lists later joins the running cluster. Give every proxy the same `bootstrap` when the cluster first starts. Two proxies with different lists that start together can each bootstrap a cluster of their own.
+A proxy that starts with no Raft state bootstraps a cluster only when `bootstrap` names it. It first asks every peer it knows whether it has Raft state, and bootstraps only once every one of them has answered that it has none. A peer that doesn't answer keeps it waiting, whether `bootstrap` names that peer or not, and the proxy asks again every 2 seconds. Every other proxy waits until the leader adds it, so a proxy added to the lists later joins the running cluster. Give every proxy the same `bootstrap` when the cluster first starts. Two proxies with different lists that start together can each bootstrap a cluster of their own.
 
-`bootstrap` names at most `voters` proxies. To lower `voters` below the length of the list, drop IDs from `bootstrap` in the same change. Once the cluster runs, that is safe. The list matters only to a proxy that starts with an empty `data_dir`, and that proxy still waits for an answer from every peer it knows.
+`bootstrap` names at most `voters` proxies. To lower `voters` below the length of the list, drop IDs from `bootstrap` in the same change. Once the cluster runs, that is safe. The list matters only to a proxy that starts with no Raft state, and that proxy still waits for an answer from every peer it knows.
 
 The proxies talk to each other over mutual TLS. Each one needs a certificate that chains to `ca_file`, and one certificate can serve them all. Any certificate that CA signs is a full peer and can change assignments, import users and remove peers without the admin token, so use a CA that signs nothing else. The proxies reload when the three files change.
 
@@ -121,6 +122,88 @@ The first time a user logs in, the leader picks a backend by weighted rendezvous
 Each backend needs a master passdb that accepts the proxy's master user from the proxies' addresses. The proxies' addresses also go in the backend's `login_trusted_networks`, so the backend logs the client's address instead of the proxy's.
 
 On SIGTERM a proxy that leads the cluster first hands the Raft leadership to another proxy, for up to 5 seconds. Then dovproxy fails readiness and waits `drain.delay`. Then it stops accepting, gives the open sessions `drain.grace` to finish, and ends the rest the way Dovecot does at shutdown. It waits up to 5 seconds for them to close. An LMTP session that has the whole message and is still waiting for the backends' replies gets longer. A backend may have saved the message already, and Postfix would deliver it again if dovproxy cut the session. So dovproxy waits for those replies and sends its 421 after them, for up to 125 seconds after the end of the message, the reply timeout of Dovecot's LMTP proxy. The pod's `terminationGracePeriodSeconds` has to cover the 5-second hand-off, `drain.delay`, `drain.grace` and those 125 seconds, 170 seconds with the defaults.
+
+## The Raft store
+
+Each proxy keeps its own Raft log, the term and vote Raft must not forget, and snapshots of the table. `cluster.raft.store` picks where. Whatever the store, only Raft decides what the proxies agree on.
+
+- `memory`, the default, keeps them in the proxy's memory. Nothing goes to disk.
+- `dir` keeps them in `data_dir`, `/var/lib/dovproxy/raft` unless set, in a BoltDB file and snapshot files. Mount what you like there: a local or block volume, an emptyDir or a host path. Never NFS. An NFS outage would stall Raft.
+- `valkey` keeps them in Valkey, in keys of the proxy's own. Valkey never holds the shared table, since on a Valkey cluster two proxies could read it from different nodes and get different answers. Each proxy reads back only its own keys.
+
+`data_dir` with any store but `dir` fails the config load.
+
+A 0.2.0 config without `data_dir` kept its Raft state in `/var/lib/dovproxy/raft`. This version keeps it in memory. Add `store: dir` to keep the table across the upgrade.
+
+Raft state carries no mark of the cluster that wrote it. A proxy that finds state from an earlier run can win an election and replace the table with the old one, or route from the old one. So before a proxy starts with `dir` or `valkey` after it ran with another store, delete the old `data_dir`, claims or keys.
+
+A proxy that starts with no Raft state asks the other proxies whether they have any. If one has, it waits and asks again every 2 seconds, so it still bootstraps if that state goes away. The leader still lists it as a member and sends it the log or a snapshot, so it rejoins under its own ID with the whole table. A proxy with `memory` comes back this way from every restart. A store that holds a term or a vote but no log entries and no snapshot counts as empty. The proxy sets the term and the vote back to 0 at start.
+
+An empty proxy has forgotten the votes it cast and the entries it acknowledged. If it voted freely, it could help elect a leader whose log lacks changes it had acknowledged, or vote twice in one term, and the proxies' tables would disagree. So it refuses every vote request until a leader has brought it up to date. Its first valid lease after the start proves that, since the lease waits until the proxy has applied the leader's commit index, and from then on it votes as usual. Before that, it lets a vote request through only in one case. Two election timeouts have passed since Raft started, and a round of the question above got a reply with the last log entry from every proxy in `peers` or the DNS answer, the candidate among them. The last such round decides. If no proxy in it reported a later entry than the candidate's, the vote request goes through. Until then the proxy doesn't stand for election either, unless the last such round shows no proxy with a later entry than its own, or the leader hands leadership to it. Raft hands leadership over only once the proxy's log matches the leader's. A fresh cluster forms this way, since the proxies that bootstrapped hold the latest entry. With `cluster.raft.dns`, a voter whose pod is gone or pending isn't in the DNS answer. A round can then complete without it, even if that voter holds entries no other proxy has.
+
+What each store keeps with five voters:
+
+| Event | `memory` | `dir` on an emptyDir | `dir` on a PVC or host path | `valkey` |
+|---|---|---|---|---|
+| The container restarts | rejoins empty, copies the table | keeps its state | keeps its state | keeps its state, if Valkey lost no write |
+| The pod is deleted on its own | rejoins empty, copies the table | rejoins empty, copies the table | keeps its state | keeps its state, if Valkey lost no write |
+| Three or four voters go at once | no leader until all five answer, recent changes can be lost | no leader until all five answer, recent changes can be lost | keeps its state | keeps its state, if Valkey lost no write |
+| All five go at once | the table starts over | the table starts over | keeps its state | keeps its state, if Valkey lost no write |
+
+On Kubernetes with `cluster.raft.dns`, "until all five answer" means until every pod that DNS lists answers.
+
+Up to two of five can come back empty at the same time without a loss. The three that kept their state elect a leader among themselves, and it holds every committed change.
+
+When three or four go at once, no leader comes up until every proxy answers again, since the empty ones refuse their votes until then. Then the proxy with the latest log wins with their votes, and the cluster carries on from its log. An entry that only the lost proxies held is gone. That can be the last changes before they went. Without a leader no lease is renewed. If that takes longer than `lease.ttl`, the backends' fence leases lapse first.
+
+A proxy that stays down counts too. With three proxies on `memory`, one down and another restarted leaves no leader until the first is back. If it isn't coming back, take it out of `peers` and reload the others, or delete its pod so it leaves DNS.
+
+When all five go at once, every proxy comes back empty, a proxy that `bootstrap` names starts a new cluster, and the table starts over. Assignments, moves, dead marks and job progress are gone. So are backends added with `dovproxyctl backend add`, weights set with `backend weight`, and draining or maintenance states. List the backends that must survive in `backend.static`, or use a store that keeps the table. Each user gets a backend by hash at the next login, which may not be the one they had. A graceful delete of all five, the way Kubernetes deletes pods, can go either way. The pods drain for different times. If one that still has the table wins an election before it exits, the others copy the table from it. If it exits first, the table starts over.
+
+With more proxies than `voters`, no proxy can lead when fewer than a majority of the voters kept their state and a proxy beyond `voters` holds a later entry than each of them. This includes all the voters coming back empty while a proxy beyond `voters` keeps its state. The empty voters wait for a candidate as recent as that proxy, and a proxy that isn't a voter never stands for election. Restart the proxies beyond `voters` with their state deleted. If a voter kept its state, the cluster carries on from it. If none did, the cluster starts a new table.
+
+With `valkey`, every proxy that shares one Valkey shares its failures, so a Valkey failure hits all of them at once.
+
+- While Valkey doesn't answer or refuses writes, a proxy that has to save its term or vote, store its first log entry, truncate its log, or read waits and tries again every half second. It keeps its open sessions. Its lease lapses, so it refuses new logins, and it carries on once Valkey answers. A leader whose log write fails steps down at once.
+- Every write runs as one Lua script. When a store opens, it writes a new owner token. From then on the script refuses the writes of an older process with the same ID, and that older process stops at its next term change. If Valkey loses the new token, the store takes its keys back from the process it replaced at its next write. If Valkey loses two takeovers of the same proxy in a row, or loses one while the answer to the next one is lost, the newest process can't write. Once Raft runs, its next term change stops the process, and the restart takes the keys over. Before Raft runs, the process keeps failing to start. A restart ends either case. Each write also carries a counter, and the script refuses one that isn't above the last, so a write that arrives late can't undo a newer one. A snapshot older than the stored one is refused too.
+- Valkey answers a write before its replicas have it and before it is on disk. A failover to a replica loses the writes it hadn't passed on. So does a restart of a Valkey that persists nothing, saves snapshots, or uses the default `appendfsync everysec`. Run it with `appendonly yes` and `appendfsync always`, and with `maxmemory-policy noeviction`, since an evicted key takes a whole log or the vote with it.
+- A proxy whose writes Valkey lost repairs what it can. At start, a log that misses an entry above its snapshot, or entries or a snapshot without a term, make it delete its own keys and start empty, with its votes held as above. While it runs it checks every 10 seconds. It takes a snapshot over missing log entries, and writes again the term and vote it last saved if Valkey no longer holds them. Raft still loses those entries, as it would on a failed disk, and on every proxy at once when they share the Valkey that lost them. Until the check writes a lost vote again, the proxy can vote a second time in that term.
+
+```yaml
+cluster:
+  raft:
+    store: valkey
+    valkey:
+      addresses: ["valkey.example.net:6379"]
+      user: dovproxy
+      password_file: /etc/dovproxy/valkey-password
+      database: 0
+      prefix: "dovproxy:raft:"
+      tls:
+        ca_file: /etc/dovproxy/valkey-ca.pem
+        cert_file: /etc/dovproxy/valkey.pem
+        key_file: /etc/dovproxy/valkey.key
+      timeout:
+        connect: 5s
+        command: 5s
+      wait:
+        replicas: 1
+        timeout: 1s
+```
+
+- `addresses` takes one address for a standalone Valkey. For a Valkey cluster, list any of its nodes.
+- `user` and `password_file` log in. dovproxy reads the file again for each new connection.
+- `database` picks the database. A Valkey cluster has only 0.
+- `prefix`, `dovproxy:raft:` unless set, starts every key. A proxy's keys are `<prefix>{<id>}:log`, a sorted set, and the hashes `<prefix>{<id>}:stable`, `<prefix>{<id>}:snapshot` and `<prefix>{<id>}:fence`, which holds the owner token and the write counter. The ID in braces is a hash tag, so a Valkey cluster keeps all four in one slot and each write goes to one node. The prefix can't hold braces. Two dovproxy clusters that share a Valkey need different prefixes or databases.
+- `tls` turns on with `ca_file`. `cert_file` and `key_file` add a client certificate. dovproxy reads the three files again for each new connection. It checks the server's certificate against the host in the address it dials. On a Valkey cluster it dials the addresses the nodes announce, so their certificates must name those addresses, IPs included when the nodes announce IPs.
+- `timeout.connect` limits each connect and `timeout.command` each command, 5s each unless set.
+- `wait.replicas` makes each write wait until that many replicas hold it, for up to `wait.timeout`, 1s unless set, and fails the write if fewer do. Raft then counts a write only once a replica holds it, and a failover to a replica that has it loses nothing Raft counted. A failover can still promote a replica that lacks the write. While fewer replicas answer, Raft can't commit, a proxy that has to save its term waits, and the proxies' leases lapse. The default, 0, waits for none.
+
+The Valkey user needs these commands on the keys under `prefix`: EVALSHA and EVAL, HGET, HMGET, HSET, HEXISTS, EXISTS, DEL, ZADD, ZRANGE, ZCOUNT and ZREMRANGEBYSCORE. Valkey checks the commands a script runs against the user too. Add WAIT when `wait.replicas` is set, and CLUSTER SHARDS and CLUSTER SLOTS on a Valkey cluster. The client also sends HELLO, AUTH, PING, SELECT and CLIENT SETINFO, which the `@connection` category covers:
+
+```
+ACL SETUSER dovproxy on >password ~dovproxy:raft:* +@connection +evalsha +eval +hget +hmget +hset +hexists +exists +del +zadd +zrange +zcount +zremrangebyscore +wait +cluster|shards +cluster|slots
+```
 
 ## Backends, moves and failover
 
@@ -182,7 +265,7 @@ Run doveadm commands for users through dovproxy, never as a local cron job with 
 
 `deploy/systemd/` has a unit for each part. Install the binary as `/usr/local/bin/dovproxy` and the config as `/etc/dovproxy/dovproxy.yaml`, then `systemctl enable --now` the units a host needs.
 
-- `dovproxy.service` runs the proxy as the user `dovproxy` (`useradd --system --home-dir /var/lib/dovproxy --shell /usr/sbin/nologin dovproxy`), with `CAP_NET_BIND_SERVICE` for the mail ports and `/var/lib/dovproxy` for the Raft data. That user has to read dovecot.conf, every file it names, certificate keys included, and the master password file. A stop drains, and the unit gives it 170 seconds. `failover.command` runs inside this unit's limits: as `dovproxy`, with `NoNewPrivileges`, `ProtectHome` and no capability but `CAP_NET_BIND_SERVICE`. A fence script can't use sudo or a setuid tool, or read a key under `/root` or `/home`. Such a script fails every time, and the backend waits for `confirm-dead`.
+- `dovproxy.service` runs the proxy as the user `dovproxy` (`useradd --system --home-dir /var/lib/dovproxy --shell /usr/sbin/nologin dovproxy`), with `CAP_NET_BIND_SERVICE` for the mail ports and `/var/lib/dovproxy` for the Raft data of `store: dir`. With the default `memory` store, a power cut that takes every proxy host at once takes the table too. That user has to read dovecot.conf, every file it names, certificate keys included, and the master password file. A stop drains, and the unit gives it 170 seconds. `failover.command` runs inside this unit's limits: as `dovproxy`, with `NoNewPrivileges`, `ProtectHome` and no capability but `CAP_NET_BIND_SERVICE`. A fence script can't use sudo or a setuid tool, or read a key under `/root` or `/home`. Such a script fails every time, and the backend waits for `confirm-dead`.
 - `dovecot-auth.service` runs Dovecot with only the auth service on each proxy host. It conflicts with `dovecot.service`, so disable or mask `dovecot.service` on a proxy host, which the distribution's package may have enabled. With both enabled, systemd drops one of them at boot, and if it keeps `dovecot.service`, a full Dovecot holds the mail ports dovproxy needs.
 - `dovproxy-fence.service` runs the fence agent on each backend host, as root with only `CAP_KILL` and `CAP_DAC_OVERRIDE`. It starts before `dovecot.service` and stops after it.
 - `dovproxy-replicate.service` runs the replicator as root on each storage server whose pool has a mirror.

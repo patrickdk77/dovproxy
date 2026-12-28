@@ -101,7 +101,7 @@ func clusterServerAdmin(t *testing.T, authPath, userdbPath, extra string, log *s
 	mustWriteFile(t, conf, []byte("# lab\n"), 0o600)
 	mustWriteFile(t, master, []byte("secret\n"), 0o600)
 	doc := fmt.Sprintf("dovecot:\n  config: %s\n  doveconf: %s\n  auth:\n    client_socket: %s\n    userdb_socket: %[4]s\n    master_socket: %[4]s\nbackend:\n  static:\n    - id: b1\n      address: 127.0.0.1\n    - id: b2\n      address: 127.0.0.2\n  master:\n    user: dovproxy\n    password_file: %s\n"+
-		"cluster:\n  id: p1\n  raft:\n    data_dir: %s\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n  lease:\n    ttl: 2s\n%s",
+		"cluster:\n  id: p1\n  raft:\n    data_dir: %s\n    store: dir\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n  lease:\n    ttl: 2s\n%s",
 		conf, os.Args[0], authPath, userdbPath, master, filepath.Join(dir, "raft"), extra)
 	for _, e := range edits {
 		doc = e(doc)
@@ -269,7 +269,7 @@ func TestReloadCannotAddTheClusterBlock(t *testing.T) {
 	e := newTestServer(t)
 	data, _ := os.ReadFile(e.s.ConfigPath)
 	doc := strings.Replace(string(data), "routing:\n  file: "+e.routes+"\n",
-		"cluster:\n  id: p1\n  raft:\n    data_dir: "+t.TempDir()+"\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n", 1)
+		"cluster:\n  id: p1\n  raft:\n    data_dir: "+t.TempDir()+"\n    store: dir\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n", 1)
 	mustWriteFile(t, e.s.ConfigPath, []byte(doc), 0o600)
 	if err := e.s.Reload("test"); err == nil || !strings.Contains(err.Error(), "takes a restart") {
 		t.Fatalf("reload that adds a cluster block: %v", err)

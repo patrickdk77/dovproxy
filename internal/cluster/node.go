@@ -11,8 +11,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -24,9 +22,7 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
-	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.etcd.io/bbolt"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -112,9 +108,12 @@ type Node struct {
 	fsm *FSM
 	tls *tlsState
 
-	store   *raftboltdb.BoltStore
+	store   raft.StableStore
 	logs    raft.LogStore
 	snaps   raft.SnapshotStore
+	closeSt func() error
+	vk      *valkeyStore
+	askOne  chan struct{}
 	raftLn  net.Listener
 	rpcLn   net.Listener
 	rpcWrap *writeBoundListener
@@ -160,7 +159,7 @@ type leaseRecord struct {
 	until time.Time
 }
 
-// New opens the Raft stores under cluster.raft.data_dir and binds the Raft and RPC
+// New opens the Raft stores cluster.raft.store names and binds the Raft and RPC
 // listeners. Start starts Raft.
 func New(o Options) (*Node, error) {
 	if o.Resolver == nil {
@@ -169,7 +168,8 @@ func New(o Options) (*Node, error) {
 	if o.Reachable == nil {
 		o.Reachable = func(string) bool { return true }
 	}
-	n := &Node{o: o, log: o.Log.With("component", "cluster"), fsm: NewFSM(), kick: make(chan struct{}, 1), leases: map[string]leaseRecord{}}
+	n := &Node{o: o, log: o.Log.With("component", "cluster"), fsm: NewFSM(), kick: make(chan struct{}, 1), leases: map[string]leaseRecord{},
+		askOne: make(chan struct{}, 1)}
 	n.hlog = raftLogger(o.Log)
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	cl := o.Config
@@ -184,22 +184,15 @@ func New(o Options) (*Node, error) {
 	w := stateStarting
 	n.waiting.Store(&w)
 
-	dir := cl.Raft.DataDir
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("cluster.raft.data_dir: %w", err)
-	}
-	store, err := raftboltdb.New(raftboltdb.Options{Path: filepath.Join(dir, "raft.db"), BoltOptions: &bbolt.Options{Timeout: time.Second}})
+	st, err := openStores(cl, n.hlog, n.log, n.ctx.Done())
 	if err != nil {
-		return nil, fmt.Errorf("cluster.raft.data_dir: %s: %w", filepath.Join(dir, "raft.db"), err)
+		return nil, err
 	}
-	n.store, n.logs = store, store
+	n.store, n.logs, n.snaps, n.closeSt, n.vk = st.stable, st.logs, st.snaps, st.close, st.valkey
 	if o.logs != nil {
-		n.logs = o.logs(store)
+		n.logs = o.logs(st.logs)
 	}
-	if n.snaps, err = raft.NewFileSnapshotStoreWithLogger(dir, 2, n.hlog.Named("snapshot")); err != nil {
-		_ = store.Close()
-		return nil, fmt.Errorf("cluster.raft.data_dir: %w", err)
-	}
+	n.logs = markLogWrites{n.logs}
 	if o.TLS != nil {
 		n.tls = &tlsState{}
 		n.tls.cur.Store(o.TLS)
@@ -207,14 +200,14 @@ func New(o Options) (*Node, error) {
 		var lc net.ListenConfig
 		if n.raftLn == nil {
 			if n.raftLn, err = lc.Listen(n.ctx, "tcp", cl.Raft.Listen); err != nil {
-				_ = store.Close()
+				_ = st.close()
 				return nil, fmt.Errorf("cluster.raft.listen: %w", err)
 			}
 		}
 		if n.rpcLn == nil {
 			if n.rpcLn, err = lc.Listen(n.ctx, "tcp", cl.RPC.Listen); err != nil {
 				_ = n.raftLn.Close()
-				_ = store.Close()
+				_ = st.close()
 				return nil, fmt.Errorf("cluster.rpc.listen: %w", err)
 			}
 		}
@@ -333,7 +326,8 @@ func (n *Node) Reload(cl config.Cluster, st Settings, t *TLS) {
 	if cl.Raft.DNS != old.Raft.DNS || n.tls == nil {
 		cl.Raft.Peers = old.Raft.Peers
 	}
-	cl.ID, cl.Raft.Listen, cl.Raft.DataDir, cl.Raft.DNS, cl.RPC.Listen = old.ID, old.Raft.Listen, old.Raft.DataDir, old.Raft.DNS, old.RPC.Listen
+	cl.ID, cl.Raft.Listen, cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey = old.ID, old.Raft.Listen, old.Raft.Store, old.Raft.DataDir, old.Raft.Valkey
+	cl.Raft.DNS, cl.RPC.Listen = old.Raft.DNS, old.RPC.Listen
 	n.cfg.Store(&cl)
 	n.set.Store(settingsOf(backends, st.DNS, st.Probe, st.Moves, st.Failover))
 	if n.tls != nil && t != nil {
@@ -424,15 +418,24 @@ func (n *Node) run() {
 	if n.o.tune != nil {
 		n.o.tune(rc)
 	}
+	hold := newVoteHold(n, n.trans)
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		hold.filter(n.ctx)
+	}()
 	var has bool
 	last = ""
 	for {
 		var err error
-		if has, err = raft.HasExistingState(n.logs, n.store, n.snaps); err == nil {
-			var r *raft.Raft
-			if r, err = raft.NewRaft(rc, n.fsm, n.logs, n.store, n.snaps, n.trans); err == nil {
-				n.r.Store(r)
-				break
+		if err = n.openState(); err == nil {
+			if has, err = raft.HasExistingState(n.logs, n.store, n.snaps); err == nil {
+				hold.held.Store(!has)
+				var r *raft.Raft
+				if r, err = raft.NewRaft(rc, n.fsm, n.logs, n.store, n.snaps, hold); err == nil {
+					n.r.Store(r)
+					break
+				}
 			}
 		}
 		w := "raft failed to start: " + err.Error()
@@ -457,8 +460,72 @@ func (n *Node) run() {
 		defer n.wg.Done()
 		n.keeper.run(n.ctx)
 	}()
+	if n.vk != nil {
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			n.checkValkey()
+		}()
+	}
 	if !has {
+		n.log.Info("holding votes until a leader brings this proxy up to date, or every peer has answered", "since", "no raft state at start")
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			hold.rounds(rc.ElectionTimeout)
+		}()
 		n.bootstrap()
+	}
+}
+
+// openState prepares the stores before Raft reads them. The Valkey store takes its keys
+// over, and deletes them when Valkey lost part of them. A store with no log and no
+// snapshot loses its term and vote, so it counts as empty and its votes are held.
+func (n *Node) openState() error {
+	if n.vk != nil {
+		reset, err := n.vk.open()
+		if err != nil {
+			return err
+		}
+		if reset {
+			n.log.Warn("deleted this proxy's raft state in valkey: its log missed an entry above the snapshot, or it had no term; starting empty")
+		}
+	}
+	dropped, err := dropTermWithoutLog(n.logs, n.store, n.snaps, keyCurrentTerm, keyLastVoteTerm)
+	if dropped {
+		n.log.Info("dropped the term and vote of a raft store with no log and no snapshot")
+	}
+	return err
+}
+
+// checkValkey checks the Valkey store every reconcileEvery. A log that misses an entry
+// above the snapshot gets a new snapshot, which covers the gap.
+func (n *Node) checkValkey() {
+	t := time.NewTicker(reconcileEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.ctx.Done():
+			return
+		case <-t.C:
+		}
+		gap, fixed, err := n.vk.check()
+		for _, k := range fixed {
+			n.log.Warn("valkey lost a raft value this proxy wrote; wrote it again", "key", k)
+		}
+		if err != nil {
+			n.log.Warn("valkey store check failed", "err", err)
+			continue
+		}
+		if !gap {
+			continue
+		}
+		n.log.Warn("valkey lost raft log entries above the snapshot; taking a snapshot")
+		if err := n.raft().Snapshot().Error(); err != nil {
+			n.log.Warn("snapshot over the lost log entries failed", "err", err)
+			continue
+		}
+		n.log.Info("took a snapshot over the lost log entries")
 	}
 }
 
@@ -492,8 +559,8 @@ func (n *Node) bootstrap() {
 			if len(missing) > 0 {
 				wait = fmt.Sprintf("waiting for the bootstrap voters %v to be known", missing)
 			} else if has, failed := n.peerStates(known); len(has) > 0 {
-				n.log.Info("a peer already has raft state; waiting to be added", "peer", has[0])
-				return
+				wait = "a peer already has raft state; waiting to be added"
+				detail = []any{"peer", has[0]}
 			} else if silent := slices.Sorted(maps.Keys(failed)); len(silent) > 0 {
 				wait = fmt.Sprintf("the peers %v did not say whether they have raft state", silent)
 				var errs []string
@@ -508,8 +575,14 @@ func (n *Node) bootstrap() {
 					n.log.Info("bootstrapped the cluster", "voters", peerIDs(set))
 					return
 				case errors.Is(err, raft.ErrCantBootstrap):
-					n.log.Info("raft state appeared before bootstrap; waiting to be added")
-					return
+					dropped, derr := dropTermWithoutLog(n.logs, n.store, n.snaps, keyCurrentTerm)
+					if derr == nil && !dropped {
+						n.log.Info("raft state appeared before bootstrap; waiting to be added")
+						return
+					}
+					if err = derr; err == nil {
+						err = errors.New("a raft term with no log appeared before bootstrap; dropped it")
+					}
 				}
 				wait = "bootstrap failed: " + err.Error()
 			}
@@ -528,11 +601,25 @@ func (n *Node) bootstrap() {
 // discoverEvery for all of them. It returns the IDs of the peers that answered that they
 // have, sorted, and the error of each peer that gave no answer.
 func (n *Node) peerStates(known []Peer) ([]string, map[string]error) {
+	answers, failed := n.askPeers(known)
+	var has []string
+	for id, a := range answers {
+		if a.ExistingState {
+			has = append(has, id)
+		}
+	}
+	slices.Sort(has)
+	return has, failed
+}
+
+// askPeers asks every other known peer at once for its Raft state, with discoverEvery
+// for all of them. It returns each answer, and the error of each peer that gave none.
+func (n *Node) askPeers(known []Peer) (map[string]stateResp, map[string]error) {
 	failed := map[string]error{}
+	answers := map[string]stateResp{}
 	ctx, cancel := context.WithTimeout(n.ctx, discoverEvery)
 	defer cancel()
 	var mu sync.Mutex
-	var has []string
 	var wg sync.WaitGroup
 	for _, p := range known {
 		if p.ID == n.self() {
@@ -557,24 +644,44 @@ func (n *Node) peerStates(known []Peer) ([]string, map[string]error) {
 			defer mu.Unlock()
 			if err != nil {
 				failed[p.ID] = err
-			} else if resp.ExistingState {
-				has = append(has, p.ID)
+			} else {
+				answers[p.ID] = resp
 			}
 		}()
 	}
 	wg.Wait()
-	slices.Sort(has)
-	return has, failed
+	return answers, failed
 }
 
 // hasState reports whether this proxy's stores hold Raft log entries or a snapshot.
 func (n *Node) hasState() (bool, error) {
+	pos, err := n.lastEntry()
+	return pos.index > 0, err
+}
+
+// lastEntry is the term and index of the last entry this proxy's stores hold, in its
+// log or as its latest snapshot.
+func (n *Node) lastEntry() (logPos, error) {
+	var pos logPos
 	idx, err := n.logs.LastIndex()
-	if err != nil || idx > 0 {
-		return idx > 0, err
+	if err != nil {
+		return pos, err
+	}
+	if idx > 0 {
+		var l raft.Log
+		if err = n.logs.GetLog(idx, &l); err != nil {
+			return pos, err
+		}
+		pos = logPos{l.Term, idx}
 	}
 	snaps, err := n.snaps.List()
-	return len(snaps) > 0, err
+	if err != nil {
+		return pos, err
+	}
+	if len(snaps) > 0 && snaps[0].Index > pos.index {
+		pos = logPos{snaps[0].Term, snaps[0].Index}
+	}
+	return pos, nil
 }
 
 func peerIDs(ps []Peer) []string {
@@ -782,10 +889,10 @@ func leaderErr(err error) error {
 }
 
 // writeErr is leaderErr for a write. Raft answers ErrLeadershipLost for an entry this
-// proxy appended before it stopped leading, and that entry may still commit, so the
-// write's answer is lost.
+// proxy appended before it stopped leading, and a failed log write for one it may have
+// stored. Either entry may still commit, so the write's answer is lost.
 func writeErr(err error) error {
-	if errors.Is(err, raft.ErrLeadershipLost) {
+	if errors.Is(err, raft.ErrLeadershipLost) || errors.Is(err, errLogWrite) {
 		return fmt.Errorf("%w: %w", errNoAnswer, err)
 	}
 	return leaderErr(err)
@@ -896,8 +1003,8 @@ func (n *Node) Close() {
 	if n.client != nil {
 		n.client.CloseIdleConnections()
 	}
-	if n.store != nil {
-		_ = n.store.Close()
+	if n.closeSt != nil {
+		_ = n.closeSt()
 	}
 	if n.o.Registry != nil {
 		n.o.Registry.Unregister(n.m)

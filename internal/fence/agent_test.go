@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1019,4 +1020,65 @@ func TestMonitorDecidesUnderTheLock(t *testing.T) {
 		t.Fatal("the monitor decided on the lapse without the lock")
 	}
 	waitFor(t, 3*time.Second, "the self-fence", func() bool { return testutil.ToFloat64(e.a.m.selfFences) == 1 })
+}
+
+// waitAsked waits for a watch, after the first from of them, that asks for index idx.
+func (f *fakeRPC) waitAsked(t *testing.T, from int, idx uint64) {
+	t.Helper()
+	waitFor(t, 5*time.Second, fmt.Sprintf("a watch for index %d", idx), func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return slices.Contains(f.asked[min(from, len(f.asked)):], idx)
+	})
+}
+
+func (f *fakeRPC) askedLen() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.asked)
+}
+
+// A watch that fails, as one whose answer, a whole copy from a new leader, was lost on
+// the way, makes the next watch ask for the whole copy again, not the changes since the
+// copy the agent holds.
+func TestFailedWatchAsksForTheWholeCopy(t *testing.T) {
+	e := newEnv(t, time.Second)
+	e.rpc.watch <- cluster.WatchResponse{Index: 5, Reset: true}
+	e.run(t)
+	e.leased(t)
+	e.rpc.waitAsked(t, 0, 5)
+	e.rpc.mu.Lock()
+	at := slices.Index(e.rpc.asked, 5)
+	e.rpc.mu.Unlock()
+	e.rpc.waitAsked(t, at+1, 0)
+}
+
+// A whole copy at a lower index, as the leader sends after the table started over,
+// replaces the copy and its index: the next watch asks from there, and a renewal waits
+// until the copy reaches the new commit index.
+func TestResetToALowerIndexReplacesTheCopy(t *testing.T) {
+	e := newEnv(t, time.Second)
+	e.rpc.watch <- cluster.WatchResponse{Index: 5000, Reset: true, Users: []cluster.AgentUser{
+		{User: "alice@example.com", Backend: "b1", Epoch: 3, State: cluster.StateActive}}}
+	e.run(t)
+	e.leased(t)
+	e.rpc.mu.Lock()
+	e.rpc.commit = 12
+	e.rpc.mu.Unlock()
+	from := e.rpc.askedLen()
+	e.rpc.watch <- cluster.WatchResponse{Index: 10, Reset: true, Users: []cluster.AgentUser{
+		{User: "bob@example.com", Backend: "b1", Epoch: 1, State: cluster.StateActive}}}
+	e.rpc.waitAsked(t, from, 10)
+	if _, ok, _ := e.a.Check("alice@example.com"); ok {
+		t.Fatal("alice is still owned after a whole copy without her")
+	}
+	waitFor(t, 3*time.Second, "the renewal waiting for index 12", func() bool {
+		_, _, why := e.a.lease.Valid(time.Now())
+		return strings.Contains(why, "the fence agent's copy did not reach the leader's commit index 12")
+	})
+	e.rpc.watch <- cluster.WatchResponse{Index: 12}
+	e.leased(t)
+	if _, ok, _ := e.a.Check("bob@example.com"); !ok {
+		t.Fatal("bob is not owned")
+	}
 }

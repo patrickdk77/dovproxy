@@ -141,7 +141,7 @@ func (c *testCluster) clusterConfig(i int, peers []config.ClusterPeer, voters in
 		boot = append(boot, p.ID)
 	}
 	return config.Cluster{ID: fmt.Sprintf("p%d", i+1),
-		Raft: config.ClusterRaft{Listen: net.JoinHostPort(peerHost(i), strconv.Itoa(c.port[0])), DataDir: filepath.Join(c.dir, fmt.Sprintf("p%d", i+1)),
+		Raft: config.ClusterRaft{Listen: net.JoinHostPort(peerHost(i), strconv.Itoa(c.port[0])), Store: config.RaftStoreDir, DataDir: filepath.Join(c.dir, fmt.Sprintf("p%d", i+1)),
 			Peers: peers, Voters: voters, Bootstrap: boot},
 		RPC:   config.ClusterRPC{Listen: net.JoinHostPort(peerHost(i), strconv.Itoa(c.port[1]))},
 		TLS:   config.ClusterTLS{CAFile: c.pem.ca, CertFile: c.pem.cert, KeyFile: c.pem.key},
