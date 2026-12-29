@@ -52,14 +52,24 @@ type ClusterRaft struct {
 // RaftValkey is where store valkey keeps this proxy's Raft log, stable store and
 // snapshot: keys that start with Prefix, then the proxy's ID as a hash tag.
 type RaftValkey struct {
-	Addresses    []string          `yaml:"addresses"`
-	User         string            `yaml:"user"`
-	PasswordFile string            `yaml:"password_file"`
-	Database     int               `yaml:"database"`
-	Prefix       string            `yaml:"prefix"`
-	TLS          RaftValkeyTLS     `yaml:"tls"`
-	Timeout      RaftValkeyTimeout `yaml:"timeout"`
-	Wait         RaftValkeyWait    `yaml:"wait"`
+	Addresses    []string           `yaml:"addresses"`
+	User         string             `yaml:"user"`
+	PasswordFile string             `yaml:"password_file"`
+	Database     int                `yaml:"database"`
+	Prefix       string             `yaml:"prefix"`
+	Sentinel     RaftValkeySentinel `yaml:"sentinel"`
+	TLS          RaftValkeyTLS      `yaml:"tls"`
+	Timeout      RaftValkeyTimeout  `yaml:"timeout"`
+	Wait         RaftValkeyWait     `yaml:"wait"`
+}
+
+// RaftValkeySentinel names the Sentinels that say which node is the primary of
+// MasterSet. An empty MasterSet uses none.
+type RaftValkeySentinel struct {
+	MasterSet    string   `yaml:"master_set"`
+	Addresses    []string `yaml:"addresses"`
+	User         string   `yaml:"user"`
+	PasswordFile string   `yaml:"password_file"`
 }
 
 type RaftValkeyTLS struct {
@@ -278,18 +288,40 @@ func (cl *Cluster) validateRaftStore(add func(string, ...any)) {
 		return
 	}
 	v := &r.Valkey
+	sn := &v.Sentinel
+	sentinelSet := sn.MasterSet != "" || len(sn.Addresses) > 0 || sn.User != "" || sn.PasswordFile != ""
 	if r.Store != RaftStoreValkey {
 		if len(v.Addresses) > 0 {
 			add("cluster.raft.valkey.addresses is set but cluster.raft.store is %s", r.Store)
 		}
+		if sentinelSet {
+			add("cluster.raft.valkey.sentinel is set but cluster.raft.store is %s", r.Store)
+		}
 		return
 	}
-	if len(v.Addresses) == 0 {
-		add("cluster.raft.valkey.addresses is empty")
+	if sn.MasterSet == "" {
+		if sentinelSet {
+			add("cluster.raft.valkey.sentinel is set but cluster.raft.valkey.sentinel.master_set is empty")
+		}
+		if len(v.Addresses) == 0 {
+			add("cluster.raft.valkey.addresses is empty")
+		}
+	} else {
+		if len(v.Addresses) > 0 {
+			add("cluster.raft.valkey.addresses must be empty with cluster.raft.valkey.sentinel.master_set; the sentinels name the primary")
+		}
+		if len(sn.Addresses) == 0 {
+			add("cluster.raft.valkey.sentinel.addresses is empty")
+		}
 	}
 	for i, a := range v.Addresses {
 		if !validHostPort(a, true) {
 			add("cluster.raft.valkey.addresses[%d] %q is not host:port", i, a)
+		}
+	}
+	for i, a := range sn.Addresses {
+		if !validHostPort(a, true) {
+			add("cluster.raft.valkey.sentinel.addresses[%d] %q is not host:port", i, a)
 		}
 	}
 	if v.Database < 0 {

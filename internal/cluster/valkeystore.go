@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dovproxy/internal/config"
@@ -25,6 +26,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashicorp/raft"
 	"github.com/valkey-io/valkey-go"
+	"golang.org/x/time/rate"
 )
 
 // maxScore bounds the log indexes a sorted-set score, a float64, holds exactly.
@@ -38,6 +40,17 @@ const valkeyLogCache = 512
 // answers.
 const valkeyPause = 500 * time.Millisecond
 
+// valkeySentinelRefresh is how often the client asks the sentinels for the primary
+// again, in case it missed their announcement of a new one.
+const valkeySentinelRefresh = 5 * time.Second
+
+const valkeySentinelStale = 10 * time.Second
+
+const (
+	valkeySentinelDialsWarn = 100
+	valkeySentinelDialsMax  = 3000
+)
+
 // errStableNotFound is the error raft takes as a missing stable-store key, by its text.
 var errStableNotFound = errors.New("not found")
 
@@ -46,15 +59,18 @@ var (
 	// is older than one already done, or the snapshot is older than the stored one.
 	errFenced      = errors.New("valkey refused the write")
 	errStoreClosed = errors.New("valkey: the store is closed")
+	errConnecting  = errors.New("valkey: another call is connecting")
 )
 
 // valkeyScript runs every write and the store's own check. KEYS are the fence, log,
 // stable and snapshot keys. ARGV is the operation, the owner token, the write counter
 // (for own, the owner it replaces), then the operation's arguments. A write runs only
-// for the owner the fence names and a counter above the stored one.
+// for the owner the fence names and a counter above the stored one. With a third
+// argument of 1, check deletes an empty range, which a replica refuses.
 const valkeyScript = `
 local op, owner = ARGV[1], ARGV[2]
 if op == 'check' then
+  if ARGV[3] == '1' then redis.call('ZREMRANGEBYSCORE', KEYS[2], '+inf', '-inf') end
   local snap = redis.call('HGET', KEYS[4], 'index') or '0'
   local top = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
   local last = 0
@@ -110,9 +126,14 @@ type valkeyStore struct {
 	stop                                 <-chan struct{}
 	log                                  *slog.Logger
 
-	mu     sync.Mutex
-	c      valkey.Client
-	closed bool
+	mu        sync.Mutex
+	c         valkey.Client
+	closed    bool
+	building  bool
+	good      time.Time
+	failed    bool
+	resetting sync.Mutex
+	dials     *atomic.Int64
 
 	// wmu orders the writes: each takes the next counter and has its answer before the
 	// next one starts. prev is the owner token open replaced, and sent reports that
@@ -166,9 +187,71 @@ func newValkeyStore(id string, v config.RaftValkey, log *slog.Logger, stop <-cha
 			return (&tls.Dialer{NetDialer: d, Config: t}).DialContext(ctx, "tcp", dst)
 		}
 	}
+	dialed := new(atomic.Int64)
+	if sn := v.Sentinel; sn.MasterSet != "" {
+		if sn.PasswordFile != "" {
+			if _, err := config.ReadSecret(sn.PasswordFile); err != nil {
+				return nil, fmt.Errorf("cluster.raft.valkey.sentinel.password_file: %w", err)
+			}
+		}
+		// The marker tells the sentinels' connections from the primary's: valkey-go passes
+		// DialCtxFn the dialer of the side it dials (dial in valkey.go, newSentinelOpt in
+		// sentinel.go) and AuthCredentialsFn that conn's RemoteAddr (pipe.go).
+		marker := &net.Resolver{}
+		var sentinels sync.Map
+		var tried atomic.Int64
+		dials := rate.NewLimiter(rate.Every(200*time.Millisecond), 10)
+		opt.InitAddress = sn.Addresses
+		opt.Sentinel = valkey.SentinelOption{MasterSet: sn.MasterSet, TopologyRefreshInterval: valkeySentinelRefresh,
+			Dialer: net.Dialer{Timeout: v.Timeout.Connect, Resolver: marker}}
+		dial := opt.DialCtxFn
+		if dial == nil {
+			dial = func(ctx context.Context, dst string, d *net.Dialer, _ *tls.Config) (net.Conn, error) {
+				return d.DialContext(ctx, "tcp", dst)
+			}
+		}
+		opt.DialCtxFn = func(ctx context.Context, dst string, d *net.Dialer, t *tls.Config) (net.Conn, error) {
+			if d.Resolver == marker {
+				select {
+				case <-stop:
+					return nil, errStoreClosed
+				default:
+				}
+				// A minute without a try means a refresh passed, which ends valkey-go's retry loops.
+				if now := time.Now().UnixNano(); now-tried.Swap(now) > int64(time.Minute) {
+					dialed.Store(0)
+				}
+				if err := dials.Wait(ctx); err != nil {
+					return nil, err
+				}
+			}
+			c, err := dial(ctx, dst, d, t)
+			if err == nil {
+				sentinels.Store(c.RemoteAddr().String(), d.Resolver == marker)
+				if d.Resolver == marker && dialed.Add(1) == valkeySentinelDialsWarn {
+					log.Warn("dovproxy keeps connecting to the valkey sentinels; they may not know the set or may refuse the password, or it can't use the primary they name",
+						"master_set", sn.MasterSet, "connects", valkeySentinelDialsWarn, "replaces_client_at", valkeySentinelDialsMax)
+				}
+			}
+			return c, err
+		}
+		if v.User != "" || v.PasswordFile != "" || sn.User != "" || sn.PasswordFile != "" {
+			opt.AuthCredentialsFn = func(c valkey.AuthCredentialsContext) (valkey.AuthCredentials, error) {
+				user, file := v.User, v.PasswordFile
+				if on, _ := sentinels.Load(c.Address.String()); on == true {
+					user, file = sn.User, sn.PasswordFile
+				}
+				if file == "" {
+					return valkey.AuthCredentials{Username: user}, nil
+				}
+				p, err := config.ReadSecret(file)
+				return valkey.AuthCredentials{Username: user, Password: p}, err
+			}
+		}
+	}
 	base := v.Prefix + "{" + id + "}:"
 	return &valkeyStore{opt: opt, fenceKey: base + "fence", logKey: base + "log", stableKey: base + "stable", snapKey: base + "snapshot",
-		timeout: v.Timeout.Command, wait: v.Wait, owner: uuid.NewString(), stop: stop, log: log, set: map[string][]byte{}}, nil
+		timeout: v.Timeout.Command, wait: v.Wait, owner: uuid.NewString(), stop: stop, log: log, good: time.Now(), dials: dialed, set: map[string][]byte{}}, nil
 }
 
 func valkeyTLS(t config.RaftValkeyTLS) (*tls.Config, error) {
@@ -191,21 +274,81 @@ func valkeyTLS(t config.RaftValkeyTLS) (*tls.Config, error) {
 	return cfg, nil
 }
 
-// client connects on first use, and again on each use after a failed connect.
+// client connects on first use, and again on each use after a failed connect or a
+// reset.
 func (s *valkeyStore) client() (valkey.Client, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, errStoreClosed
 	}
-	if s.c == nil {
-		c, err := valkey.NewClient(s.opt)
-		if err != nil {
-			return nil, fmt.Errorf("valkey: %w", err)
-		}
-		s.c = c
+	if s.c != nil {
+		return s.c, nil
 	}
-	return s.c, nil
+	if s.building {
+		return nil, errConnecting
+	}
+	sentinel := s.opt.Sentinel.MasterSet != ""
+	if sentinel {
+		s.building = true
+		s.mu.Unlock()
+	}
+	c, err := valkey.NewClient(s.opt)
+	if sentinel {
+		s.mu.Lock()
+		s.building = false
+	}
+	if err != nil {
+		return nil, fmt.Errorf("valkey: %w", err)
+	}
+	if s.closed {
+		c.Close()
+		return nil, errStoreClosed
+	}
+	s.c, s.good, s.failed = c, time.Now(), false
+	s.dials.Store(0)
+	return c, nil
+}
+
+func (s *valkeyStore) answered(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed = err != nil && !errors.Is(err, errFenced) && !ownerRefused(err); !s.failed {
+		s.good = time.Now()
+	}
+}
+
+// resetClient drops a client that keeps failing. While the primary refuses it, each
+// failed refresh in valkey-go leaves one more retry loop running (sentinel.go, listWatch
+// and refreshRetry), and only closing the client ends them.
+func (s *valkeyStore) resetClient() {
+	if s.opt.Sentinel.MasterSet == "" || !s.resetting.TryLock() {
+		return
+	}
+	defer s.resetting.Unlock()
+	stale := func() bool {
+		// The refresh can fail while the store's own calls still pass.
+		return s.failed && time.Since(s.good) >= valkeySentinelStale || s.dials.Load() >= valkeySentinelDialsMax
+	}
+	s.mu.Lock()
+	run := stale()
+	s.mu.Unlock()
+	if !run {
+		return
+	}
+	s.wmu.Lock()
+	s.mu.Lock()
+	var old valkey.Client
+	last, n := time.Since(s.good).Round(time.Second), s.dials.Load()
+	if stale() {
+		old, s.c, s.good, s.failed = s.c, nil, time.Now(), false
+	}
+	s.mu.Unlock()
+	s.wmu.Unlock()
+	if old != nil {
+		s.log.Warn("connecting to valkey anew through the sentinels", "last_good_answer", last, "sentinel_connects", n)
+		old.Close()
+	}
 }
 
 func (s *valkeyStore) Close() error {
@@ -235,6 +378,7 @@ func (s *valkeyStore) repeat(what string, try func() error) error {
 			s.log.Warn("valkey call failed; trying again", "call", what, "err", err, "every", valkeyPause)
 			failed = true
 		}
+		s.resetClient()
 		select {
 		case <-s.stop:
 			return err
@@ -252,7 +396,12 @@ func (s *valkeyStore) do(cmd func(valkey.Builder) valkey.Completed) (valkey.Valk
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
 	r := c.Do(ctx, cmd(c.B()))
-	if err := r.Error(); err != nil && !valkey.IsValkeyNil(err) {
+	err = r.Error()
+	if valkey.IsValkeyNil(err) {
+		err = nil
+	}
+	s.answered(err)
+	if err != nil {
 		return r, fmt.Errorf("valkey: %w", err)
 	}
 	return r, nil
@@ -293,7 +442,9 @@ func (s *valkeyStore) script(argv []string) (valkey.ValkeyResult, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 		defer cancel()
 		r := valkeyLua.Exec(ctx, c, s.keys(), argv)
-		return r, valkeyReply(r.Error())
+		err = valkeyReply(r.Error())
+		s.answered(err)
+		return r, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout+s.wait.Timeout)
 	defer cancel()
@@ -302,7 +453,9 @@ func (s *valkeyStore) script(argv []string) (valkey.ValkeyResult, error) {
 		res := d.DoMulti(ctx, d.B().Eval().Script(valkeyScript).Numkeys(int64(len(s.keys()))).Key(s.keys()...).Arg(argv...).Build(),
 			d.B().Wait().Numreplicas(int64(s.wait.Replicas)).Timeout(s.wait.Timeout.Milliseconds()).Build())
 		r = res[0]
-		if werr := valkeyReply(r.Error()); werr != nil {
+		werr := valkeyReply(r.Error())
+		s.answered(werr)
+		if werr != nil {
 			return werr
 		}
 		n, werr := res[1].AsInt64()
@@ -377,7 +530,11 @@ type valkeyState struct {
 func (v valkeyState) gap() bool { return v.last > v.snap && v.above != v.last-v.snap }
 
 func (s *valkeyStore) state() (valkeyState, error) {
-	r, err := s.script([]string{"check", "", "0"})
+	primary := "0"
+	if s.opt.Sentinel.MasterSet != "" {
+		primary = "1"
+	}
+	r, err := s.script([]string{"check", "", primary})
 	if err != nil {
 		return valkeyState{}, err
 	}
@@ -402,6 +559,7 @@ func (s *valkeyStore) state() (valkeyState, error) {
 // snapshot with no term, and reports whether it did. When it keeps them, check writes
 // the vote they hold again if Valkey loses it. It tries each call once.
 func (s *valkeyStore) open() (bool, error) {
+	s.resetClient()
 	err := func() error {
 		r, err := s.do(func(b valkey.Builder) valkey.Completed { return b.Hget().Key(s.fenceKey).Field("owner").Build() })
 		if err != nil {
@@ -477,6 +635,7 @@ func (s *valkeyStore) open() (bool, error) {
 // open found as the vote, that Valkey no longer holds as written. It returns the keys
 // it wrote again. It tries each call once.
 func (s *valkeyStore) check() (bool, []string, error) {
+	s.resetClient()
 	s.wmu.Lock()
 	last := s.last
 	s.wmu.Unlock()

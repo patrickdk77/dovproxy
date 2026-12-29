@@ -32,7 +32,7 @@ docker build --build-arg BUILD_VERSION=<version> -t dovproxy:<version> .
 
 `make test` runs go vet and the unit tests with the race detector in the same container. `CGO_CPUS` picks the CPUs the container may use.
 
-The Valkey store's tests need a real Valkey. `DOVPROXY_TEST_VALKEY` names a standalone one with exactly one replica. One test detaches that replica with `REPLICAOF NO ONE`, then points it back at the `DOVPROXY_TEST_VALKEY` address, which the replica must reach. The test reaches the replica at the address the primary's `ROLE` reply lists, and skips if nothing answers there. `DOVPROXY_TEST_VALKEY_CLUSTER` names a one-node cluster that holds every slot and has no replica. `DOVPROXY_TEST_VALKEY_TLS` names one that takes only TLS and requires a client certificate, and `DOVPROXY_TEST_VALKEY_TLS_DIR` a directory inside the repository with its `ca.crt`, a `client.crt` and `client.key` from that CA, and an unrelated CA as `other.crt`. `DOVPROXY_TEST_VALKEY_MOVE` names a Valkey cluster of two primaries as `<first>,<second>`. The first holds every slot and has one replica. The second holds no slot and has no replica. Start both with `cluster-allow-replica-migration no`, so the second stays a primary when the test hands its slot back. A test whose variable is unset skips. `make test` passes none of them, so run them with `sh scripts/cgo.sh env DOVPROXY_TEST_VALKEY=<host:port> ... go test -run Valkey ./internal/cluster/`.
+The Valkey store's tests need a real Valkey. `DOVPROXY_TEST_VALKEY` names a standalone one with exactly one replica. One test detaches that replica with `REPLICAOF NO ONE`, then points it back at the `DOVPROXY_TEST_VALKEY` address, which the replica must reach. The test reaches the replica at the address the primary's `ROLE` reply lists, and skips if nothing answers there. `DOVPROXY_TEST_VALKEY_CLUSTER` names a one-node cluster that holds every slot and has no replica. `DOVPROXY_TEST_VALKEY_TLS` names one that takes only TLS and requires a client certificate, and `DOVPROXY_TEST_VALKEY_TLS_DIR` a directory inside the repository with its `ca.crt`, a `client.crt` and `client.key` from that CA, and an unrelated CA as `other.crt`. `DOVPROXY_TEST_VALKEY_MOVE` names a Valkey cluster of two primaries as `<first>,<second>`. The first holds every slot and has one replica. The second holds no slot and has no replica. Start both with `cluster-allow-replica-migration no`, so the second stays a primary when the test hands its slot back. `DOVPROXY_TEST_VALKEY_SENTINEL` names one sentinel with quorum 1, and `DOVPROXY_TEST_VALKEY_SENTINEL_SET` the set it watches, a primary with one replica. `DOVPROXY_TEST_VALKEY_SENTINEL_PASSWORD` is the sentinel's password and `DOVPROXY_TEST_VALKEY_SENTINEL_DATA_PASSWORD` the one the primary and the replica share, which must be different. These tests fail the set over and change both passwords, then set the old passwords back. One removes the set from the sentinel and adds it again with only its address, quorum 1 and `auth-pass`, so the set loses its other settings. A test whose variable is unset skips. `make test` passes none of them, so run them with `sh scripts/cgo.sh env DOVPROXY_TEST_VALKEY=<host:port> ... go test -run Valkey ./internal/cluster/`.
 
 ## Run
 
@@ -191,18 +191,51 @@ cluster:
         timeout: 1s
 ```
 
-- `addresses` takes one address for a standalone Valkey. For a Valkey cluster, list any of its nodes.
-- `user` and `password_file` log in. dovproxy reads the file again for each new connection.
+- `addresses` takes one address for a standalone Valkey. For a Valkey cluster, list any of its nodes. With Sentinel, leave it out and set the `sentinel` block below, since the sentinels name the primary.
+- `user` and `password_file` log in. dovproxy reads the file again for each new connection. To change the password without failed logins, add the new one on the primary and every replica with `ACL SETUSER dovproxy >newpassword`, change the file on every proxy, then remove the old one with `ACL SETUSER dovproxy <oldpassword`. These steps are for a user that only dovproxy logs in as. Save both changes on each server, with `ACL SAVE` when it uses an `aclfile` and `CONFIG REWRITE` when it doesn't, or a restart brings the old password back. Valkey doesn't copy ACL users to its replicas, so a replica you skip refuses dovproxy once it is promoted. dovproxy opens connections as it needs them. While the file holds a password the server refuses, each new connection fails, and a leader whose write fails steps down. With `user` empty the user is `default`, and the same commands work on it. The replicas and the sentinels log in as `default` too, unless `masteruser` or `auth-user` gives them another user. So before you remove the old password, also change `masterauth` on the primary and every replica, with `CONFIG SET masterauth newpassword` and `CONFIG REWRITE`, and the set's `auth-pass` on every sentinel, with `SENTINEL SET myprimary auth-pass newpassword`. Otherwise they can't log in again after a dropped connection. `CONFIG SET requirepass` removes the old password at once, so logins fail until the file has the new one.
 - `database` picks the database. A Valkey cluster has only 0.
 - `prefix`, `dovproxy:raft:` unless set, starts every key. A proxy's keys are `<prefix>{<id>}:log`, a sorted set, and the hashes `<prefix>{<id>}:stable`, `<prefix>{<id>}:snapshot` and `<prefix>{<id>}:fence`, which holds the owner token and the write counter. The ID in braces is a hash tag, so a Valkey cluster keeps all four in one slot and each write goes to one node. The prefix can't hold braces. Two dovproxy clusters that share a Valkey need different prefixes or databases.
-- `tls` turns on with `ca_file`. `cert_file` and `key_file` add a client certificate. dovproxy reads the three files again for each new connection. It checks the server's certificate against the host in the address it dials. On a Valkey cluster it dials the addresses the nodes announce, so their certificates must name those addresses, IPs included when the nodes announce IPs.
+- `tls` turns on with `ca_file`. `cert_file` and `key_file` add a client certificate. dovproxy reads the three files again for each new connection. It checks the server's certificate against the host in the address it dials. On a Valkey cluster it dials the addresses the nodes announce, so their certificates must name those addresses, IPs included when the nodes announce IPs. The sentinels use the same three files, and dovproxy dials the primary at the address they give. It also dials the sentinels it learns at the addresses they announce, so their certificates must name those addresses.
 - `timeout.connect` limits each connect and `timeout.command` each command, 5s each unless set.
 - `wait.replicas` makes each write wait until that many replicas hold it, for up to `wait.timeout`, 1s unless set, and fails the write if fewer do. Raft then counts a write only once a replica holds it, and a failover to a replica that has it loses nothing Raft counted. A failover can still promote a replica that lacks the write. While fewer replicas answer, Raft can't commit, a proxy that has to save its term waits, and the proxies' leases lapse. The default, 0, waits for none.
 
-The Valkey user needs these commands on the keys under `prefix`: EVALSHA and EVAL, HGET, HMGET, HSET, HEXISTS, EXISTS, DEL, ZADD, ZRANGE, ZCOUNT and ZREMRANGEBYSCORE. Valkey checks the commands a script runs against the user too. Add WAIT when `wait.replicas` is set, and CLUSTER SHARDS and CLUSTER SLOTS on a Valkey cluster. The client also sends HELLO, AUTH, PING, SELECT and CLIENT SETINFO, which the `@connection` category covers:
+With Sentinel, the block looks like this. `database`, `prefix`, `tls`, `timeout` and `wait` stay as above.
+
+```yaml
+cluster:
+  raft:
+    store: valkey
+    valkey:
+      user: ""
+      password_file: /etc/dovproxy/valkey-password
+      sentinel:
+        master_set: myprimary
+        addresses: ["sentinel-a.example.net:26379", "sentinel-b.example.net:26379"]
+        user: ""
+        password_file: /etc/dovproxy/sentinel-password
+```
+
+- `sentinel.master_set` turns Sentinel on. It is the name in the sentinels' `sentinel monitor` line.
+- `sentinel.addresses` lists the sentinels. List every one. dovproxy learns the others from the first that answers, but forgets them when it replaces its client, as described below. It then needs a sentinel from this list that answers.
+- `sentinel.user` logs in to the sentinels. The `user` above it logs in to the primary.
+- `sentinel.password_file` holds the sentinels' password, and the `password_file` above it the primary's. dovproxy reads the file again for each new connection to that side, so a changed password needs no restart. Change either one as described for `password_file` above, the sentinels' on every sentinel. A sentinel has no `CONFIG REWRITE`, so save the change there with `SENTINEL FLUSHCONFIG`, or with `ACL SAVE` when it uses an `aclfile`. With `sentinel.user` empty, also run `SENTINEL CONFIG SET sentinel-pass newpassword` on every sentinel before you remove the old password, because the sentinels log in to each other as `default` too, unless `sentinel-user` names another user.
+
+When Sentinel fails over, dovproxy moves to the new primary, within about 5 seconds if it missed the announcement. The failover loses the writes the replica hadn't received, including any the old primary takes before dovproxy moves. To avoid that, set `wait.replicas` to the number of replicas. If there are more replicas than `wait.replicas`, another one can still acknowledge a write that the promoted one lacks. With `wait.replicas` at the number of replicas, one or more, every write after a failover also fails until the old primary is back as a replica, about 15 seconds after a `SENTINEL FAILOVER`.
+
+With Sentinel, dovproxy replaces its client when calls to Valkey fail and the last good answer is 10 seconds old. While the primary refuses it, valkey-go's Sentinel client starts a new retry loop on each failed refresh, and only closing the client ends them. dovproxy also limits its connects to the sentinels to 5 a second, after a first 10.
+
+A refresh can also fail while the primary still answers, for example when the sentinels no longer know `master_set` or refuse the password. The same happens when the sentinels are down behind a proxy or load balancer that still accepts connections, because dovproxy counts such sentinels as reachable. A healthy client connects to the sentinels a few times in all, so dovproxy logs a warning when one client reaches 100 connects. The count starts again after a minute in which dovproxy tried no sentinel. At 3000, about 10 minutes at that rate, it replaces the client even though the primary answers. It then can't use Valkey until a sentinel names a primary it can reach. Every proxy that shares the sentinels does this at about the same time, so the leases lapse and logins fail on all of them until a sentinel knows the set again. Act on the warning before that.
+
+The Valkey user needs these commands on the keys under `prefix`: EVALSHA and EVAL, HGET, HMGET, HSET, HEXISTS, EXISTS, DEL, ZADD, ZRANGE, ZCOUNT and ZREMRANGEBYSCORE. Valkey checks the commands a script runs against the user too. Add WAIT when `wait.replicas` is set, CLUSTER SHARDS and CLUSTER SLOTS on a Valkey cluster, and ROLE with Sentinel. The client also sends HELLO, AUTH, PING, SELECT and CLIENT SETINFO, which the `@connection` category covers:
 
 ```
-ACL SETUSER dovproxy on >password ~dovproxy:raft:* +@connection +evalsha +eval +hget +hmget +hset +hexists +exists +del +zadd +zrange +zcount +zremrangebyscore +wait +cluster|shards +cluster|slots
+ACL SETUSER dovproxy on >password ~dovproxy:raft:* +@connection +evalsha +eval +hget +hmget +hset +hexists +exists +del +zadd +zrange +zcount +zremrangebyscore +wait +cluster|shards +cluster|slots +role
+```
+
+The sentinel user needs SENTINEL SENTINELS, SENTINEL GET-MASTER-ADDR-BY-NAME, SUBSCRIBE and UNSUBSCRIBE, access to the sentinels' event channels, and the same `@connection` category:
+
+```
+ACL SETUSER dovproxy on >password &* +@connection +subscribe +unsubscribe +sentinel|sentinels +sentinel|get-master-addr-by-name
 ```
 
 ## Backends, moves and failover

@@ -177,6 +177,11 @@ func TestClusterRestartKeys(t *testing.T) {
 	if k := ClusterRestartKeys(&a, &b); !slices.Equal(k, []string{"cluster.id", "cluster.raft.store", "cluster.raft.valkey", "cluster.rpc.listen", "cluster.tls"}) {
 		t.Fatalf("restart keys %v", k)
 	}
+	b = a
+	b.Raft.Valkey.Sentinel.Addresses = []string{"sentinel.example:26379"}
+	if k := ClusterRestartKeys(&a, &b); !slices.Equal(k, []string{"cluster.raft.valkey"}) {
+		t.Fatalf("restart keys after a change of the sentinels %v", k)
+	}
 }
 
 const oneRaftPeer = "cluster:\n  id: p1\n  raft:\n    peers:\n      - id: p1\n        address: 192.0.2.21:7000\n"
@@ -209,14 +214,26 @@ func TestClusterRaftStore(t *testing.T) {
 		"      tls:\n        ca_file: /etc/dovproxy/valkey-ca.pem\n        cert_file: /etc/dovproxy/valkey.pem\n        key_file: /etc/dovproxy/valkey.key\n" +
 		"      timeout:\n        connect: 2s\n        command: 3s\n      wait:\n        replicas: 1\n        timeout: 250ms\n").Cluster.Raft.Valkey
 	want := "{Addresses:[192.0.2.31:6379 192.0.2.32:6379] User:dovproxy PasswordFile:/etc/dovproxy/valkey-password Database:2 Prefix:mail: " +
-		"TLS:{CAFile:/etc/dovproxy/valkey-ca.pem CertFile:/etc/dovproxy/valkey.pem KeyFile:/etc/dovproxy/valkey.key} Timeout:{Connect:2s Command:3s} Wait:{Replicas:1 Timeout:250ms}}"
+		"Sentinel:{MasterSet: Addresses:[] User: PasswordFile:} TLS:{CAFile:/etc/dovproxy/valkey-ca.pem CertFile:/etc/dovproxy/valkey.pem KeyFile:/etc/dovproxy/valkey.key} Timeout:{Connect:2s Command:3s} Wait:{Replicas:1 Timeout:250ms}}"
 	if fmt.Sprintf("%+v", full) != want {
 		t.Fatalf("valkey block:\n%+v\nwant\n%+v", full, want)
+	}
+	sn := load("    store: valkey\n    valkey:\n      password_file: /etc/dovproxy/valkey-password\n      sentinel:\n        master_set: mail\n" +
+		"        addresses: [\"192.0.2.41:26379\", \"sentinel.example:26379\"]\n        user: watcher\n" +
+		"        password_file: /etc/dovproxy/sentinel-password\n").Cluster.Raft.Valkey
+	want = "{Addresses:[] User: PasswordFile:/etc/dovproxy/valkey-password Database:0 Prefix:dovproxy:raft: " +
+		"Sentinel:{MasterSet:mail Addresses:[192.0.2.41:26379 sentinel.example:26379] User:watcher PasswordFile:/etc/dovproxy/sentinel-password} " +
+		"TLS:{CAFile: CertFile: KeyFile:} Timeout:{Connect:5s Command:5s} Wait:{Replicas:0 Timeout:1s}}"
+	if fmt.Sprintf("%+v", sn) != want {
+		t.Fatalf("valkey block with sentinels:\n%+v\nwant\n%+v", sn, want)
 	}
 }
 
 func TestClusterRaftStoreErrors(t *testing.T) {
 	vk := "    store: valkey\n    valkey:\n      addresses: [\"valkey.example:6379\"]\n"
+	sn := "    store: valkey\n    valkey:\n      sentinel:\n        master_set: mail\n"
+	snAddr := "        addresses: [\"sentinel.example:26379\"]\n"
+	noSet := "cluster.raft.valkey.sentinel is set but cluster.raft.valkey.sentinel.master_set is empty"
 	cases := []struct{ name, raft, want string }{
 		{"unknown store", "    store: disk\n", `cluster.raft.store "disk" is not memory, dir or valkey`},
 		{"data_dir with memory", "    data_dir: /var/lib/dovproxy/raft\n", "cluster.raft.data_dir is set but cluster.raft.store is memory; set store: dir"},
@@ -232,6 +249,17 @@ func TestClusterRaftStoreErrors(t *testing.T) {
 		{"zero command timeout", vk + "      timeout:\n        command: 0s\n", "cluster.raft.valkey.timeout.command must be greater than zero"},
 		{"negative replicas", vk + "      wait:\n        replicas: -1\n", "cluster.raft.valkey.wait.replicas must be at least 0"},
 		{"wait without timeout", vk + "      wait:\n        replicas: 1\n        timeout: 0s\n", "cluster.raft.valkey.wait.timeout must be at least 1ms"},
+		{"sentinel without addresses", sn, "cluster.raft.valkey.sentinel.addresses is empty"},
+		{"sentinel with a bad address", sn + "        addresses: [\"sentinel.example:26379\", \"sentinel.example\"]\n", `cluster.raft.valkey.sentinel.addresses[1] "sentinel.example" is not host:port`},
+		{"sentinel and addresses", sn + snAddr + "      addresses: [\"valkey.example:6379\"]\n", "cluster.raft.valkey.addresses must be empty with cluster.raft.valkey.sentinel.master_set"},
+		{"sentinel addresses without master_set", vk + "      sentinel:\n" + snAddr, noSet},
+		{"sentinel user without master_set", vk + "      sentinel:\n        user: watcher\n", noSet},
+		{"sentinel password_file without master_set", vk + "      sentinel:\n        password_file: /etc/s\n", noSet},
+		{"no addresses and no master_set", "    store: valkey\n    valkey:\n      sentinel:\n" + snAddr, "cluster.raft.valkey.addresses is empty"},
+		{"sentinel with dir", "    store: dir\n    valkey:\n      sentinel:\n        master_set: mail\n", "cluster.raft.valkey.sentinel is set but cluster.raft.store is dir"},
+		{"sentinel addresses with memory", "    valkey:\n      sentinel:\n" + snAddr, "cluster.raft.valkey.sentinel is set but cluster.raft.store is memory"},
+		{"sentinel user with memory", "    valkey:\n      sentinel:\n        user: watcher\n", "cluster.raft.valkey.sentinel is set but cluster.raft.store is memory"},
+		{"sentinel password_file with memory", "    valkey:\n      sentinel:\n        password_file: /etc/s\n", "cluster.raft.valkey.sentinel is set but cluster.raft.store is memory"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
