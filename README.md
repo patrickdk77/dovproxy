@@ -23,11 +23,14 @@ What it does now:
 
 dovproxy links OpenSSL 3.5 and zlib through cgo. `make build` builds `bin/dovproxy` in a `golang:1.27-alpine3.25` container, the Alpine release the Dovecot image uses.
 
-The Dockerfile builds an image that holds only the binary. It runs inside the Dovecot image, which has doveconf and the libraries it links:
+The Dockerfile builds an image that holds only the binary. It runs inside the Dovecot image, which has doveconf and the libraries it links. `make image` builds it from git tag `v<version>` with `git archive`, so uncommitted changes never get in, and labels it with the version and the tag's commit. `make push` builds it and pushes it:
 
 ```
-docker build --build-arg BUILD_VERSION=<version> -t dovproxy:<version> .
+git tag v1.2.3
+make push VERSION=1.2.3 IMAGE=registry.example.com/dovproxy
 ```
+
+`REF=<ref>` builds from another git ref instead of the tag.
 
 ## Test
 
