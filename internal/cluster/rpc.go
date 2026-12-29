@@ -164,6 +164,7 @@ func (n *Node) rpcHandler() http.Handler {
 	n.moreRPC(mux)
 	n.poolRPC(mux)
 	n.jobRPC(mux)
+	n.banRPC(mux)
 	return mux
 }
 

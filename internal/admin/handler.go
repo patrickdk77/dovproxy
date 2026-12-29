@@ -33,6 +33,8 @@ type Server struct {
 	// proxy has no doveadm client. It calls accepted once the request passes its
 	// checks, before the command runs; an error before that is the request's answer.
 	Doveadm func(ctx context.Context, req DoveadmRequest, accepted func(), emit func(DoveadmResult)) error
+	// Bans lists, adds and removes bans.
+	Bans Bans
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -162,6 +164,7 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusAccepted, struct{}{})
 	})
 	s.jobRoutes(mux)
+	s.banRoutes(mux)
 	return s.auth(mux)
 }
 

@@ -435,7 +435,7 @@ func (s *Session) sieveLogin(ctx context.Context, mech string, ir *string) bool 
 	}
 	if f != nil {
 		s.failed(f)
-		s.log.Info("authentication failed", "mech", mech, "user", f.user, "reason", f.res.String())
+		s.log.Info("authentication failed", "mech", mech, "user", f.user, "reason", f.reason())
 		return s.write(sieveFailLine(f)) != nil
 	}
 	t, err := s.afterAuth(ctx, user)

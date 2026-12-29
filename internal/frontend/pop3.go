@@ -306,7 +306,7 @@ func (s *Session) pop3Login(ctx context.Context, mech string, ir *string, hint s
 	}
 	if f != nil {
 		s.failed(f)
-		s.log.Info("authentication failed", "mech", mech, "user", cmp.Or(f.user, hint), "reason", f.res.String())
+		s.log.Info("authentication failed", "mech", mech, "user", cmp.Or(f.user, hint), "reason", f.reason())
 		return s.write(pop3FailLine(f)) != nil
 	}
 	t, err := s.afterAuth(ctx, user)

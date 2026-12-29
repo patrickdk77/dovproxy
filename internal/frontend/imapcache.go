@@ -90,15 +90,7 @@ func (s *Session) cacheFields() []string {
 // replays the cached OK, a miss continues it. A credential the client sent whole as the
 // initial response skips auth on a hit.
 func (s *Session) authCached(ctx context.Context, ac *cache.AuthCache, mech string, ir *string, io saslIO) (string, *authFail, error) {
-	need := 1
-	if mech == mechLOGIN {
-		need = 2
-	}
-	var steps []string
-	// An empty initial response is no LOGIN step: the mechanism asks for the user.
-	if ir != nil && (mech != mechLOGIN || *ir != "") {
-		steps = append(steps, *ir)
-	}
+	need, steps := saslSteps(mech, ir)
 	cached := func() (authclient.Reply, bool) {
 		rep, udb, ok := ac.GetLogin(ac.Key(mech, s.cacheFields(), steps))
 		// An entry stored before a reload that added or removed the sockets holds
@@ -166,11 +158,11 @@ func (s *Session) authCached(ctx context.Context, ac *cache.AuthCache, mech stri
 		resp, _, _ = strings.Cut(resp, "\x00")
 		if resp == "*" {
 			req.Cancel()
-			return "", &authFail{res: resAborted, text: "Authentication aborted by client."}, nil
+			return "", &authFail{res: resAborted, text: abortedMsg}, nil
 		}
 		if !isBase64(resp) {
 			req.Cancel()
-			return "", &authFail{res: resAuthFailedReason, text: "Invalid base64 in response"}, nil
+			return "", &authFail{res: resAuthFailedReason, text: badBase64Msg}, nil
 		}
 		steps = append(steps, resp)
 		if len(steps) == need {
@@ -186,6 +178,22 @@ func (s *Session) authCached(ctx context.Context, ac *cache.AuthCache, mech stri
 			return "", tempFail(), nil
 		}
 	}
+}
+
+// saslSteps is how many client responses make a credential of mech whole, as the auth
+// cache counts them, and the ones the initial response gives: two for LOGIN, the user
+// and the password, and one for the others. An empty initial response is no LOGIN
+// step: the mechanism asks for the user.
+func saslSteps(mech string, ir *string) (int, []string) {
+	need := 1
+	if mech == mechLOGIN {
+		need = 2
+	}
+	var steps []string
+	if ir != nil && (mech != mechLOGIN || *ir != "") {
+		steps = append(steps, *ir)
+	}
+	return need, steps
 }
 
 // dropCached drops user's auth cache entries and parked connections after a refused

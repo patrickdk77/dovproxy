@@ -39,6 +39,9 @@ type Config struct {
 	Jobs       Jobs    `yaml:"jobs"`
 	// Replicate is read by "dovproxy replicate" only; see LoadReplicate.
 	Replicate Replicate `yaml:"replicate"`
+	Bans      Bans      `yaml:"bans"`
+	// BansSet is whether the document has a bans block.
+	BansSet bool `yaml:"-"`
 }
 
 type Dovecot struct {
@@ -161,6 +164,7 @@ func Defaults() Config {
 		Moves:    movesDefaults(),
 		Failover: Failover{Confirm: ConfirmManual},
 		Fence:    fenceDefaults(),
+		Bans:     bansDefaults(),
 	}
 }
 
@@ -188,6 +192,7 @@ func Parse(data []byte) (*Config, error) {
 		return nil, errors.New("more than one YAML document")
 	}
 	c.ClusterSet = hasCluster(data)
+	c.BansSet = hasBans(data)
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
@@ -296,6 +301,7 @@ func (c *Config) validate() error {
 		}
 	}
 	c.validateSubmission(add)
+	c.validateBans(add)
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
 	}

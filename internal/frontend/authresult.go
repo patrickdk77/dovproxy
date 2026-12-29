@@ -24,10 +24,12 @@ const (
 	resAborted
 	resLoginDisabled
 	resAnonymousDenied
+	// resBanned is bans.reply ban, which each protocol answers as a temporary failure.
+	resBanned
 )
 
 var resNames = [...]string{"auth", "auth", "authz", "temp", "expired", "ssl-required",
-	"privacy", "unsupported", "syntax", "aborted", "nologin", "anonymous-denied"}
+	"privacy", "unsupported", "syntax", "aborted", "nologin", "anonymous-denied", "banned"}
 
 func (r authResult) String() string { return resNames[r] }
 
@@ -37,11 +39,25 @@ type authFail struct {
 	user string
 	// alert is imap-login's "* BAD [ALERT]" notice for a password sent in cleartext.
 	alert bool
+	// cred is a FAIL auth gave for a wrong credential, and ban the kind of the ban
+	// that refused the login.
+	cred bool
+	ban  string
+}
+
+// reason is what the log line of a refused login gives as its reason.
+func (f *authFail) reason() string {
+	if f.ban != "" {
+		return "banned:" + f.ban
+	}
+	return f.res.String()
 }
 
 const (
 	authFailedMsg = "Authentication failed."
 	authTempMsg   = "Temporary authentication failure."
+	abortedMsg    = "Authentication aborted by client."
+	badBase64Msg  = "Invalid base64 in response"
 )
 
 // hostname is my_hostname, the host name.
@@ -130,7 +146,7 @@ func imapFailLine(tag string, f *authFail) string {
 		}
 	case resAuthzFailed:
 		code = "AUTHORIZATIONFAILED"
-	case resTempFail:
+	case resTempFail, resBanned:
 		code = "UNAVAILABLE"
 	case resSSLRequired, resMechSSLRequired:
 		code = "PRIVACYREQUIRED"
@@ -152,7 +168,7 @@ func imapFailLine(tag string, f *authFail) string {
 // pop3FailLine follows pop3_client_auth_result and client_send_reply.
 func pop3FailLine(f *authFail) string {
 	switch f.res {
-	case resTempFail:
+	case resTempFail, resBanned:
 		return "-ERR [SYS/TEMP] " + f.text + "\r\n"
 	case resAuthFailed, resAuthFailedReason, resAuthzFailed, resPassExpired, resSSLRequired,
 		resLoginDisabled, resMechInvalid, resMechSSLRequired, resInvalidBase64:
@@ -167,7 +183,7 @@ func pop3FailLine(f *authFail) string {
 // sieveFailLine follows managesieve_client_auth_result.
 func sieveFailLine(f *authFail) string {
 	switch f.res {
-	case resTempFail:
+	case resTempFail, resBanned:
 		return sieveReply("NO", "TRYLATER", f.text)
 	case resSSLRequired:
 		return sieveReply("NO", "ENCRYPT-NEEDED", f.text)

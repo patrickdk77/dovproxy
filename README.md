@@ -17,6 +17,7 @@ What it does now:
 - Prometheus metrics on the admin port, and a Grafana dashboard in `deploy/grafana`
 - `/readyz` and `/healthz` on the admin port, and a drain on SIGTERM
 - `dovproxy replicate`, which keeps one storage server's mail in sync with a mirror using Dovecot events and `doveadm sync`, set up in the `replicate` block of `dovproxy.yaml`
+- login bans for users and address ranges that fail logins, and for ranges whose connections never log in, set in the `bans` block
 
 ## Build
 
@@ -32,7 +33,7 @@ docker build --build-arg BUILD_VERSION=<version> -t dovproxy:<version> .
 
 `make test` runs go vet and the unit tests with the race detector in the same container. `CGO_CPUS` picks the CPUs the container may use.
 
-The Valkey store's tests need a real Valkey. `DOVPROXY_TEST_VALKEY` names a standalone one with exactly one replica. One test detaches that replica with `REPLICAOF NO ONE`, then points it back at the `DOVPROXY_TEST_VALKEY` address, which the replica must reach. The test reaches the replica at the address the primary's `ROLE` reply lists, and skips if nothing answers there. `DOVPROXY_TEST_VALKEY_CLUSTER` names a one-node cluster that holds every slot and has no replica. `DOVPROXY_TEST_VALKEY_TLS` names one that takes only TLS and requires a client certificate, and `DOVPROXY_TEST_VALKEY_TLS_DIR` a directory inside the repository with its `ca.crt`, a `client.crt` and `client.key` from that CA, and an unrelated CA as `other.crt`. `DOVPROXY_TEST_VALKEY_MOVE` names a Valkey cluster of two primaries as `<first>,<second>`. The first holds every slot and has one replica. The second holds no slot and has no replica. Start both with `cluster-allow-replica-migration no`, so the second stays a primary when the test hands its slot back. `DOVPROXY_TEST_VALKEY_SENTINEL` names one sentinel with quorum 1, and `DOVPROXY_TEST_VALKEY_SENTINEL_SET` the set it watches, a primary with one replica. `DOVPROXY_TEST_VALKEY_SENTINEL_PASSWORD` is the sentinel's password and `DOVPROXY_TEST_VALKEY_SENTINEL_DATA_PASSWORD` the one the primary and the replica share, which must be different. These tests fail the set over and change both passwords, then set the old passwords back. One removes the set from the sentinel and adds it again with only its address, quorum 1 and `auth-pass`, so the set loses its other settings. A test whose variable is unset skips. `make test` passes none of them, so run them with `sh scripts/cgo.sh env DOVPROXY_TEST_VALKEY=<host:port> ... go test -run Valkey ./internal/cluster/`.
+The Valkey store's tests need a real Valkey. `DOVPROXY_TEST_VALKEY` names a standalone one with exactly one replica. One test detaches that replica with `REPLICAOF NO ONE`, then points it back at the `DOVPROXY_TEST_VALKEY` address, which the replica must reach. The test reaches the replica at the address the primary's `ROLE` reply lists, and skips if nothing answers there. `DOVPROXY_TEST_VALKEY_CLUSTER` names a one-node cluster that holds every slot and has no replica. `DOVPROXY_TEST_VALKEY_TLS` names one that takes only TLS and requires a client certificate, and `DOVPROXY_TEST_VALKEY_TLS_DIR` a directory inside the repository with its `ca.crt`, a `client.crt` and `client.key` from that CA, and an unrelated CA as `other.crt`. `DOVPROXY_TEST_VALKEY_MOVE` names a Valkey cluster of two primaries as `<first>,<second>`. The first holds every slot and has one replica. The second holds no slot and has no replica. Start both with `cluster-allow-replica-migration no`, so the second stays a primary when the test hands its slot back. `DOVPROXY_TEST_VALKEY_SENTINEL` names one sentinel with quorum 1, and `DOVPROXY_TEST_VALKEY_SENTINEL_SET` the set it watches, a primary with one replica. `DOVPROXY_TEST_VALKEY_SENTINEL_PASSWORD` is the sentinel's password and `DOVPROXY_TEST_VALKEY_SENTINEL_DATA_PASSWORD` the one the primary and the replica share, which must be different. These tests fail the set over and change both passwords, then set the old passwords back. One removes the set from the sentinel and adds it again with only its address, quorum 1 and `auth-pass`, so the set loses its other settings. A test whose variable is unset skips. `make test` passes none of them, so run them with `sh scripts/cgo.sh env DOVPROXY_TEST_VALKEY=<host:port> ... go test -run Valkey ./internal/cluster/`. The bans' Valkey tests, `-run BansValkey`, read `DOVPROXY_TEST_VALKEY` and `DOVPROXY_TEST_VALKEY_CLUSTER` and need no replica.
 
 ## Run
 
@@ -408,6 +409,97 @@ jobs:
 - `per_backend` is how many users run at once on one backend, 4 by default.
 
 The command runs on the user's backend, and again on a backend of each other pool that holds the user's mail, such as the mirror pool. The leader skips a user that is being moved and tries it again at the end of the run. Jobs reach the backends' doveadm servers on the first doveadm listener in dovecot.conf without `ssl` and `haproxy`, with the `doveadm_password` dovecot.conf gives, and a load with a job and no such listener fails. Like the doveadm proxy, jobs need `dovecot.auth.userdb_socket`. `dovproxyctl job list`, `job run <name>`, `job status <name>` and `job history [<name>]` show and start the runs.
+
+## Login bans
+
+The `bans` block bans users and client address ranges that fail logins, and ranges whose connections never log in. Without the block dovproxy bans nothing. A `bans` key turns bans on even with no value, and every key it leaves out takes its default.
+
+```yaml
+bans:
+  whitelist: [192.0.2.0/24, "2001:db8::/48"]
+  reply: fail              # fail | ban | close
+  forwarded_ip: true
+  prefix:
+    ipv4: 32
+    ipv6: 64
+  known_good:
+    keep: 30d
+    prefix:
+      ipv4: 32
+      ipv6: 64
+    max_per_user: 100
+  user:
+    failures: 10
+    window: 15m
+    ban: 30m
+    skip_known_good: true
+  ip:
+    failures: 20
+    users: 3
+    window: 15m
+    ban: 1h
+    skip_known_good: true
+  driveby:
+    connections: 50
+    window: 10m
+    ban: 1h
+  valkey:
+    prefix: "dovproxy:bans:"
+```
+
+Each value above is the default, except `whitelist`, which is empty unless set. Durations take Go's units and Prometheus's `d`, `w` and `y`, such as `30d` or `1d12h`.
+
+- A failed login is a login auth answered with a FAIL that carries no failure code. Dovecot answers a wrong password and an unknown user this way. A `code=temp_fail` reply, `code=user_disabled` for a disabled account, any other code that login-common knows, a `nologin` reply and a login a ban refused don't count.
+- A drive-by is an IMAP, POP3, ManageSieve or submission connection that ends with no login that auth answered and none that a ban refused. It failed its TLS handshake, or it got the greeting and then timed out, broke the protocol, closed, or tried a login that auth never answered, such as an aborted AUTHENTICATE or one with an unknown mechanism. A connection the proxy ended doesn't count, and neither does one that never got the greeting because auth was down. A connection whose PROXY header has the LOCAL command doesn't count either, since load balancers send their health checks that way. LMTP and doveadm count nothing. Put load balancers and monitoring hosts in `whitelist`, because any other check that connects and closes is a drive-by.
+- With `forwarded_ip`, the address that counts is the one a trusted host forwards. That is the source in a PROXY header from a host in `haproxy_trusted_networks`, or `x-originating-ip` in IMAP `ID` or `ADDR` in `XCLIENT` from a host in `login_trusted_networks`. A host that forwards nothing counts as itself. Without `forwarded_ip`, the connecting address counts. A ban covers the first `prefix.ipv4` or `prefix.ipv6` bits of the address.
+- `user.failures` failed logins for one user within `user.window` ban that user for `user.ban`. The user is the name in auth's FAIL reply. `ip.failures` failed logins from one range within `ip.window`, for at least `ip.users` users, ban the range for `ip.ban`. `driveby.connections` drive-bys from one range within `driveby.window` ban the range for `driveby.ban`. Set `failures` or `connections` to 0 to turn a rule off.
+- A login that auth accepts and no ban refuses marks its user known good from the `known_good.prefix` range of its address, for `known_good.keep`. Being known good never skips auth. With `user.skip_known_good`, a user ban lets the user in from their known-good ranges. With `ip.skip_known_good`, an ip or drive-by ban lets in the users known good from that range. Each user keeps at most `known_good.max_per_user` pairs, and a new pair past that drops the user's oldest. 0 sets no limit. The limit holds in the Raft table and without a cluster block. In Valkey each pair expires on its own, so the limit doesn't apply there.
+- dovproxy never counts an address in `whitelist`, and no ban refuses a login from one, a user ban included.
+- `reply` sets what a refused login gets. `fail` sends the normal authentication failure. `ban` sends a temporary failure with the text `Temporarily banned.`, as IMAP `NO [UNAVAILABLE]`, POP3 `-ERR [SYS/TEMP]`, ManageSieve `NO (TRYLATER)` and submission `454 4.7.0`. `close` closes the connections of a range an ip or drive-by ban covers, before TLS and before the greeting, so it turns away known-good users too. Under `close` a user ban answers as `fail` does.
+- A refused login's reply waits until Dovecot's `auth_failure_delay` has passed since the client sent the last line of the login, or since auth accepted it, as auth holds its own FAIL. A login a ban refuses before auth still gets the challenges auth would send first: LOGIN's `Username:` and `Password:` prompts, or one empty challenge for another mechanism without an initial response. The client can't tell a ban from a wrong password by the timing or by the exchange. dovproxy reads `auth_failure_delay` for each protocol through doveconf when the `bans` block is present, and again at each reload.
+
+dovproxy checks a login's range before the auth cache and auth. If `ip.skip_known_good` is off, or no user is known good from the range, it refuses the login without asking auth. Otherwise it asks auth or the auth cache who the user is, and refuses the login unless that user is known good there. dovproxy has no code for any SASL mechanism, so it learns the user only from the answer of auth or the auth cache. It checks a user ban at that point, before the session cache. A ban that covers the login then refuses whatever auth answered, except a temporary failure, which passes through. That includes a right password, an OK with `nologin` and a FAIL with any code. The refusal waits `auth_failure_delay` from auth's answer, unless auth's FAIL already took that long, so a right password and a wrong one answer after about the same time.
+
+Without Valkey, each proxy counts in its own memory. A count that reaches its limit commits one ban through Raft, with its kind, target, end time and counts. Every proxy enforces the ban, it survives a restart, and it ends by itself at its end time. An attacker spread over N proxies gets up to N times the attempts before the first ban. Known-good pairs go through Raft too. A proxy commits a pair the first time it sees it, and again once its entry is older than half of `known_good.keep`. The leader dates each ban, unban and known-good command with its own clock. A table keeps an ended ban or pair for a day after its end before it drops it, and a lookup always uses the entry's own end. Without a cluster block, the bans and the pairs live in the proxy's memory and a restart clears them.
+
+With `cluster.raft.store: valkey`, the counts and the known-good pairs live in that Valkey under `valkey.prefix`, with the store's connection settings, so every proxy counts against the same numbers. The bans still go through Raft. A Valkey call waits at most `timeout.command`, and once 64 calls are waiting, new ones fail at once. Those refused calls don't mark Valkey as down in the log. A failed call counts nothing, and a known-good lookup that fails is a miss. Counting and marking run in the background and never hold up a login. Each key is a sorted set, and each command touches one key, so the keys work on a Valkey cluster:
+
+| Key after `valkey.prefix` | Members | Score | Expires |
+|---|---|---|---|
+| `fail:user:<user>` | one per failed login | Unix milliseconds | `user.window` after the last |
+| `fail:ip:<range>` | one per failed login | Unix milliseconds | `ip.window` after the last |
+| `users:ip:<range>` | the users those failures named | their last failure | `ip.window` after the last |
+| `driveby:<range>` | one per drive-by | Unix milliseconds | `driveby.window` after the last |
+| `good:<range>` | the users known good from the range | their last login | `known_good.keep` after the last |
+
+`<range>` is the network in CIDR form, such as `192.0.2.10/32` or `2001:db8::/64`. A count keeps at most its limit of members, and a ban deletes the counts of its target. The Valkey user needs ZADD, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZCARD, ZSCORE, ZCOUNT, PEXPIRE and DEL on these keys. This adds them to the store's user from above:
+
+```
+ACL SETUSER dovproxy ~dovproxy:bans:* +zadd +zremrangebyscore +zremrangebyrank +zcard +zscore +zcount +pexpire +del
+```
+
+The cluster's leader logs `ban started` when it commits a ban, with its kind, target, start, end, counts and source, the proxy that counted it. Without a cluster block the proxy logs it. The leader logs `ban ended` once the end passes, and the proxy that serves `dovproxyctl ban remove` logs it with `reason=removed`. A refused login's `authentication failed` line has `reason=banned:<kind>`. No ban metric has a user label:
+
+- `dovproxy_ban_failures_total` counts failed logins by the rule that counted them, user or ip
+- `dovproxy_ban_drivebys_total` counts drive-bys by protocol and reason
+- `dovproxy_bans_started_total` counts bans by kind, on the leader that committed each one, or on the proxy without a cluster block
+- `dovproxy_bans_active` is the bans that hold now, by kind
+- `dovproxy_ban_refusals_total` counts refused logins, and connections `close` turned away, by protocol and kind
+- `dovproxy_ban_known_good_total` counts logins a ban let through as known good, by protocol and kind
+
+The Login bans row of the Grafana dashboard has a panel for each.
+
+```
+dovproxyctl ban list
+dovproxyctl ban add ip 192.0.2.7 1h
+dovproxyctl ban add ip 198.51.100.0/24 30d
+dovproxyctl ban add user alice@example.com 2h
+dovproxyctl ban remove ip 192.0.2.7
+```
+
+An address takes the `prefix` bits. A network in CIDR form keeps its prefix length, with its host bits cleared and an IPv4-mapped network written as IPv4. `ban add` on a target that is already banned keeps the later end. `ban remove ip` ends the range's ip and drive-by bans. While bans are off, the commands answer 404.
+
+In a cluster, add the `bans` block only once every proxy runs a version with bans. An older leader refuses ban commits, and an older follower leaves bans and known-good pairs out of its table and its snapshots.
 
 ## License
 

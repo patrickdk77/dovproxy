@@ -144,6 +144,8 @@ func fakeDoveconf(args []string) int {
 			"managesieve_notify_capability = \nmanagesieve_extlists_capability = \nimap_id_send {\n  name = Dovecot\n}\n")
 	case strings.HasSuffix(q, " auth_proxy_self"):
 		fmt.Println("auth_proxy_self = " + os.Getenv(fakeEnv+"_PROXYSELF"))
+	case strings.HasSuffix(q, " auth_failure_delay"):
+		fmt.Println("auth_failure_delay = 2 secs")
 	case strings.HasPrefix(q, "-P -f protocol=doveadm") && strings.HasSuffix(q, " haproxy_timeout"):
 		fmt.Print("haproxy_trusted_networks = \nhaproxy_timeout = 3 secs\n")
 	case strings.HasPrefix(q, "-P -f protocol=doveadm") && strings.HasSuffix(q, " doveadm_allowed_commands"):

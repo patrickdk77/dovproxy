@@ -301,7 +301,7 @@ func (s *Session) imapLogin(ctx context.Context, tag, mech string, ir *string, h
 	}
 	if f != nil {
 		s.failed(f)
-		s.log.Info("authentication failed", "mech", mech, "user", cmp.Or(f.user, hint), "reason", f.res.String())
+		s.log.Info("authentication failed", "mech", mech, "user", cmp.Or(f.user, hint), "reason", f.reason())
 		return s.write(imapFailLine(tag, f)) != nil
 	}
 	t, err := s.afterAuth(ctx, user)

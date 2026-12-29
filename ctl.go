@@ -56,6 +56,11 @@ commands:
   job run <name>                 start a run of a job now
   job status <name>              a job's run in progress and its last run
   job history [<name>]           the ended runs, newest first
+  ban list                       the bans that hold now
+  ban add ip|user <target> <duration>
+                                 ban an address, a network or a user, such as ban add ip
+                                 192.0.2.1 1h; an address takes the bans.prefix bits
+  ban remove ip|user <target>    end the bans of an address, a network or a user
   doveadm [--backend <id>] [-u <user or mask> | -A] <command> [<args>]
                                  run a doveadm command through the proxy; flags for
                                  dovproxyctl go before the word doveadm
@@ -209,6 +214,8 @@ func (c *ctl) run(pos []string) error {
 		return c.call(http.MethodPost, "/api/v1/proxy/drain", nil, nil, func(p *printer) { p.println("draining") })
 	case pos[0] == "job":
 		return c.runJob(pos)
+	case pos[0] == "ban":
+		return c.runBan(pos)
 	}
 	return c.runBackends(pos)
 }

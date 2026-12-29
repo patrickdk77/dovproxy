@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dovproxy/internal/bans"
 	"dovproxy/internal/jobstate"
 	"dovproxy/internal/route"
 
@@ -43,6 +44,11 @@ const (
 	opTerm = "term"
 	// opJob changes the scheduled jobs' run state.
 	opJob = "job"
+	// opBan starts or extends a ban, opUnban removes bans, and opGood stores a
+	// known-good pair.
+	opBan   = "ban"
+	opUnban = "unban"
+	opGood  = "good"
 )
 
 type command struct {
@@ -56,6 +62,7 @@ type command struct {
 	P         *poolCmd     `json:"p,omitempty"`
 	W         *wantRec     `json:"w,omitempty"`
 	Job       *jobstate.Op `json:"job,omitempty"`
+	Ban       *banOp       `json:"ban,omitempty"`
 }
 
 // Result is the FSM's answer to one command.
@@ -75,6 +82,8 @@ type Result struct {
 	Err         string
 	// Job is a job op's answer.
 	Job jobstate.Result
+	// Removed counts the bans an unban removed that held at its time.
+	Removed int
 }
 
 // Change is one user's assignment before and after a command. Had is false for a user
@@ -100,6 +109,11 @@ type FSM struct {
 	pools     poolTable
 	view      *PoolView
 	jobs      *jobstate.State
+	bans      *bans.Set
+	good      *bans.GoodSet
+	// bansPruned and goodPruned are the times of the last commands that dropped the
+	// ended bans and known-good pairs.
+	bansPruned, goodPruned time.Time
 
 	applied atomic.Uint64
 	wmu     sync.Mutex
@@ -113,11 +127,15 @@ type FSM struct {
 	OnFlush func(backend, reason string)
 	// OnKick gets a user an admin kicked.
 	OnKick func(user string)
+	// OnBanStart gets each ban a command started, with the term of its entry, before
+	// the entry counts as applied.
+	OnBanStart func(b bans.Ban, term uint64)
 }
 
 func NewFSM() *FSM {
 	f := &FSM{users: map[string]Assignment{}, byBackend: map[string]int{}, wake: make(chan struct{}),
-		backends: map[string]*BackendRow{}, moves: map[string]*Move{}, pools: newPoolTable(), wants: map[string]wantRec{}, jobs: &jobstate.State{}}
+		backends: map[string]*BackendRow{}, moves: map[string]*Move{}, pools: newPoolTable(), wants: map[string]wantRec{}, jobs: &jobstate.State{},
+		bans: bans.NewSet(), good: bans.NewGoodSet()}
 	f.refreshPools()
 	return f
 }
@@ -157,6 +175,9 @@ func (f *FSM) Apply(l *raft.Log) any {
 		return &Result{Err: fmt.Sprintf("bad command: %v", err)}
 	}
 	res, changes, sigs := f.apply(c, l.Index)
+	if c.Op == opBan && res.Changed && f.OnBanStart != nil {
+		f.OnBanStart(*c.Ban.Ban, l.Term)
+	}
 	f.setApplied(l.Index)
 	if len(changes) > 0 && f.OnChange != nil {
 		f.OnChange(changes)
@@ -255,6 +276,8 @@ func (f *FSM) applyLocked(c command, idx uint64) (*Result, []Change, []fsmSignal
 		}
 		f.setWant(user, c.W)
 		return &Result{}, nil, nil
+	case opBan, opUnban, opGood:
+		return f.applyBan(c)
 	}
 	return f.applyTable(c, user, idx)
 }
@@ -323,6 +346,10 @@ type snapshotData struct {
 	Pools       *poolTable             `json:"pools,omitempty"`
 	Wants       map[string]wantRec     `json:"wants,omitempty"`
 	Jobs        *jobstate.State        `json:"jobs,omitempty"`
+	Bans        []bans.Ban             `json:"bans,omitempty"`
+	KnownGood   []bans.Good            `json:"known_good,omitempty"`
+	BansPruned  time.Time              `json:"bans_pruned,omitzero"`
+	GoodPruned  time.Time              `json:"good_pruned,omitzero"`
 }
 
 type fsmSnapshot struct{ data snapshotData }
@@ -331,7 +358,8 @@ func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	return &fsmSnapshot{data: snapshotData{Index: f.applied.Load(), Generation: f.gen, Users: maps.Clone(f.users), MaxLeaseTTL: f.maxTTL,
-		Backends: f.backendsCopy(), Moves: f.movesCopy(), Pools: f.pools.clone(), Wants: maps.Clone(f.wants), Jobs: f.jobs.Clone()}}, nil
+		Backends: f.backendsCopy(), Moves: f.movesCopy(), Pools: f.pools.clone(), Wants: maps.Clone(f.wants), Jobs: f.jobs.Clone(),
+		Bans: f.bans.List(), KnownGood: f.good.List(), BansPruned: f.bansPruned, GoodPruned: f.goodPruned}}, nil
 }
 
 func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) error {
@@ -367,6 +395,9 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	if f.jobs == nil {
 		f.jobs = &jobstate.State{}
 	}
+	f.bans.Load(d.Bans)
+	f.good.Load(d.KnownGood)
+	f.bansPruned, f.goodPruned = d.BansPruned, d.GoodPruned
 	f.mu.Unlock()
 	f.setApplied(d.Index)
 	if f.OnReset != nil {

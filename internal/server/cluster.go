@@ -247,6 +247,7 @@ func (s *Server) adminAPI() http.Handler {
 		Drain:   s.Drain,
 		Log:     s.Log,
 		Doveadm: s.adminDoveadm,
+		Bans:    s.bans,
 	}
 	if s.cluster != nil {
 		a.Cluster = s.cluster

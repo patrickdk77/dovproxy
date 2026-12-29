@@ -26,6 +26,7 @@ import (
 
 	"dovproxy/internal/authclient"
 	"dovproxy/internal/backend"
+	"dovproxy/internal/bans"
 	"dovproxy/internal/cache"
 	"dovproxy/internal/cluster"
 	"dovproxy/internal/config"
@@ -121,6 +122,10 @@ type Server struct {
 	drainOnce sync.Once
 	jobs      *jobs.Scheduler
 	stopJobs  func()
+
+	// bans outlives reloads; bansValkey is its Valkey with cluster.raft.store valkey.
+	bans       *bans.Engine
+	bansValkey *cluster.BansValkey
 
 	// logins and doveadmInFlight count the logins and the doveadm commands in progress
 	// for each user, which a move's stop step waits for.
@@ -288,6 +293,11 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	if err != nil {
 		return err
 	}
+	if s.bans == nil {
+		if err = s.startBans(cfg); err != nil {
+			return err
+		}
+	}
 
 	s.mu.Lock()
 	old := s.cfg
@@ -362,7 +372,9 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 		DirectHosts:    s.directHosts,
 		LMTP:           s.serveLMTP,
 		Logins:         &s.logins,
+		Bans:           s.bans,
 	})
+	s.applyBans(cfg)
 	s.applyLMTP(cfg, lmtpServed(snap))
 	s.fcfg.Store(fcfg)
 	s.doveadm.SetConfig(dcfg)
@@ -858,6 +870,17 @@ func LoadDovecot(ctx context.Context, cfg *config.Config, log *slog.Logger, wrap
 				return nil, nil, Loaded{}, err
 			}
 			fcfg.ProxySelf = self
+		}
+		if cfg.BansOn() != nil {
+			delays, n, err := authFailureDelay(ctx, sc, snap)
+			snap.Runs += n
+			if sc.restart(log) {
+				continue
+			}
+			if err != nil {
+				return nil, nil, Loaded{}, err
+			}
+			fcfg.AuthFailureDelay = delays
 		}
 		fcfg.DirectTLS = frontend.NewDirectTLS(doveconf.ExecRunner{Path: cfg.Dovecot.Doveconf, Config: cfg.Dovecot.Config})
 		fcfg.Submission = frontend.NewSubmissionConfig(snap, cfg.Submission)
@@ -1542,6 +1565,7 @@ func (s *Server) Close() {
 	if s.stopJobs != nil {
 		s.stopJobs()
 	}
+	s.stopBans()
 	if s.cluster != nil {
 		s.cluster.Close()
 	}

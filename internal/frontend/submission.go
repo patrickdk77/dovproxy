@@ -156,7 +156,7 @@ func (s *Session) smtpEHLO(ctx context.Context) string {
 // smtpFailLine follows submission_client_auth_result.
 func smtpFailLine(f *authFail) string {
 	switch f.res {
-	case resTempFail:
+	case resTempFail, resBanned:
 		return smtpReply(454, "4.7.0", f.text)
 	case resAborted:
 		if f.text == badAuth || f.text == badTooLong {
@@ -514,7 +514,7 @@ func (s *Session) smtpAuth(ctx context.Context, st *smtpState, params string) (s
 	}
 	if f != nil {
 		s.failed(f)
-		s.log.Info("authentication failed", "mech", mech, "user", f.user, "reason", f.res.String())
+		s.log.Info("authentication failed", "mech", mech, "user", f.user, "reason", f.reason())
 		return smtpFailLine(f), false
 	}
 	if s.cfg.Submission.Mode != modeBackend {

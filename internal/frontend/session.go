@@ -27,6 +27,7 @@ import (
 
 	"dovproxy/internal/authclient"
 	"dovproxy/internal/backend"
+	"dovproxy/internal/bans"
 	"dovproxy/internal/cache"
 	"dovproxy/internal/config"
 	"dovproxy/internal/doveconf"
@@ -82,6 +83,8 @@ type Deps struct {
 	// Logins counts each user's logins from their route to the end of the backend login
 	// and the route check after it.
 	Logins *route.InFlight
+	// Bans bans users and address ranges; nil bans nothing.
+	Bans *bans.Engine
 }
 
 type Config struct {
@@ -103,6 +106,9 @@ type Config struct {
 	SSLSet map[*doveconf.Settings]*doveconf.Settings
 	// ProxySelf are the addresses of auth_proxy_self for each protocol.
 	ProxySelf map[string][]netip.Addr
+	// AuthFailureDelay is auth_failure_delay for each protocol, which a ban refusal
+	// keeps; the load reads it with a bans block only.
+	AuthFailureDelay map[string]time.Duration
 	// DirectTLS has the settings of TLS to a direct host.
 	DirectTLS *DirectTLS
 	// LMTPSSLDisabled is what each lmtp process logs at its start where its base ssl
@@ -376,6 +382,19 @@ type Session struct {
 	authAnswer string
 	authStart  time.Time
 	authTook   time.Duration
+	// banWait is the kind of a range ban that refuses the login unless auth names a
+	// user known good from the address, and banClosed a connection bans.reply close
+	// turned away. banFrom is when the login command or its last SASL response
+	// arrived, and authAt when auth or the auth cache answered it.
+	banWait         string
+	banClosed       bool
+	banFrom, authAt time.Time
+	// loginAnswered is a login that auth or the auth cache answered, that got a
+	// temporary failure, or that a ban refused; haproxyLocal is a PROXY header with the
+	// LOCAL command.
+	loginAnswered, haproxyLocal bool
+	// byeCh closes when Bye ends the session.
+	byeCh chan struct{}
 
 	// allocated is a client past client_alloc and client_init_ssl.
 	allocated atomic.Bool
@@ -429,7 +448,7 @@ func (c *bufConn) Read(b []byte) (int, error) { return c.r.Read(b) }
 
 func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn) {
 	out := &progressConn{Conn: raw}
-	s := &Session{d: d, cfg: cfg, ln: ln, raw: out, out: out, conn: out, id: newSessionID()}
+	s := &Session{d: d, cfg: cfg, ln: ln, raw: out, out: out, conn: out, id: newSessionID(), byeCh: make(chan struct{})}
 	timeout := cfg.PreLoginTimeout
 	if timeout <= 0 {
 		timeout = preLoginTimeout
@@ -450,6 +469,7 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 	defer func() {
 		if !s.loggedInOnce && ln.Proto != protoLMTP {
 			d.Metrics.ClosedBefore(ln.Proto, s.closedReason(greeted))
+			s.driveBy(greeted)
 		}
 	}()
 	s.log = d.Log.With("session", s.id, "proto", ln.Proto, "listener", ln.Name, "rip", doveconf.IPString(s.realClient.Addr()))
@@ -520,6 +540,7 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 			s.log = s.log.With("client", s.client.String())
 		}
 		s.haproxied = true
+		s.haproxyLocal = h.Local
 		s.proxyTLS = h.SSL
 		s.proxySSLVersion, s.proxySSLCipher = h.SSLVersion, h.SSLCipher
 		s.haproxyCert = h.SSLCertValid
@@ -552,6 +573,9 @@ func Serve(ctx context.Context, d *Deps, cfg *Config, ln Listener, raw net.Conn)
 	s.source = s.client.Addr()
 	if ln.Proto == protoLMTP {
 		s.serveLMTP(ctx)
+		return
+	}
+	if s.banClose() {
 		return
 	}
 	if err := checkSettings(s.st); err != nil {
@@ -1615,7 +1639,30 @@ func (s *Session) authBegin(ctx context.Context, name string, private bool) (str
 	return m.Name, nil
 }
 
+// authenticate runs a login's SASL exchange with the ban checks around it. A ban
+// refusal before auth gets the challenges auth would send first, and every ban
+// refusal waits for auth_failure_delay as auth's FAIL does.
 func (s *Session) authenticate(ctx context.Context, mech string, ir *string, io saslIO) (string, *authFail, error) {
+	s.banFrom = time.Now()
+	if f := s.banBefore(); f != nil {
+		if rf, err := s.banSteps(mech, ir, io); err != nil || rf != nil {
+			return "", rf, err
+		}
+		s.loginAnswered = true
+		return "", f, s.banHold(ctx, s.banFrom)
+	}
+	user, f, err := s.authExchange(ctx, mech, ir, banIO{io, s})
+	if err != nil {
+		return user, f, err
+	}
+	user, f, hold := s.banAfter(user, f)
+	if !hold.IsZero() {
+		err = s.banHold(ctx, hold)
+	}
+	return user, f, err
+}
+
+func (s *Session) authExchange(ctx context.Context, mech string, ir *string, io saslIO) (string, *authFail, error) {
 	s.authFromCache, s.cachedUserdb, s.authReq, s.cachePut = false, cache.Userdb{}, nil, nil
 	s.authAnswer = ""
 	defer func() {
@@ -1676,11 +1723,11 @@ func (s *Session) authenticate(ctx context.Context, mech string, ir *string, io 
 		resp, _, _ = strings.Cut(resp, "\x00")
 		if resp == "*" {
 			req.Cancel()
-			return "", &authFail{res: resAborted, text: "Authentication aborted by client."}, nil
+			return "", &authFail{res: resAborted, text: abortedMsg}, nil
 		}
 		if !isBase64(resp) {
 			req.Cancel()
-			return "", &authFail{res: resAuthFailedReason, text: "Invalid base64 in response"}, nil
+			return "", &authFail{res: resAuthFailedReason, text: badBase64Msg}, nil
 		}
 		rep, err = req.Continue(ctx, resp, cb...)
 		cb = nil
@@ -1694,12 +1741,14 @@ func (s *Session) authenticate(ctx context.Context, mech string, ir *string, io 
 // answered records auth's answer to a login and the round trip up to it.
 func (s *Session) answered(kind string) {
 	s.authAnswer, s.authTook = kind, time.Since(s.authStart)
+	s.authAt, s.loginAnswered = time.Now(), true
 }
 
 // failed records a refused login and counts the refusals the client sees as temporary.
 func (s *Session) failed(f *authFail) {
 	s.authTried, s.authFailed = true, true
 	if f.res == resTempFail {
+		s.loginAnswered = true
 		s.d.Metrics.TempFailure(s.ln.Proto, "auth")
 	}
 }
@@ -1708,6 +1757,8 @@ func (s *Session) failed(f *authFail) {
 // got the greeting.
 func (s *Session) closedReason(greeted bool) string {
 	switch {
+	case s.banClosed:
+		return "banned"
 	case s.tlsFailed:
 		return "tls_handshake"
 	case s.authFailed:
@@ -1835,6 +1886,7 @@ func (s *Session) authFAIL(rep authclient.Reply) *authFail {
 	s.parseUserArgs(rep)
 	f := mapFail(rep)
 	f.user, _ = rep.Get("user")
+	f.cred = credentialFail(rep)
 	s.dropCached(f.user)
 	orig, _ := rep.Get("original_user")
 	s.dropCached(orig)
@@ -2282,6 +2334,9 @@ func (s *Session) Bye() {
 	}
 	s.byeAt.Store(time.Now().UnixNano())
 	s.bye.Store(true)
+	if s.byeCh != nil {
+		close(s.byeCh)
+	}
 	if s.phase == phaseSpliced {
 		if s.backend != nil {
 			_ = s.backend.SetReadDeadline(time.Unix(1, 0))

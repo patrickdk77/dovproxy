@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dovproxy/internal/bans"
 	"dovproxy/internal/config"
 	"dovproxy/internal/route"
 
@@ -147,6 +148,8 @@ type Node struct {
 
 	dovecotRefused refusalLog
 
+	banStarted atomic.Pointer[func(bans.Ban)]
+
 	m *nodeMetrics
 }
 
@@ -175,6 +178,7 @@ func New(o Options) (*Node, error) {
 	cl := o.Config
 	n.cfg.Store(&cl)
 	n.fsm.OnChange, n.fsm.OnReset, n.fsm.OnFlush, n.fsm.OnKick = o.OnChange, o.OnReset, o.OnFlush, o.OnKick
+	n.fsm.OnBanStart = n.banStart
 	n.set.Store(settingsOf(o.Backends, o.DNS, o.Probe, o.Moves, o.Failover))
 	n.conf = o.Confirmer
 	n.keeper = &keeper{ttl: n.ttl, renew: n.renew, applied: n.fsm.WaitApplied, now: time.Now}
