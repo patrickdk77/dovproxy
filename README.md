@@ -32,6 +32,8 @@ make push VERSION=1.2.3 IMAGE=registry.example.com/dovproxy
 
 `REF=<ref>` builds from another git ref instead of the tag.
 
+Each release has a static binary for linux/amd64 and linux/arm64 on the releases page. It can't load OpenSSL provider modules, so an `ssl_crypto_device` such as `legacy` needs the binary from the image.
+
 ## Test
 
 `make test` runs go vet and the unit tests with the race detector in the same container. `CGO_CPUS` picks the CPUs the container may use.

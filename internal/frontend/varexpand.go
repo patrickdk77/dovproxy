@@ -1,7 +1,7 @@
 package frontend
 
 import (
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // Dovecot's guid128 takes SHA-1 of the hostname
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -1001,7 +1001,7 @@ func guid128Generate() [16]byte {
 	binary.LittleEndian.PutUint32(g[0:], uint32(int64(guid128TS.Nanosecond())&0xffffffff))
 	binary.LittleEndian.PutUint32(g[4:], uint32(guid128TS.Unix()&0xffffffff))
 	binary.LittleEndian.PutUint32(g[8:], uint32(int64(os.Getpid())&0xffffffff))
-	h := sha1.Sum([]byte(hostname))
+	h := sha1.Sum([]byte(hostname)) //nolint:gosec // Dovecot's guid128 takes SHA-1 of the hostname
 	copy(g[12:], h[len(h)-4:])
 	return g
 }

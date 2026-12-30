@@ -1,7 +1,7 @@
 package frontend
 
 import (
-	"crypto/md5"
+	"crypto/md5" //nolint:gosec // ssl_ja3_hash is an MD5 hash
 	"crypto/tls"
 	"encoding/hex"
 	"strings"
@@ -11,7 +11,7 @@ import (
 
 // ja3Hash is what sasl_proxy_auth_request_info_fill sends as ssl_ja3_hash.
 func ja3Hash(s string) string {
-	h := md5.Sum([]byte(s))
+	h := md5.Sum([]byte(s)) //nolint:gosec // ssl_ja3_hash is an MD5 hash
 	return hex.EncodeToString(h[:])
 }
 

@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"crypto/ecdh"
-	"crypto/md5"
+	"crypto/md5" //nolint:gosec // ssl_ja3_hash is an MD5 hash
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
@@ -289,7 +289,7 @@ func TestJA3(t *testing.T) {
 	if r, err := p.Feed(hello); r != ossl.ProbeName || err != nil {
 		t.Fatalf("probe: %v %v", r, err)
 	}
-	want := fmt.Sprintf("\tssl_ja3_hash=%x\t", md5.Sum([]byte(p.JA3())))
+	want := fmt.Sprintf("\tssl_ja3_hash=%x\t", md5.Sum([]byte(p.JA3()))) //nolint:gosec // ssl_ja3_hash is an MD5 hash
 	if a := s.auth.find("AUTH\t"); !strings.Contains(a+"\t", want) {
 		t.Errorf("auth request %q, want %q", a, want)
 	}

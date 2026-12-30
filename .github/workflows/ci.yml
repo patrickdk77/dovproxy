@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.27"
+
+# dovproxy links OpenSSL 3.5 through cgo, so every job runs its Go commands in
+# golang:1.27-alpine3.25 through scripts/cgo.sh. That needs docker, which
+# ubuntu-slim lacks. scripts/cgo.sh mounts the host's Go caches, hence setup-go.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      # make test's -timeout 30m: internal/server alone took 26m on four dedicated cores
+      - run: CGO_CPUS="0-$(($(nproc) - 1))" sh scripts/cgo.sh sh -c 'go vet ./... && go test -race -count=1 -timeout 90m ./...'
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - run: CGO_CPUS="0-$(($(nproc) - 1))" sh scripts/cgo.sh sh -c 'GOBIN=/tmp/bin go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 && /tmp/bin/golangci-lint config verify && /tmp/bin/golangci-lint run --timeout 30m ./...'
+
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - run: CGO_CPUS="0-$(($(nproc) - 1))" sh scripts/cgo.sh go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
