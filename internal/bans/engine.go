@@ -34,7 +34,8 @@ type Engine struct {
 	Counts  Counter
 	// Leader reports whether this proxy logs the ends of bans; nil logs every one.
 	Leader func() bool
-	// Timeout bounds a known-good lookup on a login's path; 0 sets no bound.
+	// Timeout bounds the known-good lookups on one login's path, all of them together;
+	// 0 sets no bound.
 	Timeout time.Duration
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
@@ -71,7 +72,8 @@ func (e *Engine) now() time.Time {
 	return time.Now()
 }
 
-// SetConfig applies a loaded bans block; nil turns bans off.
+// SetConfig applies a loaded bans block; nil turns bans off. A block that turns bans on
+// first syncs a Syncer table once.
 func (e *Engine) SetConfig(b *config.Bans) {
 	e.init()
 	if b == nil {
@@ -79,6 +81,9 @@ func (e *Engine) SetConfig(b *config.Bans) {
 		return
 	}
 	c := *b
+	if e.cfg.Load() == nil {
+		e.syncTable()
+	}
 	e.cfg.Store(&c)
 }
 
@@ -142,30 +147,42 @@ func skip(c *config.Bans, a netip.Addr) bool {
 	return false
 }
 
-func (e *Engine) lookupCtx() (context.Context, context.CancelFunc) {
+// Wait is what Check leaves to Admit for one login. Kind is the kind of a range ban that
+// refuses the login unless auth names a user known good from its address.
+type Wait struct {
+	Kind string
+	// used is the time the login's known-good lookups took so far.
+	used time.Duration
+}
+
+// lookupCtx bounds a known-good lookup of a login whose lookups took used so far.
+func (e *Engine) lookupCtx(used time.Duration) (context.Context, context.CancelFunc) {
 	if e.Timeout > 0 {
-		return context.WithTimeout(context.Background(), e.Timeout)
+		return context.WithTimeout(context.Background(), e.Timeout-used)
 	}
 	return context.WithCancel(context.Background())
 }
 
 // known reports whether user is known good from a; a store that doesn't answer is a
-// miss.
-func (e *Engine) known(c *config.Bans, user string, a netip.Addr) bool {
-	if user == "" {
+// miss, and so is a login whose lookups used up the command timeout. A lookup cut short
+// by what earlier lookups used is not the store failing.
+func (e *Engine) known(c *config.Bans, user string, a netip.Addr, used time.Duration) bool {
+	if user == "" || e.Timeout > 0 && used >= e.Timeout {
 		return false
 	}
-	ctx, cancel := e.lookupCtx()
+	ctx, cancel := e.lookupCtx(used)
 	defer cancel()
 	now := e.now()
 	seen, ok, err := e.Good.GoodSeen(ctx, user, GoodRange(c, a).String(), now)
-	e.answered(err)
+	if used == 0 || !errors.Is(err, context.DeadlineExceeded) {
+		e.answered(err)
+	}
 	return err == nil && ok && now.Sub(seen) < c.KnownGood.Keep.D()
 }
 
 // anyKnown reports whether any user is known good from a.
 func (e *Engine) anyKnown(c *config.Bans, a netip.Addr) bool {
-	ctx, cancel := e.lookupCtx()
+	ctx, cancel := e.lookupCtx(0)
 	defer cancel()
 	now := e.now()
 	ok, err := e.Good.GoodAny(ctx, GoodRange(c, a).String(), now.Add(-c.KnownGood.Keep.D()), now)
@@ -206,28 +223,32 @@ func (e *Engine) CloseReply(proto string, a netip.Addr) bool {
 }
 
 // Check is a login's check before the auth cache and auth. refuse is the kind of a ban
-// that refuses it now. wait is the kind of a range ban that applies unless the user,
-// who isn't known yet, is known good from a; Admit decides once auth names the user.
-func (e *Engine) Check(proto string, a netip.Addr) (refuse, wait string) {
+// that refuses it now. wait.Kind is the kind of a range ban that applies unless the
+// user, who isn't known yet, is known good from a; Admit decides once auth names the
+// user.
+func (e *Engine) Check(proto string, a netip.Addr) (refuse string, wait Wait) {
 	c := e.conf()
 	if skip(c, a) {
-		return "", ""
+		return "", Wait{}
 	}
 	b, ok := e.Table.RangeBanned(a, e.now())
 	if !ok {
-		return "", ""
+		return "", Wait{}
 	}
-	if c.IP.SkipKnownGood && e.anyKnown(c, a) {
-		return "", b.Kind
+	if c.IP.SkipKnownGood {
+		start := time.Now()
+		if e.anyKnown(c, a) {
+			return "", Wait{Kind: b.Kind, used: time.Since(start)}
+		}
 	}
 	e.Metrics.Refused(proto, b.Kind)
-	return b.Kind, ""
+	return b.Kind, Wait{}
 }
 
 // Admit is a login's check once auth or the auth cache named the user: accepted is a
 // login auth accepted, and a false one a failed login. wait is what Check returned. It
 // returns the kind of a ban that refuses the login, or "".
-func (e *Engine) Admit(proto, user string, a netip.Addr, wait string, accepted bool) string {
+func (e *Engine) Admit(proto, user string, a netip.Addr, wait Wait, accepted bool) string {
 	c := e.conf()
 	if skip(c, a) {
 		return ""
@@ -236,18 +257,18 @@ func (e *Engine) Admit(proto, user string, a netip.Addr, wait string, accepted b
 	var kg *bool
 	known := func() bool {
 		if kg == nil {
-			v := e.known(c, user, a)
+			v := e.known(c, user, a, wait.used)
 			kg = &v
 		}
 		return *kg
 	}
 	var let []string
-	if wait != "" {
+	if wait.Kind != "" {
 		if !known() {
-			e.Metrics.Refused(proto, wait)
-			return wait
+			e.Metrics.Refused(proto, wait.Kind)
+			return wait.Kind
 		}
-		let = append(let, wait)
+		let = append(let, wait.Kind)
 	}
 	if user != "" {
 		if _, banned := e.Table.Banned(KindUser, user, e.now()); banned {
@@ -365,7 +386,7 @@ func (e *Engine) ban(ctx context.Context, b Ban) {
 	b.Source = e.ID
 	ctx, cancel := context.WithTimeout(ctx, commitTimeout)
 	defer cancel()
-	started, err := e.Table.CommitBan(ctx, b)
+	started, err := e.commit(ctx, b)
 	if err != nil {
 		e.Log.Warn("a ban could not be committed; the next count tries again", "kind", b.Kind, "target", b.Target, "err", err)
 		return
@@ -375,6 +396,19 @@ func (e *Engine) ban(ctx context.Context, b Ban) {
 		e.Metrics.Start(b.Kind)
 		e.logStart(b)
 	}
+}
+
+// commit commits b. The end of a ban an Ender table's start replaced is logged first.
+func (e *Engine) commit(ctx context.Context, b Ban) (bool, error) {
+	en, ok := e.Table.(Ender)
+	if !ok {
+		return e.Table.CommitBan(ctx, b)
+	}
+	started, replaced, err := en.StartBan(ctx, b)
+	if replaced != nil {
+		e.logEnd(*replaced, "expired")
+	}
+	return started, err
 }
 
 // tableStarts reports whether the table reports the bans it starts itself.
@@ -446,7 +480,8 @@ func (e *Engine) logEnd(b Ban, why string) {
 	e.Log.Info("ban ended", append(banAttrs(b), "reason", why)...)
 }
 
-// Start starts logging the ends of bans, and the starts a table reports itself.
+// Start starts logging the ends of bans, and the starts a table reports itself, and
+// syncs a Syncer table once a second.
 func (e *Engine) Start() {
 	e.init()
 	if sn, ok := e.Table.(StartNotifier); ok {
@@ -461,17 +496,38 @@ func (e *Engine) Start() {
 			case <-e.ctx.Done():
 				return
 			case <-t.C:
+				e.sync()
 				e.logEnds()
 			}
 		}
 	})
 }
 
+// sync syncs a Syncer table and logs the bans it ended, with bans on.
+func (e *Engine) sync() {
+	if e.conf() != nil {
+		e.syncTable()
+	}
+}
+
+func (e *Engine) syncTable() {
+	sy, ok := e.Table.(Syncer)
+	if !ok {
+		return
+	}
+	ended, err := sy.Sync(e.ctx)
+	e.answered(err)
+	for _, b := range ended {
+		e.logEnd(b, "expired")
+	}
+}
+
 // logEnds logs each ban that ended since the last call, on the proxy that logs ends,
-// with bans on.
+// with bans on. A Syncer table's ends are logged by sync.
 func (e *Engine) logEnds() {
 	now := e.now()
-	if e.conf() != nil && (e.Leader == nil || e.Leader()) {
+	_, synced := e.Table.(Syncer)
+	if e.conf() != nil && !synced && (e.Leader == nil || e.Leader()) {
 		for _, b := range e.Table.Bans() {
 			if b.Until.After(e.last) && !b.Until.After(now) {
 				e.logEnd(b, "expired")
@@ -583,7 +639,7 @@ func (e *Engine) Add(ctx context.Context, kind, t, d string) (admin.BanInfo, err
 	}
 	now := e.now()
 	b := Ban{Kind: kind, Target: tg, Start: now, Until: now.Add(dur), Source: SourceAdmin}
-	started, err := e.Table.CommitBan(ctx, b)
+	started, err := e.commit(ctx, b)
 	if err != nil {
 		return admin.BanInfo{}, err
 	}
@@ -610,12 +666,18 @@ func (e *Engine) Remove(ctx context.Context, kind, t string) (int, error) {
 	}
 	now := e.now()
 	var ending []Ban
-	for _, k := range kinds {
-		if b, ok := e.Table.Banned(k, tg, now); ok {
-			ending = append(ending, b)
+	var n int
+	if en, ok := e.Table.(Ender); ok {
+		ending, err = en.EndBans(ctx, tg, kinds...)
+		n = len(ending)
+	} else {
+		for _, k := range kinds {
+			if b, ok := e.Table.Banned(k, tg, now); ok {
+				ending = append(ending, b)
+			}
 		}
+		n, err = e.Table.RemoveBans(ctx, tg, now, kinds...)
 	}
-	n, err := e.Table.RemoveBans(ctx, tg, now, kinds...)
 	if err != nil {
 		return 0, err
 	}

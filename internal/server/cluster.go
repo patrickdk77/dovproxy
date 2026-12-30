@@ -88,7 +88,7 @@ func (s *Server) checkCluster(cfg *config.Config, initial bool) (*cluster.TLS, e
 		Reachable: s.reachable, Log: s.Log, Registry: s.metrics.Reg,
 		OnChange: s.onAssignment, OnReset: s.onTableReset, OnFlush: s.onFlush, OnKick: s.onKick, OnDead: s.onDead,
 		DNS: cfg.Backend.DNS, Probe: cfg.Backend.Probe, Moves: cfg.Moves, Failover: cfg.Failover, Admin: s.backendAdmin(),
-		Syncer: s.syncer(), InFlight: s.inFlight, DoveadmInFlight: s.doveadmInFlight.Count})
+		Syncer: s.syncer(), InFlight: s.inFlight, DoveadmInFlight: s.doveadmInFlight.Count, Valkey: s.valkey})
 	if err != nil {
 		return nil, err
 	}

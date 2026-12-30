@@ -71,6 +71,9 @@ type ImportRequest struct {
 	Userdb  bool     `json:"userdb,omitempty"`
 }
 
+// ImportBatch is the most users one import command carries.
+const ImportBatch = 2000
+
 // ImportResult counts the users an import assigned, the ones that already had an
 // assignment, and those of them on another backend.
 type ImportResult struct {
@@ -95,6 +98,8 @@ type Cluster interface {
 	RemovePeer(ctx context.Context, id string) error
 	User(ctx context.Context, user string) (User, bool, error)
 	Assign(ctx context.Context, user, backend string) (User, error)
+	// Import assigns users to backend in commands of at most ImportBatch users. With an
+	// error, the result counts the commands done before it.
 	Import(ctx context.Context, backend string, users []string) (ImportResult, error)
 	Users(ctx context.Context, backend string) ([]string, error)
 }

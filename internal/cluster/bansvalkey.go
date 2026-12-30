@@ -3,25 +3,24 @@ package cluster
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"dovproxy/internal/bans"
-	"dovproxy/internal/config"
 
 	"github.com/valkey-io/valkey-go"
 )
 
-// BansValkey keeps the bans' counts and known-good pairs in the Valkey that
-// cluster.raft.store valkey names, with the Raft store's connection settings, under
-// bans.valkey.prefix. Every command touches one key. A call that gets no answer within
-// timeout.command fails, and so does one that finds bansValkeyCalls calls still waiting
-// for Valkey.
+// BansValkey keeps the bans' counts and known-good pairs in the Valkey of the valkey
+// block, through the process's client of it, under bans.valkey.prefix. Every command
+// touches one key. A call that gets no answer within timeout.command fails, and so does
+// one that finds bansValkeyCalls calls still waiting for Valkey.
 //
 // The keys, after the prefix, are sorted sets:
 //   - fail:user:<user>, the user's failed logins in the window, scored by Unix
@@ -29,18 +28,39 @@ import (
 //   - fail:ip:<range>, the range's failed logins in the window
 //   - users:ip:<range>, the users those failures named, scored by their last failure
 //   - driveby:<range>, the range's drive-bys in the window
-//   - good:<range>, the users known good from the range, scored by their last login
+//   - good:<range>, the users known good from the range, scored by their last login,
+//     at most goodMax of them
+//
+// A user name goes into a key name or a member as valkeyName makes it.
 type BansValkey struct {
-	s      *valkeyStore
+	k      *Valkey
 	prefix atomic.Pointer[string]
 	stop   chan struct{}
 	once   sync.Once
+	done   atomic.Bool
 	calls  chan struct{}
 }
 
 // bansValkeyCalls bounds the calls that wait for Valkey at once, which a Valkey that
 // takes connections and never answers holds until the connect gives up.
 const bansValkeyCalls = 64
+
+// goodMax is the most users a good:<range> key keeps, the newest.
+const goodMax = 50000
+
+// valkeyNameMax is the longest user name that goes into a key name or a member as it
+// is.
+const valkeyNameMax = 254
+
+// valkeyName is name as it goes into a Valkey key name or sorted-set member: as it is up
+// to valkeyNameMax bytes, else # and the hex SHA-256 of name.
+func valkeyName(name string) string {
+	if len(name) <= valkeyNameMax {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	return "#" + hex.EncodeToString(sum[:])
+}
 
 var errBansValkeyBusy = fmt.Errorf("valkey: %w", bans.ErrBusy)
 
@@ -49,27 +69,33 @@ var (
 	_ bans.GoodStore = (*BansValkey)(nil)
 )
 
-// OpenBansValkey makes the client; it connects on first use.
-func OpenBansValkey(v config.RaftValkey, prefix string, log *slog.Logger) (*BansValkey, error) {
-	stop := make(chan struct{})
-	s, err := newValkeyStore("bans", v, log.With("component", "bans"), stop)
-	if err != nil {
-		return nil, err
-	}
-	b := &BansValkey{s: s, stop: stop, calls: make(chan struct{}, bansValkeyCalls)}
+// OpenBansValkey makes the bans' store on k. Close ends its use of k.
+func OpenBansValkey(k *Valkey, prefix string) *BansValkey {
+	b := &BansValkey{k: k, stop: make(chan struct{}), calls: make(chan struct{}, bansValkeyCalls)}
 	b.SetPrefix(prefix)
-	return b, nil
+	k.use(b.stop, nil)
+	return b
 }
 
 // SetPrefix sets bans.valkey.prefix.
 func (b *BansValkey) SetPrefix(p string) { b.prefix.Store(&p) }
 
 // Timeout is timeout.command.
-func (b *BansValkey) Timeout() time.Duration { return b.s.timeout }
+func (b *BansValkey) Timeout() time.Duration { return b.k.timeout }
 
 func (b *BansValkey) Close() {
-	b.once.Do(func() { close(b.stop) })
-	_ = b.s.Close()
+	b.once.Do(func() {
+		close(b.stop)
+		b.done.Store(true)
+		b.k.release()
+	})
+}
+
+func (b *BansValkey) client(ctx context.Context) (valkey.Client, error) {
+	if b.done.Load() {
+		return nil, errStoreClosed
+	}
+	return b.k.client(ctx)
 }
 
 func (b *BansValkey) key(parts ...string) string {
@@ -80,15 +106,16 @@ func (b *BansValkey) key(parts ...string) string {
 	return k
 }
 
-// multi sends the commands build makes in one round trip and waits up to
-// timeout.command for every answer. A nil reply is no error.
-func (b *BansValkey) multi(ctx context.Context, build func(valkey.Builder) []valkey.Completed) ([]valkey.ValkeyResult, error) {
+// call runs do with the client and waits up to timeout.command for its answers. A nil
+// reply is no error. A failed call lets the client check whether to connect anew, after
+// it answered.
+func (b *BansValkey) call(ctx context.Context, do func(context.Context, valkey.Client) []valkey.ValkeyResult) ([]valkey.ValkeyResult, error) {
 	select {
 	case b.calls <- struct{}{}:
 	default:
 		return nil, errBansValkeyBusy
 	}
-	ctx, cancel := context.WithTimeout(ctx, b.s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, b.k.timeout)
 	defer cancel()
 	type answer struct {
 		r   []valkey.ValkeyResult
@@ -97,31 +124,41 @@ func (b *BansValkey) multi(ctx context.Context, build func(valkey.Builder) []val
 	ch := make(chan answer, 1)
 	go func() {
 		defer func() { <-b.calls }()
-		c, err := b.s.client()
+		c, err := b.client(ctx)
 		if err != nil {
 			ch <- answer{err: err}
+			b.k.resetClient()
 			return
 		}
-		rs := c.DoMulti(ctx, build(c.B())...)
+		rs := do(ctx, c)
 		for _, r := range rs {
 			if e := r.Error(); e != nil && !valkey.IsValkeyNil(e) {
 				err = e
 				break
 			}
 		}
-		b.s.answered(err)
+		b.k.answered(err)
 		ch <- answer{r: rs, err: err}
+		if err != nil {
+			b.k.resetClient()
+		}
 	}()
 	select {
 	case a := <-ch:
 		if a.err != nil {
-			b.s.resetClient()
 			return nil, fmt.Errorf("valkey: %w", a.err)
 		}
 		return a.r, nil
 	case <-ctx.Done():
 		return nil, fmt.Errorf("valkey: %w", context.Cause(ctx))
 	}
+}
+
+// multi sends the commands build makes in one round trip, as call does.
+func (b *BansValkey) multi(ctx context.Context, build func(valkey.Builder) []valkey.Completed) ([]valkey.ValkeyResult, error) {
+	return b.call(ctx, func(ctx context.Context, c valkey.Client) []valkey.ValkeyResult {
+		return c.DoMulti(ctx, build(c.B())...)
+	})
 }
 
 func ms(t time.Time) string { return strconv.FormatInt(t.UnixMilli(), 10) }
@@ -161,7 +198,7 @@ func (b *BansValkey) count(ctx context.Context, key string, now time.Time, span 
 }
 
 func (b *BansValkey) UserFailure(ctx context.Context, user string, now time.Time, span time.Duration, limit int) (int, error) {
-	return b.count(ctx, b.key("fail:user:", user), now, span, limit)
+	return b.count(ctx, b.key("fail:user:", valkeyName(user)), now, span, limit)
 }
 
 func (b *BansValkey) IPFailure(ctx context.Context, rng, user string, now time.Time, span time.Duration, limit, users int) (fails, distinct int, err error) {
@@ -171,7 +208,7 @@ func (b *BansValkey) IPFailure(ctx context.Context, rng, user string, now time.T
 		cmds := windowCmds(c, fk, event(now), now, span, limit)
 		nf = len(cmds)
 		if user != "" {
-			cmds = append(cmds, windowCmds(c, uk, user, now, span, users)...)
+			cmds = append(cmds, windowCmds(c, uk, valkeyName(user), now, span, users)...)
 		} else {
 			cmds = append(cmds, c.Zremrangebyscore().Key(uk).Min("-inf").Max(ms(now.Add(-span))).Build(), c.Zcard().Key(uk).Build())
 		}
@@ -199,7 +236,7 @@ func (b *BansValkey) Reset(ctx context.Context, kind, target string) error {
 	var keys []string
 	switch kind {
 	case bans.KindUser:
-		keys = []string{b.key("fail:user:", target)}
+		keys = []string{b.key("fail:user:", valkeyName(target))}
 	case bans.KindIP:
 		keys = []string{b.key("fail:ip:", target), b.key("users:ip:", target)}
 	case bans.KindDriveBy:
@@ -221,7 +258,7 @@ func (b *BansValkey) Reset(ctx context.Context, kind, target string) error {
 // key expires keep after its last write.
 func (b *BansValkey) GoodSeen(ctx context.Context, user, rng string, _ time.Time) (time.Time, bool, error) {
 	rs, err := b.multi(ctx, func(c valkey.Builder) []valkey.Completed {
-		return []valkey.Completed{c.Zscore().Key(b.key("good:", rng)).Member(user).Build()}
+		return []valkey.Completed{c.Zscore().Key(b.key("good:", rng)).Member(valkeyName(user)).Build()}
 	})
 	if err != nil {
 		return time.Time{}, false, err
@@ -247,8 +284,8 @@ func (b *BansValkey) GoodAny(ctx context.Context, rng string, since, _ time.Time
 	return n > 0, err
 }
 
-// MarkGood ignores maxPerUser: the pairs are kept by range, and each expires on its
-// own.
+// MarkGood ignores maxPerUser: the pairs are kept by range, each expires on its own, and
+// a range keeps its newest goodMax users.
 func (b *BansValkey) MarkGood(ctx context.Context, g bans.Good, _ int) error {
 	keep := g.Until.Sub(g.Seen)
 	if keep <= 0 {
@@ -257,8 +294,9 @@ func (b *BansValkey) MarkGood(ctx context.Context, g bans.Good, _ int) error {
 	k := b.key("good:", g.Range)
 	_, err := b.multi(ctx, func(c valkey.Builder) []valkey.Completed {
 		return []valkey.Completed{
-			c.Zadd().Key(k).ScoreMember().ScoreMember(float64(g.Seen.UnixMilli()), g.User).Build(),
+			c.Zadd().Key(k).ScoreMember().ScoreMember(float64(g.Seen.UnixMilli()), valkeyName(g.User)).Build(),
 			c.Zremrangebyscore().Key(k).Min("-inf").Max(ms(g.Seen.Add(-keep))).Build(),
+			c.Zremrangebyrank().Key(k).Start(0).Stop(-goodMax - 1).Build(),
 			c.Pexpire().Key(k).Milliseconds(max(keep.Milliseconds(), 1)).Build(),
 		}
 	})

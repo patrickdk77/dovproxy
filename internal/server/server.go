@@ -123,7 +123,9 @@ type Server struct {
 	jobs      *jobs.Scheduler
 	stopJobs  func()
 
-	// bans outlives reloads; bansValkey is its Valkey with cluster.raft.store valkey.
+	// valkey is the client of the valkey block, which the Raft store and the bans
+	// share. bans outlives reloads; bansValkey is its Valkey.
+	valkey     *cluster.Valkey
 	bans       *bans.Engine
 	bansValkey *cluster.BansValkey
 
@@ -289,6 +291,11 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	if err != nil {
 		return err
 	}
+	if initial && s.valkey == nil && cfg.ValkeyOn() != nil {
+		if s.valkey, err = cluster.OpenValkey(cfg.Valkey, s.Log.With("component", "valkey")); err != nil {
+			return err
+		}
+	}
 	clusterTLS, err := s.checkCluster(cfg, initial)
 	if err != nil {
 		return err
@@ -317,6 +324,9 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	s.mu.Lock()
 	if old != nil && old.Admin.Listen != cfg.Admin.Listen {
 		s.Log.Warn("admin.listen changed; it takes effect on restart", "old", old.Admin.Listen, "new", cfg.Admin.Listen)
+	}
+	if old != nil && (old.ValkeySet != cfg.ValkeySet || fmt.Sprintf("%+v", old.Valkey) != fmt.Sprintf("%+v", cfg.Valkey)) {
+		s.Log.Warn("valkey changed; it takes effect on restart", "key", "valkey")
 	}
 	// Only a new socket needs a new client; exchanges in progress finish on the old one.
 	var oldAuth *authclient.Client
@@ -1568,6 +1578,9 @@ func (s *Server) Close() {
 	s.stopBans()
 	if s.cluster != nil {
 		s.cluster.Close()
+	}
+	if s.valkey != nil {
+		s.valkey.Close()
 	}
 	s.cancel()
 }

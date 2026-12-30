@@ -95,6 +95,9 @@ type testCluster struct {
 	logs  []*syncBuf
 	opts  []Options
 	reg   []*prometheus.Registry
+	// valkey is the valkey block of the peers that use cluster.raft.store valkey; each
+	// start opens a client of its own.
+	valkey config.Valkey
 }
 
 // testPorts finds a Raft and an RPC port free on 127.0.0.1 to 127.0.0.n, so the n
@@ -168,6 +171,12 @@ func (c *testCluster) start(i int, cl config.Cluster, set func(*Options)) *Node 
 		Registry: c.reg[i], tune: fastRaft}
 	if set != nil {
 		set(&o)
+	}
+	if cl.Raft.Store == config.RaftStoreValkey {
+		if o.Valkey, err = OpenValkey(c.valkey, o.Log); err != nil {
+			c.t.Fatal(err)
+		}
+		defer o.Valkey.Close()
 	}
 	n, err := New(o)
 	if err != nil {

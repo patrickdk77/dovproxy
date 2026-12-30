@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"dovproxy/internal/authclient"
+	"dovproxy/internal/bans"
 	"dovproxy/internal/config"
 )
 
@@ -39,7 +40,7 @@ func (s *Session) banFail(kind, user string) *authFail {
 
 // banBefore is the ban check before the auth cache and auth.
 func (s *Session) banBefore() *authFail {
-	s.banWait = ""
+	s.banWait = bans.Wait{}
 	refuse, wait := s.d.Bans.Check(s.ln.Proto, s.banAddr())
 	if refuse != "" {
 		return s.banFail(refuse, "")
@@ -106,7 +107,7 @@ func (b banIO) response() (string, *authFail, error) {
 // failed login no ban refused, and marks an accepted one known good.
 func (s *Session) banAfter(user string, f *authFail) (string, *authFail, time.Time) {
 	wait := s.banWait
-	s.banWait = ""
+	s.banWait = bans.Wait{}
 	if !s.d.Bans.On() || s.authAnswer == "" || f != nil && f.res == resTempFail {
 		return user, f, time.Time{}
 	}

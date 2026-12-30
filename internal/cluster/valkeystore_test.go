@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -45,20 +48,38 @@ func valkeyPrefix(t *testing.T) string {
 	return "dovproxy-test:" + strings.ReplaceAll(t.Name(), "/", ":") + ":" + strconv.FormatInt(time.Now().UnixNano(), 36) + ":"
 }
 
-func valkeyConfig(addr, prefix string) config.RaftValkey {
-	return config.RaftValkey{Addresses: []string{addr}, Prefix: prefix,
-		Timeout: config.RaftValkeyTimeout{Connect: 2 * time.Second, Command: 5 * time.Second}, Wait: config.RaftValkeyWait{Timeout: time.Second}}
+// testValkey is a test store's valkey block and cluster.raft.valkey.
+type testValkey struct {
+	config.Valkey
+	config.RaftValkey
 }
 
-func newTestValkeyStore(t *testing.T, v config.RaftValkey, id string) *valkeyStore {
+func valkeyConfig(addr, prefix string) testValkey {
+	return testValkey{Valkey: config.Valkey{Addresses: []string{addr}, Timeout: config.RaftValkeyTimeout{Connect: 2 * time.Second, Command: 5 * time.Second}},
+		RaftValkey: config.RaftValkey{Prefix: prefix, Wait: config.RaftValkeyWait{Timeout: time.Second}}}
+}
+
+// openTestValkeyStore makes a store on a client of its own, which closes with the
+// store.
+func openTestValkeyStore(id string, v testValkey, log *slog.Logger, stop <-chan struct{}) (*valkeyStore, error) {
+	k, err := OpenValkey(v.Valkey, log)
+	if err != nil {
+		return nil, err
+	}
+	s := newValkeyStore(id, v.RaftValkey, k, log, stop)
+	k.Close()
+	return s, nil
+}
+
+func newTestValkeyStore(t *testing.T, v testValkey, id string) *valkeyStore {
 	t.Helper()
 	return newStoppingValkeyStore(t, v, id, nil)
 }
 
 // newStoppingValkeyStore makes a store whose repeated calls end once stop closes.
-func newStoppingValkeyStore(t *testing.T, v config.RaftValkey, id string, stop <-chan struct{}) *valkeyStore {
+func newStoppingValkeyStore(t *testing.T, v testValkey, id string, stop <-chan struct{}) *valkeyStore {
 	t.Helper()
-	s, err := newValkeyStore(id, v, slog.New(slog.NewTextHandler(io.Discard, nil)), stop)
+	s, err := openTestValkeyStore(id, v, slog.New(slog.NewTextHandler(io.Discard, nil)), stop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +154,7 @@ func TestValkeyLogStore(t *testing.T) {
 		t.Fatalf("entry 3 after the rewrite: %+v %v", got, err)
 	}
 	raw := rawValkey(t, addr)
-	if n, err := raw.Do(context.Background(), raw.B().Zcard().Key(s.logKey).Build()).AsInt64(); err != nil || n != 4 {
+	if n, err := raw.Do(context.Background(), raw.B().Zcard().Key(s.base+"entries:0").Build()).AsInt64(); err != nil || n != 4 {
 		t.Fatalf("%d members after rewriting two entries, want 4 (%v)", n, err)
 	}
 	if err := s.DeleteRange(1, 2); err != nil {
@@ -143,12 +164,112 @@ func TestValkeyLogStore(t *testing.T) {
 	if err := s.GetLog(2, &got); !errors.Is(err, raft.ErrLogNotFound) {
 		t.Fatalf("get a deleted entry: %v", err)
 	}
+	if n, err := raw.Do(context.Background(), raw.B().Exists().Key(s.entryKey(1), s.entryKey(2)).Build()).AsInt64(); err != nil || n != 0 {
+		t.Fatalf("%d keys of deleted entries (%v)", n, err)
+	}
 	if err := s.DeleteRange(4, 4); err != nil {
 		t.Fatal(err)
 	}
 	checkLogs(t, s, 3, 3)
 	if err := s.StoreLog(entry(maxScore, 3, "x")); err == nil {
 		t.Fatal("stored an index a score cannot hold")
+	}
+}
+
+// The index of the entries spreads over sets of 65,536 indexes each, which entrysets
+// lists: writes, deletes and the first and last index reach across sets, a set and its
+// number go once it is empty, the check counts the entries above the snapshot in every
+// set, and a reset deletes them all.
+func TestValkeyEntrySets(t *testing.T) {
+	addr := valkeyAddr(t, valkeyEnv)
+	s := newTestValkeyStore(t, valkeyConfig(addr, valkeyPrefix(t)), "p1")
+	raw := rawValkey(t, addr)
+	ctx := context.Background()
+	if err := s.SetUint64(keyCurrentTerm, 1); err != nil {
+		t.Fatal(err)
+	}
+	sink := &valkeySink{s: s, meta: raft.SnapshotMeta{Version: 1, ID: "1-65533-1", Index: 65533, Term: 1}}
+	if _, err := io.WriteString(sink, "the table"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store := func(first, last uint64) {
+		t.Helper()
+		var logs []*raft.Log
+		for i := first; i <= last; i++ {
+			logs = append(logs, entry(i, 1, "a"))
+		}
+		if err := s.StoreLogs(logs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sets := func(want map[string][]string) {
+		t.Helper()
+		ns, err := raw.Do(ctx, raw.B().Zrange().Key(s.setsKey).Min("0").Max("-1").Build()).AsStrSlice()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string][]string{}
+		for _, n := range ns {
+			if got[n], err = raw.Do(ctx, raw.B().Zrange().Key(s.base+"entries:"+n).Min("0").Max("-1").Build()).AsStrSlice(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !maps.EqualFunc(got, want, slices.Equal) {
+			t.Fatalf("index sets %v, want %v", got, want)
+		}
+		keys := valkeyKeys(t, raw, s.base+"entries:")
+		if len(keys) != len(want) {
+			t.Fatalf("index keys %q, want %d", keys, len(want))
+		}
+	}
+	gap := func(want bool) {
+		t.Helper()
+		if got, _, err := s.check(); err != nil || got != want {
+			t.Fatalf("gap %v (%v), want %v", got, err, want)
+		}
+	}
+	store(65534, 65538)
+	sets(map[string][]string{"0": {"65534", "65535"}, "1": {"65536", "65537", "65538"}})
+	checkLogs(t, s, 65534, 65538)
+	gap(false)
+	if err := raw.Do(ctx, raw.B().Zrem().Key(s.base+"entries:1").Member("65537").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	gap(true)
+	if err := raw.Do(ctx, raw.B().Zadd().Key(s.base+"entries:1").ScoreMember().ScoreMember(65537, "65537").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	gap(false)
+	if err := s.DeleteRange(65534, 65535); err != nil {
+		t.Fatal(err)
+	}
+	sets(map[string][]string{"1": {"65536", "65537", "65538"}})
+	checkLogs(t, s, 65536, 65538)
+	if n, err := raw.Do(ctx, raw.B().Exists().Key(s.entryKey(65534), s.entryKey(65535)).Build()).AsInt64(); err != nil || n != 0 {
+		t.Fatalf("%d keys of deleted entries (%v)", n, err)
+	}
+	store(131070, 131073)
+	sets(map[string][]string{"1": {"65536", "65537", "65538", "131070", "131071"}, "2": {"131072", "131073"}})
+	checkLogs(t, s, 65536, 131073)
+	var got raft.Log
+	if err := s.GetLog(131072, &got); err != nil || got.Index != 131072 {
+		t.Fatalf("entry 131072: %+v %v", got, err)
+	}
+	if err := s.DeleteRange(65537, 131073); err != nil {
+		t.Fatal(err)
+	}
+	sets(map[string][]string{"1": {"65536"}})
+	checkLogs(t, s, 65536, 65536)
+	if err := s.write("reset", nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	sets(map[string][]string{})
+	checkLogs(t, s, 0, 0)
+	if keys := valkeyKeys(t, raw, s.base); !slices.Equal(keys, []string{s.fenceKey}) {
+		t.Fatalf("keys after a reset %q", keys)
 	}
 }
 
@@ -179,7 +300,7 @@ func TestValkeyStableStore(t *testing.T) {
 	if has, err := raft.HasExistingState(s, s, valkeySnapshots{s}); err != nil || !has {
 		t.Fatalf("existing state after a term: %v %v", has, err)
 	}
-	prefix, _, _ := strings.Cut(s.logKey, "{")
+	prefix, _, _ := strings.Cut(s.setsKey, "{")
 	other := newTestValkeyStore(t, valkeyConfig(addr, prefix), "p2")
 	if _, err := other.GetUint64([]byte("CurrentTerm")); err == nil {
 		t.Fatal("another proxy's store sees p1's term")
@@ -321,8 +442,8 @@ func TestValkeyConnectsLater(t *testing.T) {
 	}
 }
 
-// On a Valkey cluster the three keys of a proxy share a slot, so its transactions and
-// their WAIT go to one node.
+// On a Valkey cluster the keys of a proxy share a slot, so its scripts and their WAIT
+// go to one node, and a script reaches the entry and chunk keys it names itself.
 func TestValkeyClusterMode(t *testing.T) {
 	addr := valkeyAddr(t, valkeyClusterEnv)
 	v := valkeyConfig(addr, valkeyPrefix(t))
@@ -335,13 +456,46 @@ func TestValkeyClusterMode(t *testing.T) {
 		}
 		return n
 	}
-	if a, b, c, d := slot(s.logKey), slot(s.stableKey), slot(s.snapKey), slot(s.fenceKey); a != b || b != c || c != d {
-		t.Fatalf("slots %d %d %d %d", a, b, c, d)
+	if a, b, c, d, e, f := slot(s.setsKey), slot(s.stableKey), slot(s.metaKey), slot(s.fenceKey), slot(s.entryKey(7)), slot(s.chunkKey("1-2-3", 4)); a != b || b != c || c != d || d != e || e != f {
+		t.Fatalf("slots %d %d %d %d %d %d", a, b, c, d, e, f)
 	}
-	if err := s.StoreLogs([]*raft.Log{entry(1, 1, "a"), entry(2, 1, "b")}); err != nil {
+	if err := s.StoreLogs([]*raft.Log{entry(1, 1, "a"), entry(2, 1, "b"), entry(3, 1, "c")}); err != nil {
 		t.Fatal(err)
 	}
-	checkLogs(t, s, 1, 2)
+	if err := s.DeleteRange(1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StoreLogs([]*raft.Log{entry(3, 2, "d")}); err != nil {
+		t.Fatal(err)
+	}
+	checkLogs(t, s, 2, 3)
+	var got raft.Log
+	if err := s.GetLog(3, &got); err != nil || got.Term != 2 {
+		t.Fatalf("entry 3 after a rewrite: %+v %v", got, err)
+	}
+	if n, err := raw.Do(context.Background(), raw.B().Exists().Key(s.entryKey(1)).Build()).AsInt64(); err != nil || n != 0 {
+		t.Fatalf("the key of a deleted entry: %d %v", n, err)
+	}
+	snaps := valkeySnapshots{s}
+	for i, data := range []string{"first", "second"} {
+		sink := &valkeySink{s: s, meta: raft.SnapshotMeta{ID: fmt.Sprintf("1-%d-1", i+2), Index: uint64(i + 2), Term: 1}}
+		if _, err := io.WriteString(sink, data); err != nil {
+			t.Fatal(err)
+		}
+		if err := sink.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, rc, err := snaps.Open(sink.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, err := io.ReadAll(rc); err != nil || string(b) != data {
+			t.Fatalf("snapshot %d: %q %v", i, b, err)
+		}
+	}
+	if n, err := raw.Do(context.Background(), raw.B().Exists().Key(s.chunkKey("1-2-1", 0)).Build()).AsInt64(); err != nil || n != 0 {
+		t.Fatalf("the chunk of a replaced snapshot: %d %v", n, err)
+	}
 	if err := s.SetUint64([]byte("CurrentTerm"), 3); err != nil {
 		t.Fatal(err)
 	}
@@ -382,17 +536,17 @@ func TestValkeyStoreFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, c := range map[string]struct {
-		edit func(*config.RaftValkey)
+		edit func(*config.Valkey)
 		want string
 	}{
-		"no password file":  {func(v *config.RaftValkey) { v.PasswordFile = filepath.Join(dir, "none") }, "cluster.raft.valkey.password_file"},
-		"no CA file":        {func(v *config.RaftValkey) { v.TLS.CAFile = filepath.Join(dir, "none") }, "cluster.raft.valkey.tls.ca_file"},
-		"no CA in the file": {func(v *config.RaftValkey) { v.TLS.CAFile = empty }, "cluster.raft.valkey.tls.ca_file: no certificate"},
-		"key of another":    {func(v *config.RaftValkey) { v.TLS.KeyFile = other.key }, "cluster.raft.valkey.tls:"},
+		"no password file":  {func(v *config.Valkey) { v.PasswordFile = filepath.Join(dir, "none") }, "valkey.password_file:"},
+		"no CA file":        {func(v *config.Valkey) { v.TLS.CAFile = filepath.Join(dir, "none") }, "valkey.tls.ca_file:"},
+		"no CA in the file": {func(v *config.Valkey) { v.TLS.CAFile = empty }, "valkey.tls.ca_file: no certificate"},
+		"key of another":    {func(v *config.Valkey) { v.TLS.KeyFile = other.key }, "valkey.tls:"},
 	} {
-		w := v
+		w := v.Valkey
 		c.edit(&w)
-		if _, err := newValkeyStore("p1", w, nil, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := OpenValkey(w, nil); err == nil || !strings.HasPrefix(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
 	}

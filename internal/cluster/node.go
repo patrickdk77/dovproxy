@@ -34,6 +34,8 @@ const (
 	changeTimeout  = 10 * time.Second
 	importBatch    = 1000
 	handshakeLimit = 10 * time.Second
+	// maxCommand is the most bytes a command's JSON encoding may take.
+	maxCommand = 1 << 20
 )
 
 var (
@@ -80,6 +82,8 @@ type Options struct {
 	Confirmer Confirmer
 	// Syncer copies a user's mail for a move between pools.
 	Syncer Syncer
+	// Valkey is the client of the valkey block, which cluster.raft.store valkey uses.
+	Valkey *Valkey
 
 	tune    func(*raft.Config)
 	manual  bool
@@ -188,7 +192,7 @@ func New(o Options) (*Node, error) {
 	w := stateStarting
 	n.waiting.Store(&w)
 
-	st, err := openStores(cl, n.hlog, n.log, n.ctx.Done())
+	st, err := openStores(cl, o.Valkey, n.hlog, n.log, n.ctx.Done())
 	if err != nil {
 		return nil, err
 	}
@@ -869,6 +873,9 @@ func (n *Node) apply(ctx context.Context, c command) (*Result, uint64, error) {
 	b, err := json.Marshal(c)
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(b) > maxCommand {
+		return nil, 0, badRequest(fmt.Sprintf("the %s command takes %d bytes, more than the %d a command may take", c.Op, len(b), maxCommand))
 	}
 	f := r.Apply(b, applyTimeout)
 	if err := waitFuture(ctx, f); err != nil {

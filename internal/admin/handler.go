@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -115,26 +116,22 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		ctx := context.WithoutCancel(r.Context())
-		users := req.Users
+		var res ImportResult
+		var err error
 		switch {
-		case req.Userdb && len(users) > 0:
+		case req.Userdb && len(req.Users) > 0:
 			writeErr(w, BadRequest("an import takes a user list or the userdb, not both"))
 			return
 		case req.Userdb && s.Userdb == nil:
 			writeErr(w, Unavailable("this proxy has no auth-userdb client"))
 			return
 		case req.Userdb:
-			if err := s.Userdb(ctx, func(u string) error {
-				users = append(users, u)
-				return nil
-			}); err != nil {
-				writeErr(w, Unavailable("auth-userdb iterate: %v", err))
-				return
-			}
+			res, err = s.importUserdb(ctx, req.Backend)
+		default:
+			res, err = s.Cluster.Import(ctx, req.Backend, req.Users)
 		}
-		res, err := s.Cluster.Import(ctx, req.Backend, users)
 		if err != nil {
-			writeErr(w, err)
+			writeErr(w, fmt.Errorf("assigned %d users before the failure: %w", res.Assigned, err))
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
@@ -166,6 +163,40 @@ func (s *Server) Handler() http.Handler {
 	s.jobRoutes(mux)
 	s.banRoutes(mux)
 	return s.auth(mux)
+}
+
+// importUserdb imports the users the auth-userdb iterate lists into backend, ImportBatch
+// at a time as the iterate goes. With an error, the result counts the batches done
+// before it.
+func (s *Server) importUserdb(ctx context.Context, backend string) (ImportResult, error) {
+	var out ImportResult
+	var ierr error
+	batch := make([]string, 0, ImportBatch)
+	flush := func() error {
+		res, err := s.Cluster.Import(ctx, backend, batch)
+		out.Assigned += res.Assigned
+		out.Already += res.Already
+		out.Elsewhere += res.Elsewhere
+		batch = make([]string, 0, ImportBatch)
+		ierr = err
+		return err
+	}
+	err := s.Userdb(ctx, func(u string) error {
+		if batch = append(batch, u); len(batch) < ImportBatch {
+			return nil
+		}
+		return flush()
+	})
+	if ierr != nil {
+		return out, ierr
+	}
+	if err != nil {
+		return out, Unavailable("auth-userdb iterate: %v", err)
+	}
+	if len(batch) > 0 {
+		return out, flush()
+	}
+	return out, nil
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {

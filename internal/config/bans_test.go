@@ -115,6 +115,8 @@ func TestBansRejects(t *testing.T) {
 		"bans.driveby.connections must not be negative":     "  driveby:\n    connections: -2\n",
 		"bans.driveby.window must be greater than zero":     "  driveby:\n    window: 0s\n",
 		"bans.valkey.prefix is empty":                       "  valkey:\n    prefix: \"\"\n",
+		`bans.valkey.prefix "mail{}:" must not hold { or }`: "  valkey:\n    prefix: \"mail{}:\"\n",
+		`bans.valkey.prefix "mail}:" must not hold { or }`:  "  valkey:\n    prefix: \"mail}:\"\n",
 		"is not a duration":                                 "  user:\n    ban: soon\n",
 		"line":                                              "  user:\n    ban: [1h]\n",
 	} {

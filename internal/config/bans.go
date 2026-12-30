@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -39,7 +40,7 @@ type BanPrefix struct {
 }
 
 // BanKnownGood keeps a known-good pair for Keep. MaxPerUser caps one user's pairs in
-// the Raft table and without a cluster block; 0 sets no cap.
+// the Raft table and in memory; 0 sets no cap.
 type BanKnownGood struct {
 	Keep       Duration  `yaml:"keep"`
 	Prefix     BanPrefix `yaml:"prefix"`
@@ -73,8 +74,7 @@ type BanDriveBy struct {
 	Ban         Duration `yaml:"ban"`
 }
 
-// BanValkey is where the counts and known-good pairs live with cluster.raft.store
-// valkey.
+// BanValkey is where the bans keep their keys in the Valkey of the valkey block.
 type BanValkey struct {
 	Prefix string `yaml:"prefix"`
 }
@@ -126,7 +126,11 @@ func bansDefaults() Bans {
 
 // hasBans reports whether the document has a top-level bans key, with or without a
 // value.
-func hasBans(data []byte) bool {
+func hasBans(data []byte) bool { return hasTopKey(data, "bans") }
+
+// hasTopKey reports whether the document has the top-level key, with or without a
+// value.
+func hasTopKey(data []byte, key string) bool {
 	var doc yaml.Node
 	if yaml.NewDecoder(bytes.NewReader(data)).Decode(&doc) != nil || len(doc.Content) == 0 {
 		return false
@@ -136,7 +140,7 @@ func hasBans(data []byte) bool {
 		return false
 	}
 	for i := 0; i+1 < len(top.Content); i += 2 {
-		if top.Content[i].Value == "bans" {
+		if top.Content[i].Value == key {
 			return true
 		}
 	}
@@ -205,5 +209,8 @@ func (c *Config) validateBans(add func(string, ...any)) {
 	}
 	if b.Valkey.Prefix == "" {
 		add("bans.valkey.prefix is empty")
+	}
+	if strings.ContainsAny(b.Valkey.Prefix, "{}") {
+		add("bans.valkey.prefix %q must not hold { or }; dovproxy adds {bans} as the hash tag", b.Valkey.Prefix)
 	}
 }

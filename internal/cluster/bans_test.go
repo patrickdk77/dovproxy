@@ -153,7 +153,7 @@ func TestBansAcrossProxies(t *testing.T) {
 			return ok
 		})
 		if j == other {
-			if got := eo.Admit("imap", "alice@example.com", netip.MustParseAddr("198.51.100.7"), "", true); got != bans.KindUser {
+			if got := eo.Admit("imap", "alice@example.com", netip.MustParseAddr("198.51.100.7"), bans.Wait{}, true); got != bans.KindUser {
 				t.Errorf("the other proxy let the banned user in: %q", got)
 			}
 		}
@@ -171,8 +171,8 @@ func TestBansAcrossProxies(t *testing.T) {
 		t.Fatalf("ip ban from the other proxy: %v %v", started, err)
 	}
 	refuse, wait := eo.Check("imap", netip.MustParseAddr("203.0.113.9"))
-	if refuse != "" || wait != bans.KindIP {
-		t.Fatalf("a range with a user known good elsewhere: %q %q", refuse, wait)
+	if refuse != "" || wait.Kind != bans.KindIP {
+		t.Fatalf("a range with a user known good elsewhere: %q %q", refuse, wait.Kind)
 	}
 	if got := eo.Admit("imap", "carol@example.com", netip.MustParseAddr("203.0.113.9"), wait, true); got != "" {
 		t.Errorf("the user known good on the follower: %q", got)

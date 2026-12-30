@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -177,7 +176,7 @@ func (n *Node) Import(ctx context.Context, backend string, users []string) (admi
 	var out admin.ImportResult
 	var last uint64
 	for len(list) > 0 {
-		batch := list[:min(importBatch, len(list))]
+		batch := list[:min(admin.ImportBatch, len(list))]
 		list = list[len(batch):]
 		var resp importResp
 		err := n.onLeader(ctx, "/v1/import", importReq{Backend: backend, Users: batch}, &resp, false, 0, func() error {
@@ -186,7 +185,7 @@ func (n *Node) Import(ctx context.Context, backend string, users []string) (admi
 			return err
 		})
 		if err != nil {
-			return out, unavailable(fmt.Errorf("after %d users: %w", out.Assigned+out.Already, err))
+			return out, unavailable(err)
 		}
 		out.Assigned += resp.Assigned
 		out.Already += resp.Already

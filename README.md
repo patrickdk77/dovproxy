@@ -36,7 +36,7 @@ make push VERSION=1.2.3 IMAGE=registry.example.com/dovproxy
 
 `make test` runs go vet and the unit tests with the race detector in the same container. `CGO_CPUS` picks the CPUs the container may use.
 
-The Valkey store's tests need a real Valkey. `DOVPROXY_TEST_VALKEY` names a standalone one with exactly one replica. One test detaches that replica with `REPLICAOF NO ONE`, then points it back at the `DOVPROXY_TEST_VALKEY` address, which the replica must reach. The test reaches the replica at the address the primary's `ROLE` reply lists, and skips if nothing answers there. `DOVPROXY_TEST_VALKEY_CLUSTER` names a one-node cluster that holds every slot and has no replica. `DOVPROXY_TEST_VALKEY_TLS` names one that takes only TLS and requires a client certificate, and `DOVPROXY_TEST_VALKEY_TLS_DIR` a directory inside the repository with its `ca.crt`, a `client.crt` and `client.key` from that CA, and an unrelated CA as `other.crt`. `DOVPROXY_TEST_VALKEY_MOVE` names a Valkey cluster of two primaries as `<first>,<second>`. The first holds every slot and has one replica. The second holds no slot and has no replica. Start both with `cluster-allow-replica-migration no`, so the second stays a primary when the test hands its slot back. `DOVPROXY_TEST_VALKEY_SENTINEL` names one sentinel with quorum 1, and `DOVPROXY_TEST_VALKEY_SENTINEL_SET` the set it watches, a primary with one replica. `DOVPROXY_TEST_VALKEY_SENTINEL_PASSWORD` is the sentinel's password and `DOVPROXY_TEST_VALKEY_SENTINEL_DATA_PASSWORD` the one the primary and the replica share, which must be different. These tests fail the set over and change both passwords, then set the old passwords back. One removes the set from the sentinel and adds it again with only its address, quorum 1 and `auth-pass`, so the set loses its other settings. A test whose variable is unset skips. `make test` passes none of them, so run them with `sh scripts/cgo.sh env DOVPROXY_TEST_VALKEY=<host:port> ... go test -run Valkey ./internal/cluster/`. The bans' Valkey tests, `-run BansValkey`, read `DOVPROXY_TEST_VALKEY` and `DOVPROXY_TEST_VALKEY_CLUSTER` and need no replica.
+The Valkey store's tests need a real Valkey. `DOVPROXY_TEST_VALKEY` names a standalone one with exactly one replica. One test detaches that replica with `REPLICAOF NO ONE`, then points it back at the `DOVPROXY_TEST_VALKEY` address, which the replica must reach. The test reaches the replica at the address the primary's `ROLE` reply lists, and skips if nothing answers there. `DOVPROXY_TEST_VALKEY_CLUSTER` names a one-node cluster that holds every slot and has no replica. `DOVPROXY_TEST_VALKEY_TLS` names one that takes only TLS and requires a client certificate, and `DOVPROXY_TEST_VALKEY_TLS_DIR` a directory inside the repository with its `ca.crt`, a `client.crt` and `client.key` from that CA, and an unrelated CA as `other.crt`. `DOVPROXY_TEST_VALKEY_MOVE` names a Valkey cluster of two primaries as `<first>,<second>`. The first holds every slot and has one replica. The second holds no slot and has no replica. Start both with `cluster-allow-replica-migration no`, so the second stays a primary when the test hands its slot back. `DOVPROXY_TEST_VALKEY_SENTINEL` names one sentinel with quorum 1, and `DOVPROXY_TEST_VALKEY_SENTINEL_SET` the set it watches, a primary with one replica. `DOVPROXY_TEST_VALKEY_SENTINEL_PASSWORD` is the sentinel's password and `DOVPROXY_TEST_VALKEY_SENTINEL_DATA_PASSWORD` the one the primary and the replica share, which must be different. These tests fail the set over and change both passwords, then set the old passwords back. One removes the set from the sentinel and adds it again with only its address, quorum 1 and `auth-pass`, so the set loses its other settings. A test whose variable is unset skips. `make test` passes none of them, so run them with `sh scripts/cgo.sh env DOVPROXY_TEST_VALKEY=<host:port> ... go test -run Valkey ./internal/cluster/`. The bans' Valkey tests, `-run BansValkey`, read `DOVPROXY_TEST_VALKEY`, `DOVPROXY_TEST_VALKEY_CLUSTER` and the Sentinel variables, and need no replica on `DOVPROXY_TEST_VALKEY`. The tests of the client the Raft store and the bans share run with `-run ValkeyShared|ValkeySentinelShared`.
 
 ## Run
 
@@ -121,7 +121,7 @@ The proxies talk to each other over mutual TLS. Each one needs a certificate tha
 
 With `cluster.raft.dns` instead of the list, the peers are the `_raft._tcp` SRV records of that name, and each peer's ID is the first label of its target. A proxy then bootstraps only once the records list every ID in `bootstrap` and every proxy the records list has answered. A stale record, one whose proxy is gone, keeps a new cluster from bootstrapping until the record goes.
 
-The first time a user logs in, the leader picks a backend by weighted rendezvous hashing over the backends it reaches. `weight` on a backend entry sets its share, 1 by default. `dovproxyctl user import` assigns existing users to a backend before their first login. `dovproxyctl user assign` refuses a user who already has another backend. `user import -userdb` lists the users through `dovecot.auth.userdb_socket`, and Dovecot refuses that listing on a socket with mode 0666 unless dovproxy's uid or gid owns the socket. Give the `auth-userdb` listener a `group` that matches dovproxy's gid and mode 0660.
+The first time a user logs in, the leader picks a backend by weighted rendezvous hashing over the backends it reaches. `weight` on a backend entry sets its share, 1 by default. `dovproxyctl user import` assigns existing users to a backend before their first login. It commits them 2,000 to a Raft command. With `-userdb` the proxy commits each 2,000 users as the listing delivers them, so it never holds the whole list. If a command fails, the reply says how many users the import assigned before the failure. Those users keep their backend, and a second run counts them as already assigned. `dovproxyctl user assign` refuses a user who already has another backend. `user import -userdb` lists the users through `dovecot.auth.userdb_socket`, and Dovecot refuses that listing on a socket with mode 0666 unless dovproxy's uid or gid owns the socket. Give the `auth-userdb` listener a `group` that matches dovproxy's gid and mode 0660.
 
 Each backend needs a master passdb that accepts the proxy's master user from the proxies' addresses. The proxies' addresses also go in the backend's `login_trusted_networks`, so the backend logs the client's address instead of the proxy's.
 
@@ -140,6 +140,8 @@ Each proxy keeps its own Raft log, the term and vote Raft must not forget, and s
 A 0.2.0 config without `data_dir` kept its Raft state in `/var/lib/dovproxy/raft`. This version keeps it in memory. Add `store: dir` to keep the table across the upgrade.
 
 Raft state carries no mark of the cluster that wrote it. A proxy that finds state from an earlier run can win an election and replace the table with the old one, or route from the old one. So before a proxy starts with `dir` or `valkey` after it ran with another store, delete the old `data_dir`, claims or keys.
+
+This version keeps a proxy's log and snapshot in other Valkey keys than earlier versions did, and ignores the old `<prefix>{<id>}:log` and `<prefix>{<id>}:snapshot`. Before a proxy first starts with this version, delete the keys an earlier version left for it, `<prefix>{<id>}:*`. The proxy then rejoins empty and copies the table from the leader. Upgrade the proxies one at a time, so the others keep the table. The Valkey user needs these commands in this version. The Raft store sends EVALSHA, EVAL, GET, SET, MGET, HGET, HMGET, HSET, HDEL, HEXISTS, EXISTS, DEL, ZADD, ZRANGE, ZREM, ZCOUNT and ZREMRANGEBYSCORE, and WAIT when `wait.replicas` is set. The bans' table, counts and known-good pairs send EVALSHA, EVAL, TIME, GET, SET, MGET, DEL, PEXPIRE, PEXPIREAT, ZADD, ZRANGE, ZREM, ZSCAN, ZSCORE, ZCOUNT, ZCARD, ZREMRANGEBYSCORE and ZREMRANGEBYRANK. The client itself sends HELLO, AUTH, PING, SELECT and CLIENT SETINFO, CLUSTER SHARDS and CLUSTER SLOTS on a Valkey cluster, and ROLE with Sentinel.
 
 A proxy that starts with no Raft state asks the other proxies whether they have any. If one has, it waits and asks again every 2 seconds, so it still bootstraps if that state goes away. The leader still lists it as a member and sends it the log or a snapshot, so it rejoins under its own ID with the whole table. A proxy with `memory` comes back this way from every restart. A store that holds a term or a vote but no log entries and no snapshot counts as empty. The proxy sets the term and the vote back to 0 at start.
 
@@ -170,7 +172,7 @@ With `valkey`, every proxy that shares one Valkey shares its failures, so a Valk
 
 - While Valkey doesn't answer or refuses writes, a proxy that has to save its term or vote, store its first log entry, truncate its log, or read waits and tries again every half second. It keeps its open sessions. Its lease lapses, so it refuses new logins, and it carries on once Valkey answers. A leader whose log write fails steps down at once.
 - Every write runs as one Lua script. When a store opens, it writes a new owner token. From then on the script refuses the writes of an older process with the same ID, and that older process stops at its next term change. If Valkey loses the new token, the store takes its keys back from the process it replaced at its next write. If Valkey loses two takeovers of the same proxy in a row, or loses one while the answer to the next one is lost, the newest process can't write. Once Raft runs, its next term change stops the process, and the restart takes the keys over. Before Raft runs, the process keeps failing to start. A restart ends either case. Each write also carries a counter, and the script refuses one that isn't above the last, so a write that arrives late can't undo a newer one. A snapshot older than the stored one is refused too.
-- Valkey answers a write before its replicas have it and before it is on disk. A failover to a replica loses the writes it hadn't passed on. So does a restart of a Valkey that persists nothing, saves snapshots, or uses the default `appendfsync everysec`. Run it with `appendonly yes` and `appendfsync always`, and with `maxmemory-policy noeviction`, since an evicted key takes a whole log or the vote with it.
+- Valkey answers a write before its replicas have it and before it is on disk. A failover to a replica loses the writes it hadn't passed on. So does a restart of a Valkey that persists nothing, saves snapshots, or uses the default `appendfsync everysec`. Run it with `appendonly yes` and `appendfsync always`, and with `maxmemory-policy noeviction`, since an evicted key takes a log entry, a snapshot, the log's index or the vote with it.
 - A proxy whose writes Valkey lost repairs what it can. At start, a log that misses an entry above its snapshot, or entries or a snapshot without a term, make it delete its own keys and start empty, with its votes held as above. While it runs it checks every 10 seconds. It takes a snapshot over missing log entries, and writes again the term and vote it last saved if Valkey no longer holds them. Raft still loses those entries, as it would on a failed disk, and on every proxy at once when they share the Valkey that lost them. Until the check writes a lost vote again, the proxy can vote a second time in that term.
 
 ```yaml
@@ -178,45 +180,72 @@ cluster:
   raft:
     store: valkey
     valkey:
-      addresses: ["valkey.example.net:6379"]
-      user: dovproxy
-      password_file: /etc/dovproxy/valkey-password
-      database: 0
       prefix: "dovproxy:raft:"
-      tls:
-        ca_file: /etc/dovproxy/valkey-ca.pem
-        cert_file: /etc/dovproxy/valkey.pem
-        key_file: /etc/dovproxy/valkey.key
-      timeout:
-        connect: 5s
-        command: 5s
       wait:
         replicas: 1
         timeout: 1s
 ```
 
-- `addresses` takes one address for a standalone Valkey. For a Valkey cluster, list any of its nodes. With Sentinel, leave it out and set the `sentinel` block below, since the sentinels name the primary.
-- `user` and `password_file` log in. dovproxy reads the file again for each new connection. To change the password without failed logins, add the new one on the primary and every replica with `ACL SETUSER dovproxy >newpassword`, change the file on every proxy, then remove the old one with `ACL SETUSER dovproxy <oldpassword`. These steps are for a user that only dovproxy logs in as. Save both changes on each server, with `ACL SAVE` when it uses an `aclfile` and `CONFIG REWRITE` when it doesn't, or a restart brings the old password back. Valkey doesn't copy ACL users to its replicas, so a replica you skip refuses dovproxy once it is promoted. dovproxy opens connections as it needs them. While the file holds a password the server refuses, each new connection fails, and a leader whose write fails steps down. With `user` empty the user is `default`, and the same commands work on it. The replicas and the sentinels log in as `default` too, unless `masteruser` or `auth-user` gives them another user. So before you remove the old password, also change `masterauth` on the primary and every replica, with `CONFIG SET masterauth newpassword` and `CONFIG REWRITE`, and the set's `auth-pass` on every sentinel, with `SENTINEL SET myprimary auth-pass newpassword`. Otherwise they can't log in again after a dropped connection. `CONFIG SET requirepass` removes the old password at once, so logins fail until the file has the new one.
-- `database` picks the database. A Valkey cluster has only 0.
-- `prefix`, `dovproxy:raft:` unless set, starts every key. A proxy's keys are `<prefix>{<id>}:log`, a sorted set, and the hashes `<prefix>{<id>}:stable`, `<prefix>{<id>}:snapshot` and `<prefix>{<id>}:fence`, which holds the owner token and the write counter. The ID in braces is a hash tag, so a Valkey cluster keeps all four in one slot and each write goes to one node. The prefix can't hold braces. Two dovproxy clusters that share a Valkey need different prefixes or databases.
-- `tls` turns on with `ca_file`. `cert_file` and `key_file` add a client certificate. dovproxy reads the three files again for each new connection. It checks the server's certificate against the host in the address it dials. On a Valkey cluster it dials the addresses the nodes announce, so their certificates must name those addresses, IPs included when the nodes announce IPs. The sentinels use the same three files, and dovproxy dials the primary at the address they give. It also dials the sentinels it learns at the addresses they announce, so their certificates must name those addresses.
-- `timeout.connect` limits each connect and `timeout.command` each command, 5s each unless set.
+The store reaches Valkey through the top-level `valkey` block, which [Valkey](#valkey) describes, and the load fails without that block. `cluster.raft.valkey` holds only `prefix` and `wait`.
+
+- `prefix`, `dovproxy:raft:` unless set, starts every key. Each log entry of a proxy has a string key of its own, `<prefix>{<id>}:entry:<index>`. The sorted set `<prefix>{<id>}:entries:<n>` holds the indexes of the n-th block of 65,536, counting from 0, and the sorted set `<prefix>{<id>}:entrysets` lists the blocks that hold an index. The hash `<prefix>{<id>}:stable` holds the term and the vote. The latest snapshot sits in the string keys `<prefix>{<id>}:snap:<snapshot id>:<n>`, and the hash `<prefix>{<id>}:snapmeta` names them with the snapshot's meta and their count. The hash `<prefix>{<id>}:fence` holds the owner token and the write counter. The ID in braces is a hash tag, so a Valkey cluster keeps all of a proxy's keys in one slot and each write goes to one node. The prefix can't hold braces. Two dovproxy clusters that share a Valkey need different prefixes or databases.
 - `wait.replicas` makes each write wait until that many replicas hold it, for up to `wait.timeout`, 1s unless set, and fails the write if fewer do. Raft then counts a write only once a replica holds it, and a failover to a replica that has it loses nothing Raft counted. A failover can still promote a replica that lacks the write. While fewer replicas answer, Raft can't commit, a proxy that has to save its term waits, and the proxies' leases lapse. The default, 0, waits for none.
 
-With Sentinel, the block looks like this. `database`, `prefix`, `tls`, `timeout` and `wait` stay as above.
+When Sentinel fails over, the failover loses the writes the replica hadn't received, including any the old primary takes before dovproxy moves to the new one. To avoid that, set `wait.replicas` to the number of replicas. If there are more replicas than `wait.replicas`, another one can still acknowledge a write that the promoted one lacks. With `wait.replicas` at the number of replicas, one or more, every write after a failover also fails until the old primary is back as a replica, about 15 seconds after a `SENTINEL FAILOVER`.
+
+No key comes near 30 MB, even with 500,000 users:
+
+- An entry key holds one log entry in a binary form, with its data compressed by deflate when it is longer than 1 KiB. The leader refuses a command whose JSON takes more than 1 MiB before it reaches Raft, so no entry key grows past that. An import command of 2,000 users takes about 29 KB.
+- An `entries:<n>` set holds at most 65,536 indexes, about 70 bytes each, so it stays under 4.6 MB however fast the log grows. Raft keeps 10,240 entries after a snapshot and takes the next snapshot once 8,192 more pile up, so the log usually spans one or two sets. `entrysets` holds one member per set, so a log of a billion entries needs about 15,300 members, about 1 MB.
+- Raft's snapshot is compressed by deflate as it is written and split into chunk keys of at most 16 MiB. The table of 500,000 users makes a 40 MB snapshot, which compresses to 6 MB, one chunk.
+- `stable`, `snapmeta` and `fence` hold a few short fields each.
+
+A new snapshot writes its chunks first. Then one script switches `snapmeta` to them and deletes the chunks of the snapshot it replaces. It refuses the switch while one of the new chunks is missing. A proxy that stops before the switch keeps the old snapshot, and its next snapshot or start deletes the chunks it left.
+
+The Valkey user needs these commands on the keys under `prefix`: EVALSHA and EVAL, GET, SET, MGET, HGET, HMGET, HSET, HDEL, HEXISTS, EXISTS, DEL, ZADD, ZRANGE, ZREM, ZCOUNT and ZREMRANGEBYSCORE. Valkey checks the commands a script runs against the user too. Add WAIT when `wait.replicas` is set, CLUSTER SHARDS and CLUSTER SLOTS on a Valkey cluster, and ROLE with Sentinel. The client also sends HELLO, AUTH, PING, SELECT and CLIENT SETINFO, which the `@connection` category covers:
+
+```
+ACL SETUSER dovproxy on >password ~dovproxy:raft:* +@connection +evalsha +eval +get +set +mget +hget +hmget +hset +hdel +hexists +exists +del +zadd +zrange +zrem +zcount +zremrangebyscore +wait +cluster|shards +cluster|slots +role
+```
+
+## Valkey
+
+The top-level `valkey` block names the Valkey that `cluster.raft.store: valkey` and the login bans use. Each proxy opens one client for it. The Raft store and the bans share that client, so a proxy holds one set of connections to the sentinels and the primary. With the block, the bans keep everything in Valkey, the bans themselves, the counts and the known-good pairs, with or without a cluster block and whatever the store, as [Login bans](#login-bans) describes. Without the block nothing uses Valkey.
 
 ```yaml
-cluster:
-  raft:
-    store: valkey
-    valkey:
-      user: ""
-      password_file: /etc/dovproxy/valkey-password
-      sentinel:
-        master_set: myprimary
-        addresses: ["sentinel-a.example.net:26379", "sentinel-b.example.net:26379"]
-        user: ""
-        password_file: /etc/dovproxy/sentinel-password
+valkey:
+  addresses: ["valkey.example.net:6379"]
+  user: dovproxy
+  password_file: /etc/dovproxy/valkey-password
+  database: 0
+  tls:
+    ca_file: /etc/dovproxy/valkey-ca.pem
+    cert_file: /etc/dovproxy/valkey.pem
+    key_file: /etc/dovproxy/valkey.key
+  timeout:
+    connect: 5s
+    command: 5s
+```
+
+A `valkey` block that sets neither `addresses` nor `sentinel.master_set` fails the load. These keys sat under `cluster.raft.valkey` in earlier versions. A config that still sets one there fails to load, and the error names its new key. dovproxy reads the block once, at start. A reload that changes it logs `valkey changed; it takes effect on restart` and keeps the running client.
+
+- `addresses` takes one address for a standalone Valkey. For a Valkey cluster, list any of its nodes. With Sentinel, leave it out and set the `sentinel` block below, since the sentinels name the primary.
+- `user` and `password_file` log in. dovproxy reads the file again for each new connection. To change the password without failed logins, add the new one on the primary and every replica with `ACL SETUSER dovproxy >newpassword`, change the file on every proxy, then remove the old one with `ACL SETUSER dovproxy <oldpassword`. These steps are for a user that only dovproxy logs in as. Save both changes on each server, with `ACL SAVE` when it uses an `aclfile` and `CONFIG REWRITE` when it doesn't, or a restart brings the old password back. Valkey doesn't copy ACL users to its replicas, so a replica you skip refuses dovproxy once it is promoted. dovproxy opens connections as it needs them. While the file holds a password the server refuses, each new connection fails, a leader whose write fails steps down, and the bans count nothing. With `user` empty the user is `default`, and the same commands work on it. The replicas and the sentinels log in as `default` too, unless `masteruser` or `auth-user` gives them another user. So before you remove the old password, also change `masterauth` on the primary and every replica, with `CONFIG SET masterauth newpassword` and `CONFIG REWRITE`, and the set's `auth-pass` on every sentinel, with `SENTINEL SET myprimary auth-pass newpassword`. Otherwise they can't log in again after a dropped connection. `CONFIG SET requirepass` removes the old password at once, so logins fail until the file has the new one.
+- `database` picks the database. A Valkey cluster has only 0.
+- `tls` turns on with `ca_file`. `cert_file` and `key_file` add a client certificate. dovproxy reads the three files again for each new connection. It checks the server's certificate against the host in the address it dials. On a Valkey cluster it dials the addresses the nodes announce, so their certificates must name those addresses, IPs included when the nodes announce IPs. The sentinels use the same three files, and dovproxy dials the primary at the address they give. It also dials the sentinels it learns at the addresses they announce, so their certificates must name those addresses.
+- `timeout.connect` limits each connect and `timeout.command` each command, 5s each unless set.
+
+With Sentinel, the block looks like this. `database`, `tls` and `timeout` stay as above.
+
+```yaml
+valkey:
+  user: ""
+  password_file: /etc/dovproxy/valkey-password
+  sentinel:
+    master_set: myprimary
+    addresses: ["sentinel-a.example.net:26379", "sentinel-b.example.net:26379"]
+    user: ""
+    password_file: /etc/dovproxy/sentinel-password
 ```
 
 - `sentinel.master_set` turns Sentinel on. It is the name in the sentinels' `sentinel monitor` line.
@@ -224,17 +253,13 @@ cluster:
 - `sentinel.user` logs in to the sentinels. The `user` above it logs in to the primary.
 - `sentinel.password_file` holds the sentinels' password, and the `password_file` above it the primary's. dovproxy reads the file again for each new connection to that side, so a changed password needs no restart. Change either one as described for `password_file` above, the sentinels' on every sentinel. A sentinel has no `CONFIG REWRITE`, so save the change there with `SENTINEL FLUSHCONFIG`, or with `ACL SAVE` when it uses an `aclfile`. With `sentinel.user` empty, also run `SENTINEL CONFIG SET sentinel-pass newpassword` on every sentinel before you remove the old password, because the sentinels log in to each other as `default` too, unless `sentinel-user` names another user.
 
-When Sentinel fails over, dovproxy moves to the new primary, within about 5 seconds if it missed the announcement. The failover loses the writes the replica hadn't received, including any the old primary takes before dovproxy moves. To avoid that, set `wait.replicas` to the number of replicas. If there are more replicas than `wait.replicas`, another one can still acknowledge a write that the promoted one lacks. With `wait.replicas` at the number of replicas, one or more, every write after a failover also fails until the old primary is back as a replica, about 15 seconds after a `SENTINEL FAILOVER`.
+When Sentinel fails over, dovproxy moves to the new primary, within about 5 seconds if it missed the announcement.
 
 With Sentinel, dovproxy replaces its client when calls to Valkey fail and the last good answer is 10 seconds old. While the primary refuses it, valkey-go's Sentinel client starts a new retry loop on each failed refresh, and only closing the client ends them. dovproxy also limits its connects to the sentinels to 5 a second, after a first 10.
 
-A refresh can also fail while the primary still answers, for example when the sentinels no longer know `master_set` or refuse the password. The same happens when the sentinels are down behind a proxy or load balancer that still accepts connections, because dovproxy counts such sentinels as reachable. A healthy client connects to the sentinels a few times in all, so dovproxy logs a warning when one client reaches 100 connects. The count starts again after a minute in which dovproxy tried no sentinel. At 3000, about 10 minutes at that rate, it replaces the client even though the primary answers. It then can't use Valkey until a sentinel names a primary it can reach. Every proxy that shares the sentinels does this at about the same time, so the leases lapse and logins fail on all of them until a sentinel knows the set again. Act on the warning before that.
+A refresh can also fail while the primary still answers, for example when the sentinels no longer know `master_set` or refuse the password. The same happens when the sentinels are down behind a proxy or load balancer that still accepts connections, because dovproxy counts such sentinels as reachable. A healthy client connects to the sentinels a few times in all, so dovproxy logs a warning when one client reaches 100 connects. The count starts again after a minute in which dovproxy tried no sentinel. At 3000, about 10 minutes at that rate, it replaces the client even though the primary answers. It then can't use Valkey until a sentinel names a primary it can reach. Every proxy that shares the sentinels does this at about the same time. With `cluster.raft.store: valkey` the leases then lapse and logins fail on all of them until a sentinel knows the set again, and the bans count nothing meanwhile. Act on the warning before that.
 
-The Valkey user needs these commands on the keys under `prefix`: EVALSHA and EVAL, HGET, HMGET, HSET, HEXISTS, EXISTS, DEL, ZADD, ZRANGE, ZCOUNT and ZREMRANGEBYSCORE. Valkey checks the commands a script runs against the user too. Add WAIT when `wait.replicas` is set, CLUSTER SHARDS and CLUSTER SLOTS on a Valkey cluster, and ROLE with Sentinel. The client also sends HELLO, AUTH, PING, SELECT and CLIENT SETINFO, which the `@connection` category covers:
-
-```
-ACL SETUSER dovproxy on >password ~dovproxy:raft:* +@connection +evalsha +eval +hget +hmget +hset +hexists +exists +del +zadd +zrange +zcount +zremrangebyscore +wait +cluster|shards +cluster|slots +role
-```
+The block's user needs the `@connection` category, which covers the HELLO, AUTH, PING, SELECT and CLIENT SETINFO the client sends. It also needs CLUSTER SHARDS and CLUSTER SLOTS on a Valkey cluster, and ROLE with Sentinel. The Raft store above and the bans in [Login bans](#login-bans) list the commands they add.
 
 The sentinel user needs SENTINEL SENTINELS, SENTINEL GET-MASTER-ADDR-BY-NAME, SUBSCRIBE and UNSUBSCRIBE, access to the sentinels' event channels, and the same `@connection` category:
 
@@ -456,36 +481,73 @@ Each value above is the default, except `whitelist`, which is empty unless set. 
 - A drive-by is an IMAP, POP3, ManageSieve or submission connection that ends with no login that auth answered and none that a ban refused. It failed its TLS handshake, or it got the greeting and then timed out, broke the protocol, closed, or tried a login that auth never answered, such as an aborted AUTHENTICATE or one with an unknown mechanism. A connection the proxy ended doesn't count, and neither does one that never got the greeting because auth was down. A connection whose PROXY header has the LOCAL command doesn't count either, since load balancers send their health checks that way. LMTP and doveadm count nothing. Put load balancers and monitoring hosts in `whitelist`, because any other check that connects and closes is a drive-by.
 - With `forwarded_ip`, the address that counts is the one a trusted host forwards. That is the source in a PROXY header from a host in `haproxy_trusted_networks`, or `x-originating-ip` in IMAP `ID` or `ADDR` in `XCLIENT` from a host in `login_trusted_networks`. A host that forwards nothing counts as itself. Without `forwarded_ip`, the connecting address counts. A ban covers the first `prefix.ipv4` or `prefix.ipv6` bits of the address.
 - `user.failures` failed logins for one user within `user.window` ban that user for `user.ban`. The user is the name in auth's FAIL reply. `ip.failures` failed logins from one range within `ip.window`, for at least `ip.users` users, ban the range for `ip.ban`. `driveby.connections` drive-bys from one range within `driveby.window` ban the range for `driveby.ban`. Set `failures` or `connections` to 0 to turn a rule off.
-- A login that auth accepts and no ban refuses marks its user known good from the `known_good.prefix` range of its address, for `known_good.keep`. Being known good never skips auth. With `user.skip_known_good`, a user ban lets the user in from their known-good ranges. With `ip.skip_known_good`, an ip or drive-by ban lets in the users known good from that range. Each user keeps at most `known_good.max_per_user` pairs, and a new pair past that drops the user's oldest. 0 sets no limit. The limit holds in the Raft table and without a cluster block. In Valkey each pair expires on its own, so the limit doesn't apply there.
+- A login that auth accepts and no ban refuses marks its user known good from the `known_good.prefix` range of its address, for `known_good.keep`. Being known good never skips auth. With `user.skip_known_good`, a user ban lets the user in from their known-good ranges. With `ip.skip_known_good`, an ip or drive-by ban lets in the users known good from that range. Each user keeps at most `known_good.max_per_user` pairs, and a new pair past that drops the user's oldest. 0 sets no limit. The limit holds in the Raft table and in memory. In Valkey each pair expires on its own, so the limit doesn't apply there. Valkey keeps at most 50,000 users for each range instead, the ones who logged in from it last. A new pair past that drops the oldest, and that user is no longer known good from the range until they log in from it again, so `skip_known_good` doesn't let them through there meanwhile.
 - dovproxy never counts an address in `whitelist`, and no ban refuses a login from one, a user ban included.
 - `reply` sets what a refused login gets. `fail` sends the normal authentication failure. `ban` sends a temporary failure with the text `Temporarily banned.`, as IMAP `NO [UNAVAILABLE]`, POP3 `-ERR [SYS/TEMP]`, ManageSieve `NO (TRYLATER)` and submission `454 4.7.0`. `close` closes the connections of a range an ip or drive-by ban covers, before TLS and before the greeting, so it turns away known-good users too. Under `close` a user ban answers as `fail` does.
 - A refused login's reply waits until Dovecot's `auth_failure_delay` has passed since the client sent the last line of the login, or since auth accepted it, as auth holds its own FAIL. A login a ban refuses before auth still gets the challenges auth would send first: LOGIN's `Username:` and `Password:` prompts, or one empty challenge for another mechanism without an initial response. The client can't tell a ban from a wrong password by the timing or by the exchange. dovproxy reads `auth_failure_delay` for each protocol through doveconf when the `bans` block is present, and again at each reload.
 
 dovproxy checks a login's range before the auth cache and auth. If `ip.skip_known_good` is off, or no user is known good from the range, it refuses the login without asking auth. Otherwise it asks auth or the auth cache who the user is, and refuses the login unless that user is known good there. dovproxy has no code for any SASL mechanism, so it learns the user only from the answer of auth or the auth cache. It checks a user ban at that point, before the session cache. A ban that covers the login then refuses whatever auth answered, except a temporary failure, which passes through. That includes a right password, an OK with `nologin` and a FAIL with any code. The refusal waits `auth_failure_delay` from auth's answer, unless auth's FAIL already took that long, so a right password and a wrong one answer after about the same time.
 
-Without Valkey, each proxy counts in its own memory. A count that reaches its limit commits one ban through Raft, with its kind, target, end time and counts. Every proxy enforces the ban, it survives a restart, and it ends by itself at its end time. An attacker spread over N proxies gets up to N times the attempts before the first ban. Known-good pairs go through Raft too. A proxy commits a pair the first time it sees it, and again once its entry is older than half of `known_good.keep`. The leader dates each ban, unban and known-good command with its own clock. A table keeps an ended ban or pair for a day after its end before it drops it, and a lookup always uses the entry's own end. Without a cluster block, the bans and the pairs live in the proxy's memory and a restart clears them.
+Without Valkey, each proxy counts in its own memory. A count that reaches its limit commits one ban through Raft, with its kind, target, end time and counts. Every proxy enforces the ban, it survives a restart, and it ends by itself at its end time. An attacker spread over N proxies gets up to N times the attempts before the first ban. Known-good pairs go through Raft too. A proxy commits a pair the first time it sees it, and again once its entry is older than half of `known_good.keep`. The leader dates each ban, unban and known-good command with its own clock. A table keeps an ended ban or pair for a day after its end before it drops it, and a lookup always uses the entry's own end. Without a cluster block either, the bans and the pairs live in the proxy's memory and a restart clears them.
 
-With `cluster.raft.store: valkey`, the counts and the known-good pairs live in that Valkey under `valkey.prefix`, with the store's connection settings, so every proxy counts against the same numbers. The bans still go through Raft. A Valkey call waits at most `timeout.command`, and once 64 calls are waiting, new ones fail at once. Those refused calls don't mark Valkey as down in the log. A failed call counts nothing, and a known-good lookup that fails is a miss. Counting and marking run in the background and never hold up a login. Each key is a sorted set, and each command touches one key, so the keys work on a Valkey cluster:
+With the top-level `valkey` block, which [Valkey](#valkey) describes, the bans, the counts and the known-good pairs live in that Valkey under `bans.valkey.prefix`, so every proxy that shares it counts against the same numbers and enforces the same bans. That holds with or without a cluster block, whatever `cluster.raft.store` is, and the bans use the client the proxy shares with the Raft store. Nothing of the bans then goes through Raft. A Valkey call waits at most `valkey.timeout.command`, and so do the known-good lookups of one login all together. Once 64 calls are waiting, new ones fail at once. Those refused calls don't mark Valkey as down in the log. A failed call counts nothing, and a known-good lookup that fails is a miss. Counting and marking run in the background and never hold up a login. The counts and the pairs live in sorted sets, and each of their commands touches one key, so the keys work on a Valkey cluster:
 
-| Key after `valkey.prefix` | Members | Score | Expires |
+| Key after `bans.valkey.prefix` | Members | Score | Expires |
 |---|---|---|---|
 | `fail:user:<user>` | one per failed login | Unix milliseconds | `user.window` after the last |
 | `fail:ip:<range>` | one per failed login | Unix milliseconds | `ip.window` after the last |
 | `users:ip:<range>` | the users those failures named | their last failure | `ip.window` after the last |
 | `driveby:<range>` | one per drive-by | Unix milliseconds | `driveby.window` after the last |
-| `good:<range>` | the users known good from the range | their last login | `known_good.keep` after the last |
+| `good:<range>` | the users known good from the range, at most 50,000 | their last login | `known_good.keep` after the last |
 
-`<range>` is the network in CIDR form, such as `192.0.2.10/32` or `2001:db8::/64`. A count keeps at most its limit of members, and a ban deletes the counts of its target. The Valkey user needs ZADD, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZCARD, ZSCORE, ZCOUNT, PEXPIRE and DEL on these keys. This adds them to the store's user from above:
+`<range>` is the network in CIDR form, such as `192.0.2.10/32` or `2001:db8::/64`. A count keeps at most its limit of members, and a ban deletes the counts of its target. A user name longer than 254 bytes goes into key names and members as `#` and the hex SHA-256 of the name, in the counts, the known-good pairs and the bans' members and keys. A ban's JSON keeps the name as given.
+
+Two kinds of key hold the bans themselves. Both carry the hash tag `{bans}`, so each script touches one slot of a Valkey cluster, and `bans.valkey.prefix` can't hold braces:
+
+| Key after `bans.valkey.prefix` | Type | Holds | Expires |
+|---|---|---|---|
+| `{bans}:set:<n>`, n from 0 to 15 | sorted set | a member `<kind> <target>` for each ban, such as `ip 192.0.2.10/32`, scored by the ban's end in Unix milliseconds. The FNV-1a hash of the member picks its set | never |
+| `{bans}:ban:<kind> <target>` | string | the ban as JSON as it started, with its start, end, counts and source. An extension moves the score and this key's expiry, not the JSON | an hour after the ban's end |
+
+No key may grow past 30 MB. Each ban's JSON has a key of its own, and the 16 sets hold only the members. With Valkey's overhead a member takes at most about 400 bytes, for a user name of 254 bytes, so a set stays under 30 MB up to about 75,000 bans, some 1.2 million in all. dovproxy reads each set 1000 members at a time with ZSCAN and the bans' keys 1000 at a time with MGET, each read within `valkey.timeout.command`, so no reply carries the whole table.
+
+A ban starts with one Lua script, which takes the ban's length and dates its end with Valkey's clock. If the ban already holds, the script keeps the later of the two ends. Otherwise it writes both keys and reports a new ban. When it replaces a ban whose end passed and that no proxy removed yet, it returns that ban too, and the proxy logs its `ban ended` before the new `ban started`. The proxy whose script started the ban logs `ban started` and counts it, so two proxies that start the same ban at once log it once. Every second each proxy runs a second script. It removes the bans whose end passed on Valkey's clock and returns them, and the proxy logs `ban ended` for each ban it removed. So each end is logged once.
+
+Each proxy keeps a copy of the table and reads it again every second. It also reads it before its first login check, at start and when a reload turns bans on. If Valkey doesn't answer then, a proxy that is starting has an empty copy, and a reload keeps the copy it had when bans went off. Either way it keeps reading every second. A login checks only the copy, and the reads and scripts run in the background, so Valkey never holds up a login. A ban holds at once on the proxy that started it and within a second on the others. While Valkey doesn't answer, the copy stays as it was and each ban in it stops at its own end by the proxy's clock. Ends that pass meanwhile are logged once Valkey answers again. `dovproxyctl ban list`, `ban add` and `ban remove` work on this table as they do on the Raft table, and `dovproxy_bans_active` counts the copy.
+
+Proxies that share a Valkey through Sentinel, which works without a cluster block too, as in a Kubernetes Deployment:
+
+```yaml
+valkey:
+  password_file: /etc/dovproxy/valkey-password
+  sentinel:
+    master_set: myprimary
+    addresses: ["sentinel-a.example.net:26379", "sentinel-b.example.net:26379"]
+    password_file: /etc/dovproxy/sentinel-password
+bans:
+  valkey:
+    prefix: "dovproxy:bans:"
+```
+
+A reload applies a new `bans.valkey.prefix`. The bans and counts under the old prefix stay in Valkey but no longer apply. A change to the `valkey` block takes a restart.
+
+The Valkey user needs ZADD, ZREMRANGEBYSCORE, ZREMRANGEBYRANK, ZCARD, ZSCORE, ZCOUNT, PEXPIRE and DEL on the bans' keys for the counts and the pairs. The table of bans also needs EVALSHA, EVAL, TIME, GET, SET, PEXPIREAT, ZRANGE, ZREM, ZSCAN and MGET, since Valkey checks the commands a script runs against the user too. This adds all of them to the user:
 
 ```
-ACL SETUSER dovproxy ~dovproxy:bans:* +zadd +zremrangebyscore +zremrangebyrank +zcard +zscore +zcount +pexpire +del
+ACL SETUSER dovproxy ~dovproxy:bans:* +zadd +zremrangebyscore +zremrangebyrank +zcard +zscore +zcount +pexpire +del +evalsha +eval +time +get +set +pexpireat +zrange +zrem +zscan +mget
 ```
 
-The cluster's leader logs `ban started` when it commits a ban, with its kind, target, start, end, counts and source, the proxy that counted it. Without a cluster block the proxy logs it. The leader logs `ban ended` once the end passes, and the proxy that serves `dovproxyctl ban remove` logs it with `reason=removed`. A refused login's `authentication failed` line has `reason=banned:<kind>`. No ban metric has a user label:
+A user that only the bans use also needs `on`, its password, and the connection commands [Valkey](#valkey) lists:
+
+```
+ACL SETUSER dovproxy on >password ~dovproxy:bans:* +@connection +zadd +zremrangebyscore +zremrangebyrank +zcard +zscore +zcount +pexpire +del +evalsha +eval +time +get +set +pexpireat +zrange +zrem +zscan +mget +cluster|shards +cluster|slots +role
+```
+
+`ban started` carries the ban's kind, target, start, end, counts and source, the proxy that counted it, by its cluster ID, or by its host name with the `valkey` block and no cluster block. With Valkey, the proxy whose script started the ban logs it, and the proxy that removed an ended ban from Valkey logs `ban ended`, as above. Without Valkey, the cluster's leader logs `ban started` when it commits a ban and `ban ended` once the end passes, and without a cluster block the proxy logs both. The proxy that serves `dovproxyctl ban remove` logs it with `reason=removed`. With Valkey it logs each ban the removal took out of Valkey. A ban whose end already passed stays for the once-a-second script, so its end line says `reason=expired`. A refused login's `authentication failed` line has `reason=banned:<kind>`. No ban metric has a user label:
 
 - `dovproxy_ban_failures_total` counts failed logins by the rule that counted them, user or ip
 - `dovproxy_ban_drivebys_total` counts drive-bys by protocol and reason
-- `dovproxy_bans_started_total` counts bans by kind, on the leader that committed each one, or on the proxy without a cluster block
+- `dovproxy_bans_started_total` counts bans by kind, with Valkey on the proxy whose script started each one, else on the leader that committed it, or on the proxy without a cluster block
 - `dovproxy_bans_active` is the bans that hold now, by kind
 - `dovproxy_ban_refusals_total` counts refused logins, and connections `close` turned away, by protocol and kind
 - `dovproxy_ban_known_good_total` counts logins a ban let through as known good, by protocol and kind
@@ -502,7 +564,7 @@ dovproxyctl ban remove ip 192.0.2.7
 
 An address takes the `prefix` bits. A network in CIDR form keeps its prefix length, with its host bits cleared and an IPv4-mapped network written as IPv4. `ban add` on a target that is already banned keeps the later end. `ban remove ip` ends the range's ip and drive-by bans. While bans are off, the commands answer 404.
 
-In a cluster, add the `bans` block only once every proxy runs a version with bans. An older leader refuses ban commits, and an older follower leaves bans and known-good pairs out of its table and its snapshots.
+In a cluster without the `valkey` block, add the `bans` block only once every proxy runs a version with bans. An older leader refuses ban commits, and an older follower leaves bans and known-good pairs out of its table and its snapshots.
 
 ## License
 

@@ -13,12 +13,15 @@ import (
 	"dovproxy/internal/config"
 )
 
-func newBansValkey(t *testing.T, v config.RaftValkey, prefix string) *BansValkey {
+// newBansValkey makes the bans' store on a client of its own, which closes with it.
+func newBansValkey(t *testing.T, v testValkey, prefix string) *BansValkey {
 	t.Helper()
-	b, err := OpenBansValkey(v, prefix, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	k, err := OpenValkey(v.Valkey, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	b := OpenBansValkey(k, prefix)
+	k.Close()
 	t.Cleanup(b.Close)
 	return b
 }
@@ -135,10 +138,10 @@ func TestBansValkeyEngines(t *testing.T) {
 	}
 	es[0].MarkGood("alice@example.com", netip.MustParseAddr("192.0.2.10"))
 	es[0].Wait()
-	if got := es[1].Admit("imap", "alice@example.com", netip.MustParseAddr("192.0.2.10"), "", true); got != "" {
+	if got := es[1].Admit("imap", "alice@example.com", netip.MustParseAddr("192.0.2.10"), bans.Wait{}, true); got != "" {
 		t.Errorf("the pair p1 marked on p2: %q", got)
 	}
-	if got := es[1].Admit("imap", "alice@example.com", netip.MustParseAddr("192.0.2.11"), "", true); got != bans.KindUser {
+	if got := es[1].Admit("imap", "alice@example.com", netip.MustParseAddr("192.0.2.11"), bans.Wait{}, true); got != bans.KindUser {
 		t.Errorf("another address: %q", got)
 	}
 }

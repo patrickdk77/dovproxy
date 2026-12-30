@@ -30,8 +30,9 @@ type raftStores struct {
 }
 
 // openStores opens the stores cluster.raft.store names. An empty store is memory. The
-// Valkey store's calls that repeat until Valkey answers stop once stop closes.
-func openStores(cl config.Cluster, hlog hclog.Logger, log *slog.Logger, stop <-chan struct{}) (raftStores, error) {
+// Valkey store uses k, and its calls that repeat until Valkey answers stop once stop
+// closes.
+func openStores(cl config.Cluster, k *Valkey, hlog hclog.Logger, log *slog.Logger, stop <-chan struct{}) (raftStores, error) {
 	switch cl.Raft.Store {
 	case "", config.RaftStoreMemory:
 		m := raft.NewInmemStore()
@@ -39,7 +40,7 @@ func openStores(cl config.Cluster, hlog hclog.Logger, log *slog.Logger, stop <-c
 	case config.RaftStoreDir:
 		return openDirStores(cl.Raft.DataDir, hlog)
 	case config.RaftStoreValkey:
-		return openValkeyStores(cl.ID, cl.Raft.Valkey, log, stop)
+		return openValkeyStores(cl.ID, cl.Raft.Valkey, k, log, stop)
 	}
 	return raftStores{}, fmt.Errorf("cluster.raft.store %q is not memory, dir or valkey", cl.Raft.Store)
 }

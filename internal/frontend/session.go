@@ -382,11 +382,12 @@ type Session struct {
 	authAnswer string
 	authStart  time.Time
 	authTook   time.Duration
-	// banWait is the kind of a range ban that refuses the login unless auth names a
-	// user known good from the address, and banClosed a connection bans.reply close
-	// turned away. banFrom is when the login command or its last SASL response
-	// arrived, and authAt when auth or the auth cache answered it.
-	banWait         string
+	// banWait is what the check before auth left to the check after it: the kind of a
+	// range ban that refuses the login unless auth names a user known good from the
+	// address. banClosed is a connection bans.reply close turned away. banFrom is when
+	// the login command or its last SASL response arrived, and authAt when auth or the
+	// auth cache answered it.
+	banWait         bans.Wait
 	banClosed       bool
 	banFrom, authAt time.Time
 	// loginAnswered is a login that auth or the auth cache answered, that got a

@@ -29,7 +29,7 @@ func NewBans(reg prometheus.Registerer, active func() map[string]int) *Bans {
 			"One failed login counts once for each rule that counted it.", "kind"),
 		DriveBys: counter("ban_drivebys_total", "Connections that ended with no login auth answered that the drive-by rule counted, by protocol and reason.",
 			"protocol", "reason"),
-		Started: counter("bans_started_total", "Bans started, by kind: user, ip or driveby, counted on the cluster's leader, or without a cluster block on the proxy.", "kind"),
+		Started: counter("bans_started_total", "Bans started, by kind: user, ip or driveby, counted with Valkey on the proxy that started the ban, else on the cluster's leader, or without a cluster block on the proxy.", "kind"),
 		Refusals: counter("ban_refusals_total", "Logins and connections a ban refused, by protocol and the ban's kind.",
 			"protocol", "kind"),
 		KnownGood: counter("ban_known_good_total", "Logins a ban would have refused that went on because the user is known good from the address, by protocol and the ban's kind.",

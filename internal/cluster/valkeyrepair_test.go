@@ -2,12 +2,12 @@ package cluster
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,12 +69,14 @@ func TestValkeyStoreLogsDropsTheTailAbove(t *testing.T) {
 }
 
 // A store that opens takes the keys over: the older store of the same proxy can't
-// write from then on. A write whose counter is not above the stored one, a snapshot
-// older than the stored one, and a takeover from an owner the keys no longer have are
-// refused.
+// write from then on, neither log entries, deletes, stable values, snapshot chunks nor
+// the switch to a snapshot whose chunks it wrote before. A write whose counter is not
+// above the stored one, a snapshot older than the stored one, and a takeover from an
+// owner the keys no longer have are refused.
 func TestValkeyWritesAreFenced(t *testing.T) {
 	addr := valkeyAddr(t, valkeyEnv)
 	v := valkeyConfig(addr, valkeyPrefix(t))
+	raw := rawValkey(t, addr)
 	old := newTestValkeyStore(t, v, "p1")
 	if _, err := old.open(); err != nil {
 		t.Fatal(err)
@@ -85,6 +87,10 @@ func TestValkeyWritesAreFenced(t *testing.T) {
 	if err := old.SetUint64(keyCurrentTerm, 1); err != nil {
 		t.Fatal(err)
 	}
+	chunks, cerr := old.putChunks("1-7-1", []byte("chunk"))
+	if cerr != nil || chunks != 1 {
+		t.Fatalf("chunks of the older store: %d %v", chunks, cerr)
+	}
 	cur := newTestValkeyStore(t, v, "p1")
 	if _, err := cur.open(); err != nil {
 		t.Fatal(err)
@@ -92,9 +98,28 @@ func TestValkeyWritesAreFenced(t *testing.T) {
 	if err := old.StoreLogs([]*raft.Log{entry(2, 1, "b")}); !errors.Is(err, errFenced) {
 		t.Fatalf("a log write of the older store: %v", err)
 	}
+	if n, err := raw.Do(context.Background(), raw.B().Exists().Key(old.entryKey(2)).Build()).AsInt64(); err != nil || n != 0 {
+		t.Fatalf("a refused log write left its entry key: %d %v", n, err)
+	}
+	if err := old.DeleteRange(1, 1); !errors.Is(err, errFenced) {
+		t.Fatalf("a delete of the older store: %v", err)
+	}
 	if err := old.SetUint64(keyCurrentTerm, 9); !errors.Is(err, errFenced) {
 		t.Fatalf("a stable write of the older store: %v", err)
 	}
+	if _, err := old.putChunks("1-8-1", []byte("chunk")); !errors.Is(err, errFenced) {
+		t.Fatalf("a chunk write of the older store: %v", err)
+	}
+	if err := old.putSnapshot(raft.SnapshotMeta{ID: "1-7-1", Index: 7, Term: 1}, chunks); !errors.Is(err, errFenced) {
+		t.Fatalf("the older store's switch to its snapshot: %v", err)
+	}
+	if err := (&valkeySink{s: old, meta: raft.SnapshotMeta{ID: "1-8-1", Index: 8, Term: 1}}).Close(); !errors.Is(err, errFenced) {
+		t.Fatalf("a snapshot of the older store: %v", err)
+	}
+	if l, err := (valkeySnapshots{cur}).List(); err != nil || len(l) != 0 {
+		t.Fatalf("snapshots after the older store's were refused: %+v %v", l, err)
+	}
+	checkLogs(t, cur, 1, 1)
 	if err := cur.StoreLogs([]*raft.Log{entry(2, 1, "c")}); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +207,8 @@ func TestValkeyOutageUnderLoad(t *testing.T) {
 	prefix := valkeyPrefix(t)
 	c := newTestCluster(t, 3)
 	c.startStores(3, func(_ int, cl *config.Cluster) {
-		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey = config.RaftStoreValkey, "", valkeyConfig(gate.addr(), prefix)
+		v := valkeyConfig(gate.addr(), prefix)
+		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey, c.valkey = config.RaftStoreValkey, "", v.RaftValkey, v.Valkey
 	})
 	c.waitLeases(0, 1, 2)
 	var wg sync.WaitGroup
@@ -269,9 +295,9 @@ func TestValkeyOpenResetsLostState(t *testing.T) {
 		if err != nil || reset != tc.reset {
 			t.Fatalf("%s: reset %v %v, want %v", tc.id, reset, err, tc.reset)
 		}
-		n, err := raw.Do(context.Background(), raw.B().Exists().Key(again.logKey, again.stableKey, again.snapKey).Build()).AsInt64()
-		if err != nil || (n == 0) != tc.reset {
-			t.Fatalf("%s: %d keys after the open (%v)", tc.id, n, err)
+		keys := valkeyKeys(t, raw, again.base)
+		if left := slices.DeleteFunc(slices.Clone(keys), func(k string) bool { return k == again.fenceKey }); (len(left) == 0) != tc.reset {
+			t.Fatalf("%s: keys after the open: %q", tc.id, keys)
 		}
 		if has, err := raft.HasExistingState(again, again, valkeySnapshots{again}); err != nil || has == tc.reset {
 			t.Fatalf("%s: existing state %v %v", tc.id, has, err)
@@ -289,7 +315,8 @@ func TestValkeyLostWritesAreRepaired(t *testing.T) {
 	peers := c.peerList(3)
 	for i := range 3 {
 		cl := c.clusterConfig(i, peers, 3)
-		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey = config.RaftStoreValkey, "", valkeyConfig(addr, prefix)
+		v := valkeyConfig(addr, prefix)
+		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey, c.valkey = config.RaftStoreValkey, "", v.RaftValkey, v.Valkey
 		c.start(i, cl, nil)
 	}
 	c.waitLeases(0, 1, 2)
@@ -298,8 +325,11 @@ func TestValkeyLostWritesAreRepaired(t *testing.T) {
 	f, _ := c.follower()
 	raw := rawValkey(t, addr)
 	key := func(k string) string { return fmt.Sprintf("%s{p%d}:%s", prefix, f+1, k) }
-	if n, err := raw.Do(context.Background(), raw.B().Zremrangebyscore().Key(key("log")).Min("3").Max("4").Build()).AsInt64(); err != nil || n != 2 {
+	if n, err := raw.Do(context.Background(), raw.B().Zremrangebyscore().Key(key("entries:0")).Min("3").Max("4").Build()).AsInt64(); err != nil || n != 2 {
 		t.Fatalf("removed %d entries (%v)", n, err)
+	}
+	if n, err := raw.Do(context.Background(), raw.B().Del().Key(key("entry:3"), key("entry:4")).Build()).AsInt64(); err != nil || n != 2 {
+		t.Fatalf("removed %d entry keys (%v)", n, err)
 	}
 	if err := raw.Do(context.Background(), raw.B().Hdel().Key(key("stable")).Field("CurrentTerm").Build()).Error(); err != nil {
 		t.Fatal(err)
@@ -390,7 +420,7 @@ func TestValkeyWaitFailsOnARedirect(t *testing.T) {
 	if _, err := s.LastIndex(); err != nil {
 		t.Fatal(err)
 	}
-	slot, err := one.Do(ctx, one.B().ClusterKeyslot().Key(s.logKey).Build()).AsInt64()
+	slot, err := one.Do(ctx, one.B().ClusterKeyslot().Key(s.setsKey).Build()).AsInt64()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -805,7 +835,10 @@ func TestValkeyCheckFindsALostTail(t *testing.T) {
 		return s
 	}
 	lost := fill("p1", 6)
-	if err := raw.Do(ctx, raw.B().Zremrangebyscore().Key(lost.logKey).Min("5").Max("6").Build()).Error(); err != nil {
+	if err := raw.Do(ctx, raw.B().Zremrangebyscore().Key(lost.base+"entries:0").Min("5").Max("6").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Do(ctx, raw.B().Del().Key(lost.entryKey(5), lost.entryKey(6)).Build()).Error(); err != nil {
 		t.Fatal(err)
 	}
 	if gap, _, err := lost.check(); err != nil || !gap {
@@ -813,11 +846,14 @@ func TestValkeyCheckFindsALostTail(t *testing.T) {
 	}
 	left := fill("p2", 4)
 	for i := uint64(5); i <= 6; i++ {
-		b, err := json.Marshal(entry(i, 2, "x"))
+		b, err := encodeEntry(entry(i, 2, "x"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := raw.Do(ctx, raw.B().Zadd().Key(left.logKey).ScoreMember().ScoreMember(float64(i), string(b)).Build()).Error(); err != nil {
+		if err := raw.Do(ctx, raw.B().Set().Key(left.entryKey(i)).Value(string(b)).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Do(ctx, raw.B().Zadd().Key(left.base+"entries:0").ScoreMember().ScoreMember(float64(i), strconv.FormatUint(i, 10)).Build()).Error(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -825,6 +861,9 @@ func TestValkeyCheckFindsALostTail(t *testing.T) {
 		t.Fatalf("a log with entries above the store's last: gap %v %v", gap, err)
 	}
 	checkLogs(t, left, 1, 4)
+	if n, err := raw.Do(ctx, raw.B().Exists().Key(left.entryKey(5), left.entryKey(6)).Build()).AsInt64(); err != nil || n != 0 {
+		t.Fatalf("%d keys of the entries above the store's last (%v)", n, err)
+	}
 }
 
 // Valkey loses the newest writes of a follower, and the takeover of its current
@@ -838,7 +877,8 @@ func TestValkeyLostNewestWritesAreRepaired(t *testing.T) {
 	peers := c.peerList(3)
 	for i := range 3 {
 		cl := c.clusterConfig(i, peers, 3)
-		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey = config.RaftStoreValkey, "", valkeyConfig(addr, prefix)
+		v := valkeyConfig(addr, prefix)
+		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey, c.valkey = config.RaftStoreValkey, "", v.RaftValkey, v.Valkey
 		c.start(i, cl, nil)
 	}
 	c.waitLeases(0, 1, 2)
@@ -849,10 +889,9 @@ func TestValkeyLostNewestWritesAreRepaired(t *testing.T) {
 	raw := rawValkey(t, addr)
 	ctx := context.Background()
 	key := func(k string) string { return fmt.Sprintf("%s{p%d}:%s", prefix, f+1, k) }
-	names := []string{"fence", "log", "stable", "snapshot"}
 	saved := map[string][]byte{}
-	for _, k := range names {
-		b, err := raw.Do(ctx, raw.B().Dump().Key(key(k)).Build()).AsBytes()
+	for _, k := range valkeyKeys(t, raw, key("")) {
+		b, err := raw.Do(ctx, raw.B().Dump().Key(k).Build()).AsBytes()
 		if valkey.IsValkeyNil(err) {
 			continue
 		}
@@ -877,14 +916,25 @@ func TestValkeyLostNewestWritesAreRepaired(t *testing.T) {
 	c.route(0, more...)
 	users = append(users, more...)
 	c.sameTable(f, users)
-	for _, k := range names {
-		cmd := raw.B().Del().Key(key(k)).Build()
-		if b, ok := saved[k]; ok {
-			cmd = raw.B().Restore().Key(key(k)).Ttl(0).SerializedValue(string(b)).Replace().Build()
+	cmds := valkey.Commands{raw.B().Multi().Build()}
+	for _, k := range valkeyKeys(t, raw, key("")) {
+		if _, ok := saved[k]; !ok {
+			cmds = append(cmds, raw.B().Del().Key(k).Build())
 		}
-		if err := raw.Do(ctx, cmd).Error(); err != nil {
-			t.Fatal(err)
+	}
+	for k, b := range saved {
+		cmds = append(cmds, raw.B().Restore().Key(k).Ttl(0).SerializedValue(string(b)).Replace().Build())
+	}
+	cmds = append(cmds, raw.B().Exec().Build())
+	if err := raw.Dedicated(func(d valkey.DedicatedClient) error {
+		for _, r := range d.DoMulti(ctx, cmds...) {
+			if err := r.Error(); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	mark := len(c.logs[f].String())
 	waitUntil(t, 2*reconcileEvery+5*time.Second, "the repair", func() bool {
@@ -899,7 +949,7 @@ func TestValkeyLostNewestWritesAreRepaired(t *testing.T) {
 		t.Fatalf("the fence names %q (%v), not the running process", owner, err)
 	}
 	waitUntil(t, 10*time.Second, "Valkey to hold the follower's last entry", func() bool {
-		zs, err := raw.Do(ctx, raw.B().Zrange().Key(key("log")).Start("-1").Stop("-1").Withscores().Build()).AsZScores()
+		zs, err := raw.Do(ctx, raw.B().Zrange().Key(key("entries:0")).Start("-1").Stop("-1").Withscores().Build()).AsZScores()
 		return err == nil && len(zs) == 1 && uint64(zs[0].Score) == c.nodes[f].raft().LastIndex()
 	})
 	restart()
@@ -959,7 +1009,8 @@ func TestValkeyStartFailureIsShown(t *testing.T) {
 	gate.set(true)
 	c := newTestCluster(t, 1)
 	cl := c.clusterConfig(0, c.peerList(1), 1)
-	cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey = config.RaftStoreValkey, "", valkeyConfig(gate.addr(), valkeyPrefix(t))
+	v := valkeyConfig(gate.addr(), valkeyPrefix(t))
+	cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey, c.valkey = config.RaftStoreValkey, "", v.RaftValkey, v.Valkey
 	n := c.start(0, cl, nil)
 	waitUntil(t, 10*time.Second, "the reason", func() bool {
 		_, why := n.LeaseValid()

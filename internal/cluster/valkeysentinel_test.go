@@ -66,7 +66,7 @@ func passwordValkey(t *testing.T, addr, password string) valkey.Client {
 
 // config is a store config that reaches the primary through the sentinel, with the two
 // passwords in files of their own.
-func (s *valkeySentinels) config(t *testing.T, dataPass, pass string) config.RaftValkey {
+func (s *valkeySentinels) config(t *testing.T, dataPass, pass string) testValkey {
 	t.Helper()
 	v := valkeyConfig("", valkeyPrefix(t))
 	v.Addresses = nil
@@ -153,7 +153,7 @@ func writeSecret(t *testing.T, file, secret string) {
 func checkEntries(t *testing.T, s *valkeyStore, addr, password string, n int64) {
 	t.Helper()
 	raw := passwordValkey(t, addr, password)
-	if got, err := raw.Do(context.Background(), raw.B().Zcard().Key(s.logKey).Build()).AsInt64(); err != nil || got != n {
+	if got, err := raw.Do(context.Background(), raw.B().Zcard().Key(s.base+"entries:0").Build()).AsInt64(); err != nil || got != n {
 		t.Fatalf("the primary the sentinel names holds %d entries, want %d (%v)", got, n, err)
 	}
 }
@@ -214,10 +214,10 @@ func (s *valkeySentinels) remove(t *testing.T, cur *string) {
 }
 
 // newLoggedValkeyStore makes a store that writes its log to the returned buffer.
-func newLoggedValkeyStore(t *testing.T, v config.RaftValkey, stop <-chan struct{}) (*valkeyStore, *syncBuf) {
+func newLoggedValkeyStore(t *testing.T, v testValkey, stop <-chan struct{}) (*valkeyStore, *syncBuf) {
 	t.Helper()
 	b := &syncBuf{}
-	s, err := newValkeyStore("p1", v, slog.New(slog.NewTextHandler(b, nil)), stop)
+	s, err := openTestValkeyStore("p1", v, slog.New(slog.NewTextHandler(b, nil)), stop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,22 +437,22 @@ func TestValkeySentinelOptions(t *testing.T) {
 			t.Fatalf("login %q, to the sentinel %q, want %v", data, sent, want)
 		}
 	}
-	for want, w := range map[[2]string]config.RaftValkey{
+	for want, w := range map[[2]string]config.Valkey{
 		{":", "dovproxy:"}: {User: "dovproxy", Sentinel: config.RaftValkeySentinel{MasterSet: "mail"}},
 		{":", ":d2"}:       {PasswordFile: v.PasswordFile, Sentinel: config.RaftValkeySentinel{MasterSet: "mail"}},
 		{"watcher:", ":"}:  {Sentinel: config.RaftValkeySentinel{MasterSet: "mail", User: "watcher"}},
 		{":s2", ":"}:       {Sentinel: config.RaftValkeySentinel{MasterSet: "mail", PasswordFile: v.Sentinel.PasswordFile}},
 	} {
-		s := newTestValkeyStore(t, w, "p1")
+		s := newTestValkeyStore(t, testValkey{Valkey: w}, "p1")
 		if got := [2]string{login(s, &s.opt.Sentinel.Dialer), login(s, &s.opt.Dialer)}; got != want {
 			t.Errorf("logins to the sentinel and the primary %q, want %q", got, want)
 		}
 	}
-	for want, w := range map[string]config.RaftValkey{
-		"cluster.raft.valkey.password_file":          {PasswordFile: "/nonexistent/p", Sentinel: v.Sentinel},
-		"cluster.raft.valkey.sentinel.password_file": {PasswordFile: v.PasswordFile, Sentinel: config.RaftValkeySentinel{MasterSet: "mail", PasswordFile: "/nonexistent/p"}},
+	for want, w := range map[string]config.Valkey{
+		"valkey.password_file":          {PasswordFile: "/nonexistent/p", Sentinel: v.Sentinel},
+		"valkey.sentinel.password_file": {PasswordFile: v.PasswordFile, Sentinel: config.RaftValkeySentinel{MasterSet: "mail", PasswordFile: "/nonexistent/p"}},
 	} {
-		if _, err := newValkeyStore("p1", w, nil, nil); err == nil || !strings.HasPrefix(err.Error(), want+":") {
+		if _, err := OpenValkey(w, nil); err == nil || !strings.HasPrefix(err.Error(), want+":") {
 			t.Errorf("a missing file: %v, want %q", err, want)
 		}
 	}
@@ -598,16 +598,18 @@ func TestValkeySentinelResetInFlight(t *testing.T) {
 		return s.c
 	}
 	s.wmu.Lock()
-	expire()
+	held := expire()
 	reset := make(chan struct{})
 	go func() {
 		s.resetClient()
 		close(reset)
 	}()
-	select {
-	case <-reset:
+	time.Sleep(500 * time.Millisecond)
+	s.mu.Lock()
+	kept := s.c == held
+	s.mu.Unlock()
+	if !kept {
 		t.Error("the reset didn't wait for the write in flight")
-	case <-time.After(500 * time.Millisecond):
 	}
 	s.wmu.Unlock()
 	<-reset
@@ -632,8 +634,6 @@ func TestValkeySentinelResetInFlight(t *testing.T) {
 		err := s.StoreLog(entry(last+1, 1, "b"))
 		if err == nil {
 			last++
-		} else if errors.Is(err, errConnecting) {
-			err = nil
 		}
 		return err
 	})
@@ -664,8 +664,10 @@ func TestValkeySentinelResetInFlight(t *testing.T) {
 func TestValkeySentinelKeepsNewClient(t *testing.T) {
 	sn := newValkeySentinels(t)
 	s := newTestValkeyStore(t, sn.config(t, sn.dataPass, sn.pass), "p1")
+	s.mu.Lock()
 	s.good, s.failed = time.Now().Add(-valkeySentinelStale), true
-	c, err := s.client()
+	s.mu.Unlock()
+	c, err := s.client(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -675,35 +677,51 @@ func TestValkeySentinelKeepsNewClient(t *testing.T) {
 	}
 }
 
-func TestValkeySentinelCloseDuringConnect(t *testing.T) {
-	sn := newValkeySentinels(t)
-	before := runtime.NumGoroutine()
-	s := newTestValkeyStore(t, sn.config(t, sn.dataPass, sn.pass), "p1")
-	dial, dialing, release := s.opt.DialCtxFn, make(chan struct{}), make(chan struct{})
+// holdDials makes every connect of k wait until release closes; dialing closes at the
+// first.
+func holdDials(k *Valkey) (dialing, release chan struct{}) {
+	dial, dialing, release := k.opt.DialCtxFn, make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	s.opt.DialCtxFn = func(ctx context.Context, dst string, d *net.Dialer, c *tls.Config) (net.Conn, error) {
+	k.opt.DialCtxFn = func(ctx context.Context, dst string, d *net.Dialer, c *tls.Config) (net.Conn, error) {
 		once.Do(func() { close(dialing) })
 		<-release
 		return dial(ctx, dst, d, c)
 	}
-	built, second := make(chan error, 1), make(chan error, 1)
-	go func() { _, err := s.client(); built <- err }()
+	return dialing, release
+}
+
+// During a connect, a second call waits for it until its context ends, and Close
+// doesn't wait for it.
+func TestValkeySentinelCloseDuringConnect(t *testing.T) {
+	sn := newValkeySentinels(t)
+	before := runtime.NumGoroutine()
+	s := newTestValkeyStore(t, sn.config(t, sn.dataPass, sn.pass), "p1")
+	dialing, release := holdDials(s.Valkey)
+	built, waited := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := s.client(context.Background()); built <- err }()
 	<-dialing
-	go func() {
-		_, err := s.client()
-		second <- errors.Join(err, s.Close())
-	}()
+	go func() { _, err := s.client(context.Background()); waited <- err }()
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := s.client(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a call with a deadline during the connect: %v, want %v", err, context.DeadlineExceeded)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
 	select {
-	case err := <-second:
-		if !errors.Is(err, errConnecting) {
-			t.Errorf("a second call during the connect: %v, want %v", err, errConnecting)
+	case err := <-closed:
+		if err != nil {
+			t.Error(err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Error("a second call and Close wait for the connect")
+		t.Error("Close waits for the connect")
 	}
 	close(release)
 	if err := <-built; !errors.Is(err, errStoreClosed) {
 		t.Errorf("the connect: %v, want %v", err, errStoreClosed)
+	}
+	if err := <-waited; !errors.Is(err, errStoreClosed) {
+		t.Errorf("the call that waited for the connect: %v, want %v", err, errStoreClosed)
 	}
 	eventually(t, 5*time.Second, "the end of the client", func() error {
 		if n := runtime.NumGoroutine(); n > before {
@@ -711,6 +729,83 @@ func TestValkeySentinelCloseDuringConnect(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// A store call that finds the bans' call connecting the shared client waits for that
+// connect and runs on its client.
+func TestValkeySentinelWaitsForConnect(t *testing.T) {
+	sn := newValkeySentinels(t)
+	s := newTestValkeyStore(t, sn.config(t, sn.dataPass, sn.pass), "p1")
+	b := OpenBansValkey(s.Valkey, valkeyPrefix(t)+"bans:")
+	t.Cleanup(b.Close)
+	dialing, release := holdDials(s.Valkey)
+	counted, checked := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := b.UserFailure(t.Context(), "alice@example.com", time.Now(), time.Minute, 10)
+		counted <- err
+	}()
+	<-dialing
+	go func() {
+		_, err := s.state()
+		checked <- err
+	}()
+	select {
+	case err := <-checked:
+		t.Fatalf("a store call returned during the bans' connect: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	for what, ch := range map[string]chan error{"the bans' call": counted, "the store call": checked} {
+		if err := <-ch; err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	c1, err1 := s.client(t.Context())
+	c2, err2 := b.client(t.Context())
+	if err1 != nil || err2 != nil || c1 != c2 {
+		t.Fatalf("the store and the bans have different clients: %v %v", err1, err2)
+	}
+}
+
+// With only the bans on it, the client is replaced at valkeySentinelDialsMax sentinel
+// connects while every call passes, and once the last good answer is
+// valkeySentinelStale old, without a call.
+func TestValkeySentinelBansReset(t *testing.T) {
+	sn := newValkeySentinels(t)
+	b := newBansValkey(t, sn.config(t, sn.dataPass, sn.pass), valkeyPrefix(t)+"bans:")
+	k := b.k
+	client := func() valkey.Client {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		return k.c
+	}
+	count := func() {
+		t.Helper()
+		if _, err := b.UserFailure(t.Context(), "alice@example.com", time.Now(), time.Minute, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count()
+	first := client()
+	k.dials.Store(valkeySentinelDialsMax)
+	eventually(t, 5*time.Second, "the reset at the connect limit", func() error {
+		if client() == first {
+			return errors.New("the client stays")
+		}
+		return nil
+	})
+	count()
+	second := client()
+	k.mu.Lock()
+	k.good, k.failed = time.Now().Add(-valkeySentinelStale), true
+	k.mu.Unlock()
+	eventually(t, 5*time.Second, "the reset after no good answer", func() error {
+		if client() == second {
+			return errors.New("the client stays")
+		}
+		return nil
+	})
+	count()
 }
 
 func TestValkeySentinelDialLimit(t *testing.T) {
@@ -968,7 +1063,7 @@ func TestValkeySentinelCloseInOutage(t *testing.T) {
 	building := func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.building
+		return s.build != nil
 	}
 	until := func(what string, done func() bool) {
 		t.Helper()

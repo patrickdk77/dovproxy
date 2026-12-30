@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -217,10 +218,10 @@ func TestBanUserSkipKnownGood(t *testing.T) {
 		if !skipOn {
 			want = KindUser
 		}
-		if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), "", true); got != want {
+		if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), Wait{}, true); got != want {
 			t.Errorf("skip %v: login from the known-good address: %q, want %q", skipOn, got, want)
 		}
-		if got := r.e.Admit("imap", "alice@example.com", addr("198.51.100.7"), "", true); got != KindUser {
+		if got := r.e.Admit("imap", "alice@example.com", addr("198.51.100.7"), Wait{}, true); got != KindUser {
 			t.Errorf("skip %v: login from another address: %q", skipOn, got)
 		}
 		lt := counter(t, r.e.Metrics.KnownGood, "imap", KindUser)
@@ -239,13 +240,13 @@ func TestBanIPSkipKnownGood(t *testing.T) {
 		if _, err := r.tab.CommitBan(t.Context(), Ban{Kind: KindIP, Target: "192.0.2.10/32", Start: r.clk.now(), Until: r.clk.now().Add(time.Hour)}); err != nil {
 			t.Fatal(err)
 		}
-		if refuse, wait := r.e.Check("imap", addr("192.0.2.10")); refuse != KindIP || wait != "" {
-			t.Errorf("skip %v: no one known good: %q %q", skipOn, refuse, wait)
+		if refuse, wait := r.e.Check("imap", addr("192.0.2.10")); refuse != KindIP || wait.Kind != "" {
+			t.Errorf("skip %v: no one known good: %q %q", skipOn, refuse, wait.Kind)
 		}
 		r.good("alice@example.com", "192.0.2.10")
 		refuse, wait := r.e.Check("imap", addr("192.0.2.10"))
-		if skipOn && (refuse != "" || wait != KindIP) || !skipOn && (refuse != KindIP || wait != "") {
-			t.Fatalf("skip %v: with a known-good user: %q %q", skipOn, refuse, wait)
+		if skipOn && (refuse != "" || wait.Kind != KindIP) || !skipOn && (refuse != KindIP || wait.Kind != "") {
+			t.Fatalf("skip %v: with a known-good user: %q %q", skipOn, refuse, wait.Kind)
 		}
 		if !skipOn {
 			continue
@@ -292,13 +293,13 @@ func TestBanWhitelist(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if refuse, wait := r.e.Check("imap", addr("192.0.2.10")); refuse != "" || wait != "" {
-		t.Errorf("a whitelisted address in a banned range: %q %q", refuse, wait)
+	if refuse, wait := r.e.Check("imap", addr("192.0.2.10")); refuse != "" || wait.Kind != "" {
+		t.Errorf("a whitelisted address in a banned range: %q %q", refuse, wait.Kind)
 	}
-	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), "", true); got != "" {
+	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), Wait{}, true); got != "" {
 		t.Errorf("a banned user from a whitelisted address: %q", got)
 	}
-	if got := r.e.Admit("imap", "alice@example.com", addr("198.51.100.7"), "", true); got != KindUser {
+	if got := r.e.Admit("imap", "alice@example.com", addr("198.51.100.7"), Wait{}, true); got != KindUser {
 		t.Errorf("a banned user from elsewhere: %q", got)
 	}
 }
@@ -335,7 +336,7 @@ func TestBanPrefixes(t *testing.T) {
 	r.good("bob@example.com", "2001:db8:0:1::1")
 	c := r.e.conf()
 	for a, want := range map[string]bool{"198.51.100.14": true, "198.51.100.17": false, "2001:db8:0:ff::1": true, "2001:db8:0:100::1": false} {
-		if got := r.e.known(c, "bob@example.com", addr(a)); got != want {
+		if got := r.e.known(c, "bob@example.com", addr(a), 0); got != want {
 			t.Errorf("bob known good from %s: %v, want %v", a, got, want)
 		}
 	}
@@ -348,7 +349,7 @@ func TestBanEndsOnTime(t *testing.T) {
 	})
 	r.e.last = r.clk.now()
 	r.fail("alice@example.com", "192.0.2.10", 1)
-	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), "", true); got != KindUser {
+	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), Wait{}, true); got != KindUser {
 		t.Fatalf("during the ban: %q", got)
 	}
 	if got := r.e.Active()[KindUser]; got != 1 {
@@ -356,12 +357,12 @@ func TestBanEndsOnTime(t *testing.T) {
 	}
 	r.clk.add(10*time.Minute - 2*time.Second)
 	r.e.logEnds()
-	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), "", true); got != KindUser {
+	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), Wait{}, true); got != KindUser {
 		t.Fatalf("a second before the end: %q", got)
 	}
 	r.clk.add(time.Second)
 	r.e.logEnds()
-	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), "", true); got != "" {
+	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), Wait{}, true); got != "" {
 		t.Fatalf("at the end: %q", got)
 	}
 	r.clk.add(time.Second)
@@ -419,11 +420,11 @@ func TestBanKnownGoodWrites(t *testing.T) {
 	}
 	c := r.e.conf()
 	r.clk.add(10*24*time.Hour - time.Second)
-	if !r.e.known(c, "alice@example.com", addr("198.51.100.7")) {
+	if !r.e.known(c, "alice@example.com", addr("198.51.100.7"), 0) {
 		t.Error("not known good a second before keep ends")
 	}
 	r.clk.add(time.Second)
-	if r.e.known(c, "alice@example.com", addr("198.51.100.7")) {
+	if r.e.known(c, "alice@example.com", addr("198.51.100.7"), 0) {
 		t.Error("known good after keep")
 	}
 }
@@ -461,6 +462,45 @@ func (d deadStore) DriveBy(ctx context.Context, _ string, _ time.Time, _ time.Du
 }
 func (d deadStore) Reset(ctx context.Context, _, _ string) error { return d.wait(ctx) }
 
+// countStore is a deadStore that counts its GoodSeen calls.
+type countStore struct {
+	deadStore
+	n atomic.Int64
+}
+
+func (c *countStore) GoodSeen(ctx context.Context, user, rng string, now time.Time) (time.Time, bool, error) {
+	c.n.Add(1)
+	return c.deadStore.GoodSeen(ctx, user, rng, now)
+}
+
+// A known-good lookup gets what the login's earlier lookups left of Timeout. With
+// nothing left it doesn't run, and one that runs out of what was left is not the store
+// failing. One that runs out of the whole Timeout is.
+func TestBanKnownBudget(t *testing.T) {
+	r := newRig(t, nil)
+	c := r.e.conf()
+	cs := &countStore{deadStore: deadStore{hang: true}}
+	r.e.Good, r.e.Timeout = cs, time.Second
+	a := addr("192.0.2.10")
+	if r.e.known(c, "alice@example.com", a, time.Second) || cs.n.Load() != 0 {
+		t.Fatalf("a lookup ran with no time left: %d calls", cs.n.Load())
+	}
+	start := time.Now()
+	if r.e.known(c, "alice@example.com", a, 900*time.Millisecond) || cs.n.Load() != 1 {
+		t.Fatalf("a lookup with 100ms left: %d calls", cs.n.Load())
+	}
+	if took := time.Since(start); took > 600*time.Millisecond {
+		t.Errorf("a lookup with 100ms left took %s", took)
+	}
+	if l := r.logs.String(); strings.Contains(l, "does not answer") || r.e.failing.Load() {
+		t.Fatalf("a lookup cut short by earlier lookups counted as the store failing: %s", l)
+	}
+	r.e.known(c, "alice@example.com", a, 0)
+	if l := r.logs.String(); !strings.Contains(l, "does not answer") || !r.e.failing.Load() {
+		t.Fatalf("a lookup that ran out of the whole timeout: %s", l)
+	}
+}
+
 // While the shared store doesn't answer, nothing is counted, a known-good lookup is a
 // miss, and a login waits at most Timeout for it.
 func TestBanStoreDown(t *testing.T) {
@@ -488,7 +528,7 @@ func TestBanStoreDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), "", true); got != KindUser {
+	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), Wait{}, true); got != KindUser {
 		t.Errorf("a banned user while the store hangs: %q", got)
 	}
 	if refuse, _ := r.e.Check("imap", addr("198.51.100.7")); refuse != KindIP {
@@ -558,7 +598,7 @@ func TestBanOff(t *testing.T) {
 	if nilEngine.On() || nilEngine.CloseReply("imap", addr("192.0.2.1")) {
 		t.Fatal("a nil engine bans")
 	}
-	if refuse, wait := nilEngine.Check("imap", addr("192.0.2.1")); refuse != "" || wait != "" {
+	if refuse, wait := nilEngine.Check("imap", addr("192.0.2.1")); refuse != "" || wait.Kind != "" {
 		t.Fatal("a nil engine checks")
 	}
 	nilEngine.Failed("alice@example.com", addr("192.0.2.1"))
@@ -649,8 +689,8 @@ func TestBanKnownGoodCountsOnlyLetThrough(t *testing.T) {
 		}
 	}
 	refuse, wait := r.e.Check("imap", addr("192.0.2.10"))
-	if refuse != "" || wait != KindIP {
-		t.Fatalf("check: %q %q", refuse, wait)
+	if refuse != "" || wait.Kind != KindIP {
+		t.Fatalf("check: %q %q", refuse, wait.Kind)
 	}
 	if got := r.e.Admit("imap", "alice@example.com", addr("192.0.2.10"), wait, true); got != KindUser {
 		t.Fatalf("admit: %q", got)
@@ -690,7 +730,7 @@ func TestBanBusyStoreState(t *testing.T) {
 	r.e.Counts, r.e.Good = busyStore{}, busyStore{}
 	r.e.DriveBy("imap", "no_auth", addr("192.0.2.10"))
 	r.e.Wait()
-	r.e.known(r.e.conf(), "alice@example.com", addr("192.0.2.10"))
+	r.e.known(r.e.conf(), "alice@example.com", addr("192.0.2.10"), 0)
 	if l := r.logs.String(); strings.Contains(l, "does not answer") || strings.Contains(l, "answers again") || r.e.failing.Load() {
 		t.Fatalf("a busy store flipped the state: %v %s", r.e.failing.Load(), l)
 	}
@@ -832,5 +872,58 @@ func TestBanStartsFromTheTable(t *testing.T) {
 	st.fn(b)
 	if n := strings.Count(r.logs.String(), `msg="ban started"`); n != 1 {
 		t.Errorf("a start logged with bans off: %d", n)
+	}
+}
+
+// syncTable is a Local whose Sync returns ended and err, and counts its calls.
+type syncTable struct {
+	*Local
+	calls int
+	ended []Ban
+	err   error
+}
+
+func (s *syncTable) Sync(context.Context) ([]Ban, error) {
+	s.calls++
+	return s.ended, s.err
+}
+
+// With a Syncer table the engine syncs with bans on, logs the bans Sync ended once and
+// leaves the ends past in its copy to the proxy that ended them, logs its own starts,
+// and logs a Sync that fails as a store that does not answer.
+func TestBanSyncerTable(t *testing.T) {
+	r := newRig(t, func(b *config.Bans) { b.User.Failures, b.IP.Failures, b.User.Ban = 1, 0, config.Duration(time.Minute) })
+	st := &syncTable{Local: r.tab}
+	r.e.Table = st
+	r.e.last = r.clk.now()
+	r.fail("alice@example.com", "192.0.2.10", 1)
+	if n := strings.Count(r.logs.String(), `msg="ban started" kind=user target=alice@example.com`); n != 1 || counter(t, r.e.Metrics.Started, KindUser) != 1 {
+		t.Fatalf("start lines %d: %s", n, r.logs.String())
+	}
+	r.clk.add(2 * time.Minute)
+	r.e.sync()
+	r.e.logEnds()
+	if st.calls != 1 || strings.Contains(r.logs.String(), "ban ended") {
+		t.Fatalf("an end the table's copy holds was logged, or no sync: %d calls\n%s", st.calls, r.logs.String())
+	}
+	b := Ban{Kind: KindIP, Target: "198.51.100.0/24", Start: r.clk.now().Add(-time.Hour), Until: r.clk.now()}
+	st.ended = []Ban{b}
+	r.e.sync()
+	st.ended = nil
+	r.e.sync()
+	if n := strings.Count(r.logs.String(), `msg="ban ended" kind=ip target=198.51.100.0/24`); n != 1 || !strings.Contains(r.logs.String(), "reason=expired") {
+		t.Fatalf("end lines %d: %s", n, r.logs.String())
+	}
+	st.err = errors.New("valkey: down")
+	r.e.sync()
+	r.e.sync()
+	if n := strings.Count(r.logs.String(), "the bans' store does not answer"); n != 1 {
+		t.Errorf("store warnings %d: %s", n, r.logs.String())
+	}
+	r.e.SetConfig(nil)
+	calls := st.calls
+	r.e.sync()
+	if st.calls != calls {
+		t.Error("synced with bans off")
 	}
 }

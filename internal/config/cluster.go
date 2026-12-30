@@ -50,17 +50,11 @@ type ClusterRaft struct {
 }
 
 // RaftValkey is where store valkey keeps this proxy's Raft log, stable store and
-// snapshot: keys that start with Prefix, then the proxy's ID as a hash tag.
+// snapshot, in the Valkey of the valkey block: keys that start with Prefix, then the
+// proxy's ID as a hash tag.
 type RaftValkey struct {
-	Addresses    []string           `yaml:"addresses"`
-	User         string             `yaml:"user"`
-	PasswordFile string             `yaml:"password_file"`
-	Database     int                `yaml:"database"`
-	Prefix       string             `yaml:"prefix"`
-	Sentinel     RaftValkeySentinel `yaml:"sentinel"`
-	TLS          RaftValkeyTLS      `yaml:"tls"`
-	Timeout      RaftValkeyTimeout  `yaml:"timeout"`
-	Wait         RaftValkeyWait     `yaml:"wait"`
+	Prefix string         `yaml:"prefix"`
+	Wait   RaftValkeyWait `yaml:"wait"`
 }
 
 // RaftValkeySentinel names the Sentinels that say which node is the primary of
@@ -126,7 +120,7 @@ type ClusterLease struct {
 func clusterDefaults() Cluster {
 	return Cluster{
 		Raft: ClusterRaft{Listen: ":7000", Store: RaftStoreMemory, Voters: 5, Valkey: RaftValkey{Prefix: "dovproxy:raft:",
-			Timeout: RaftValkeyTimeout{Connect: 5 * time.Second, Command: 5 * time.Second}, Wait: RaftValkeyWait{Timeout: time.Second}}},
+			Wait: RaftValkeyWait{Timeout: time.Second}}},
 		RPC:   ClusterRPC{Listen: ":7001"},
 		Lease: ClusterLease{TTL: 10 * time.Second},
 	}
@@ -202,7 +196,7 @@ func (c *Config) validateCluster(add func(string, ...any)) {
 	if cl.ID == "" {
 		add("cluster.id is empty and the host name gives none")
 	}
-	cl.validateRaftStore(add)
+	c.validateRaftStore(add)
 	if !validHostPort(cl.Raft.Listen, false) {
 		add("cluster.raft.listen %q is not host:port", cl.Raft.Listen)
 	}
@@ -272,8 +266,8 @@ func (c *Config) validateCluster(add func(string, ...any)) {
 	}
 }
 
-func (cl *Cluster) validateRaftStore(add func(string, ...any)) {
-	r := &cl.Raft
+func (c *Config) validateRaftStore(add func(string, ...any)) {
+	r := &c.Cluster.Raft
 	switch r.Store {
 	case RaftStoreMemory, RaftStoreValkey:
 		if r.DataDir != "" {
@@ -287,60 +281,15 @@ func (cl *Cluster) validateRaftStore(add func(string, ...any)) {
 		add("cluster.raft.store %q is not memory, dir or valkey", r.Store)
 		return
 	}
-	v := &r.Valkey
-	sn := &v.Sentinel
-	sentinelSet := sn.MasterSet != "" || len(sn.Addresses) > 0 || sn.User != "" || sn.PasswordFile != ""
 	if r.Store != RaftStoreValkey {
-		if len(v.Addresses) > 0 {
-			add("cluster.raft.valkey.addresses is set but cluster.raft.store is %s", r.Store)
-		}
-		if sentinelSet {
-			add("cluster.raft.valkey.sentinel is set but cluster.raft.store is %s", r.Store)
-		}
 		return
 	}
-	if sn.MasterSet == "" {
-		if sentinelSet {
-			add("cluster.raft.valkey.sentinel is set but cluster.raft.valkey.sentinel.master_set is empty")
-		}
-		if len(v.Addresses) == 0 {
-			add("cluster.raft.valkey.addresses is empty")
-		}
-	} else {
-		if len(v.Addresses) > 0 {
-			add("cluster.raft.valkey.addresses must be empty with cluster.raft.valkey.sentinel.master_set; the sentinels name the primary")
-		}
-		if len(sn.Addresses) == 0 {
-			add("cluster.raft.valkey.sentinel.addresses is empty")
-		}
+	if !c.ValkeySet {
+		add("cluster.raft.store is valkey but dovproxy.yaml has no valkey block")
 	}
-	for i, a := range v.Addresses {
-		if !validHostPort(a, true) {
-			add("cluster.raft.valkey.addresses[%d] %q is not host:port", i, a)
-		}
-	}
-	for i, a := range sn.Addresses {
-		if !validHostPort(a, true) {
-			add("cluster.raft.valkey.sentinel.addresses[%d] %q is not host:port", i, a)
-		}
-	}
-	if v.Database < 0 {
-		add("cluster.raft.valkey.database must be at least 0")
-	}
+	v := &r.Valkey
 	if strings.ContainsAny(v.Prefix, "{}") {
 		add("cluster.raft.valkey.prefix %q must not hold { or }; dovproxy adds the proxy's ID as the hash tag", v.Prefix)
-	}
-	if (v.TLS.CertFile == "") != (v.TLS.KeyFile == "") {
-		add("cluster.raft.valkey.tls needs cert_file and key_file together")
-	}
-	if v.TLS.CertFile != "" && v.TLS.CAFile == "" {
-		add("cluster.raft.valkey.tls.cert_file needs ca_file")
-	}
-	if v.Timeout.Connect <= 0 {
-		add("cluster.raft.valkey.timeout.connect must be greater than zero")
-	}
-	if v.Timeout.Command <= 0 {
-		add("cluster.raft.valkey.timeout.command must be greater than zero")
 	}
 	if v.Wait.Replicas < 0 {
 		add("cluster.raft.valkey.wait.replicas must be at least 0")

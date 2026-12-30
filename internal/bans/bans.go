@@ -1,7 +1,8 @@
 // Package bans bans users and client address ranges that fail logins, and ranges whose
-// connections never log in. The counts live in each proxy's memory, or in the Valkey
-// of cluster.raft.store; the bans, and the known-good pairs without Valkey, live in the
-// cluster's Raft table, or in memory without a cluster block.
+// connections never log in. With the valkey block the bans, the counts and the
+// known-good pairs live in that Valkey. Without it the counts live in each proxy's
+// memory, and the bans and the pairs in the cluster's Raft table, or in memory without
+// a cluster block.
 package bans
 
 import (
@@ -58,7 +59,8 @@ type Good struct {
 	Until time.Time `json:"until"`
 }
 
-// Table holds the bans every proxy enforces: the cluster's Raft table, or Local.
+// Table holds the bans every proxy enforces: the cluster's Raft table, a table in
+// Valkey, or Local.
 type Table interface {
 	// CommitBan stores b, or extends a ban of its kind and target that holds at b's
 	// start. It reports whether b started a ban.
@@ -79,6 +81,24 @@ type Table interface {
 // committed it.
 type StartNotifier interface {
 	NotifyStarts(fn func(Ban))
+}
+
+// Ender is a Table whose starts and removals report the bans they end, which the engine
+// logs in place of what its copy holds.
+type Ender interface {
+	// StartBan is CommitBan. It also returns a ban of b's kind and target whose end
+	// passed and that the start replaced, before any proxy logged its end.
+	StartBan(ctx context.Context, b Ban) (started bool, replaced *Ban, err error)
+	// EndBans removes the bans of target of the kinds given, and returns those that
+	// held, which it ended.
+	EndBans(ctx context.Context, target string, kinds ...string) ([]Ban, error)
+}
+
+// Syncer is a Table in a store that every proxy shares. With bans on, the engine calls
+// Sync once a second: it ends the bans whose end passed, refreshes the table's copy, and
+// returns the bans it ended, which only this proxy logs.
+type Syncer interface {
+	Sync(ctx context.Context) ([]Ban, error)
 }
 
 // GoodStore holds the known-good pairs: the Raft table, Local, or Valkey.

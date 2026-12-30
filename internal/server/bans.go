@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"dovproxy/internal/bans"
@@ -43,22 +44,27 @@ func authFailureDelay(ctx context.Context, r doveconf.Runner, snap *doveconf.Sna
 	return out, runs, nil
 }
 
-// startBans makes the bans engine on the first load. The bans live in the cluster's
-// table, or in memory without a cluster block. With cluster.raft.store valkey the counts
-// and the known-good pairs live in that Valkey; without it the counts live in memory.
+// startBans makes the bans engine on the first load. With the valkey block, the bans,
+// the counts and the known-good pairs live in that Valkey, with or without a cluster
+// block. Without it the counts live in memory, and the bans and the pairs in the
+// cluster's table, or in memory without a cluster block. A ban's source is the cluster
+// ID, or the host name with the valkey block and no cluster block.
 func (s *Server) startBans(cfg *config.Config) error {
 	e := &bans.Engine{Log: s.Log.With("component", "bans"), Counts: bans.NewMemory()}
-	if s.cluster != nil {
-		e.ID, e.Table, e.Good, e.Leader = cfg.Cluster.ID, s.cluster, s.cluster, s.cluster.IsLeader
-		if cfg.Cluster.Raft.Store == config.RaftStoreValkey {
-			v, err := cluster.OpenBansValkey(cfg.Cluster.Raft.Valkey, cfg.Bans.Valkey.Prefix, s.Log)
-			if err != nil {
-				return err
-			}
-			s.bansValkey = v
-			e.Counts, e.Good, e.Timeout = v, v, v.Timeout()
-		}
-	} else {
+	switch {
+	case s.cluster != nil:
+		e.ID = cfg.Cluster.ID
+	case s.valkey != nil:
+		e.ID, _ = os.Hostname()
+	}
+	switch {
+	case s.valkey != nil:
+		v := cluster.OpenBansValkey(s.valkey, cfg.Bans.Valkey.Prefix)
+		s.bansValkey = v
+		e.Table, e.Counts, e.Good, e.Timeout = v.Table(), v, v, v.Timeout()
+	case s.cluster != nil:
+		e.Table, e.Good, e.Leader = s.cluster, s.cluster, s.cluster.IsLeader
+	default:
 		l := bans.NewLocal()
 		e.Table, e.Good = l, l
 	}

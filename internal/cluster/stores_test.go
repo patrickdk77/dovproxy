@@ -143,7 +143,8 @@ func TestValkeyStoreKeepsStateAcrossRestarts(t *testing.T) {
 	prefix := valkeyPrefix(t)
 	c := newTestCluster(t, 3)
 	c.startStores(3, func(_ int, cl *config.Cluster) {
-		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey = config.RaftStoreValkey, "", valkeyConfig(addr, prefix)
+		v := valkeyConfig(addr, prefix)
+		cl.Raft.Store, cl.Raft.DataDir, cl.Raft.Valkey, c.valkey = config.RaftStoreValkey, "", v.RaftValkey, v.Valkey
 	})
 	c.waitLeases(0, 1, 2)
 	users := []string{"alice@example.com", "bob@example.com"}
@@ -178,7 +179,7 @@ func TestValkeyStoreKeepsStateAcrossRestarts(t *testing.T) {
 // snapshot can be read while a newer one is written, and an older one can't replace a
 // newer one.
 func TestMemorySnapshotsAreWholeAndNewest(t *testing.T) {
-	st, err := openStores(config.Cluster{Raft: config.ClusterRaft{Store: config.RaftStoreMemory}}, hclog.NewNullLogger(), nil, nil)
+	st, err := openStores(config.Cluster{Raft: config.ClusterRaft{Store: config.RaftStoreMemory}}, nil, hclog.NewNullLogger(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

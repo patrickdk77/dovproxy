@@ -2,9 +2,8 @@ package cluster
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -12,8 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"net"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,7 +23,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashicorp/raft"
 	"github.com/valkey-io/valkey-go"
-	"golang.org/x/time/rate"
 )
 
 // maxScore bounds the log indexes a sorted-set score, a float64, holds exactly.
@@ -40,43 +36,67 @@ const valkeyLogCache = 512
 // answers.
 const valkeyPause = 500 * time.Millisecond
 
-// valkeySentinelRefresh is how often the client asks the sentinels for the primary
-// again, in case it missed their announcement of a new one.
-const valkeySentinelRefresh = 5 * time.Second
-
-const valkeySentinelStale = 10 * time.Second
-
-const (
-	valkeySentinelDialsWarn = 100
-	valkeySentinelDialsMax  = 3000
-)
-
 // errStableNotFound is the error raft takes as a missing stable-store key, by its text.
 var errStableNotFound = errors.New("not found")
 
-var (
-	// errFenced is a write the script refused: another process owns the keys, the write
-	// is older than one already done, or the snapshot is older than the stored one.
-	errFenced      = errors.New("valkey refused the write")
-	errStoreClosed = errors.New("valkey: the store is closed")
-	errConnecting  = errors.New("valkey: another call is connecting")
-)
+// errFenced is a write the script refused: another process owns the keys, the write is
+// older than one already done, or the snapshot is older than the stored one.
+var errFenced = errors.New("valkey refused the write")
 
-// valkeyScript runs every write and the store's own check. KEYS are the fence, log,
-// stable and snapshot keys. ARGV is the operation, the owner token, the write counter
-// (for own, the owner it replaces), then the operation's arguments. A write runs only
-// for the owner the fence names and a counter above the stored one. With a third
-// argument of 1, check deletes an empty range, which a replica refuses.
+// valkeyScript runs every write and the store's own reads of the index. KEYS are the
+// fence, entrysets, stable and snapmeta keys, then the entry keys a logs operation
+// writes, the chunk key a chunk operation writes, or the chunk keys of the snapshot a
+// snapshot operation switches to. The index of the entries is split into sorted sets,
+// entries:<n> for the indexes from n*65536 to n*65536+65535, and entrysets holds each n
+// whose set holds an index, as member and score. The index sets and the entry and chunk
+// keys it names itself from the entrysets key's name, so they carry the same hash tag.
+// ARGV is the operation, the owner token, the write counter (for own, the owner it
+// replaces), then the operation's arguments. A write runs only for the owner the fence
+// names and a counter above the stored one. With a third argument of 1, check deletes
+// an empty range, which a replica refuses. edge returns the first index for a third
+// argument of 0, the last for -1, or 0 without entries.
 const valkeyScript = `
 local op, owner = ARGV[1], ARGV[2]
+local base = string.sub(KEYS[2], 1, -10)
+local function shard(n) return base .. 'entries:' .. n end
+local function dropentries(lo, hi)
+  local slo, shi = lo, hi
+  if lo ~= '-inf' then slo = math.floor(tonumber(lo) / 65536) end
+  if hi ~= '+inf' then shi = math.floor(tonumber(hi) / 65536) end
+  for _, n in ipairs(redis.call('ZRANGE', KEYS[2], slo, shi, 'BYSCORE')) do
+    local k = shard(n)
+    for _, i in ipairs(redis.call('ZRANGE', k, lo, hi, 'BYSCORE')) do
+      redis.call('DEL', base .. 'entry:' .. i)
+    end
+    redis.call('ZREMRANGEBYSCORE', k, lo, hi)
+    if redis.call('EXISTS', k) == 0 then redis.call('ZREM', KEYS[2], n) end
+  end
+end
+local function edge(rank)
+  local sets = redis.call('ZRANGE', KEYS[2], 0, -1)
+  for i = 1, #sets do
+    local j = i
+    if rank == '-1' then j = #sets + 1 - i end
+    local e = redis.call('ZRANGE', shard(sets[j]), rank, rank)
+    if #e > 0 then return tonumber(e[1]) end
+  end
+  return 0
+end
+local function dropchunks(id, n)
+  if not id then return end
+  for i = 0, (tonumber(n) or 0) - 1 do redis.call('DEL', base .. 'snap:' .. id .. ':' .. i) end
+end
+if op == 'edge' then return edge(ARGV[3]) end
 if op == 'check' then
   if ARGV[3] == '1' then redis.call('ZREMRANGEBYSCORE', KEYS[2], '+inf', '-inf') end
   local snap = redis.call('HGET', KEYS[4], 'index') or '0'
-  local top = redis.call('ZRANGE', KEYS[2], -1, -1, 'WITHSCORES')
-  local last = 0
-  if #top > 0 then last = tonumber(top[2]) end
-  return {tonumber(snap), last, redis.call('ZCOUNT', KEYS[2], '(' .. snap, '+inf'),
-    redis.call('HEXISTS', KEYS[3], 'CurrentTerm'), redis.call('EXISTS', KEYS[4])}
+  local above = 0
+  for _, n in ipairs(redis.call('ZRANGE', KEYS[2], 0, -1)) do
+    above = above + redis.call('ZCOUNT', shard(n), '(' .. snap, '+inf')
+  end
+  return {tonumber(snap), edge('-1'), above,
+    redis.call('HEXISTS', KEYS[3], 'CurrentTerm'), redis.call('HEXISTS', KEYS[4], 'meta'),
+    redis.call('HEXISTS', KEYS[4], 'pending')}
 end
 local cur = redis.call('HGET', KEYS[1], 'owner')
 if op == 'own' then
@@ -92,20 +112,45 @@ if cur ~= owner then return redis.error_reply('FENCED another process of this pr
 if tonumber(ARGV[3]) <= tonumber(redis.call('HGET', KEYS[1], 'counter') or '0') then
   return redis.error_reply('FENCED a later write is done')
 end
-if op == 'snapshot' and tonumber(ARGV[4]) < tonumber(redis.call('HGET', KEYS[4], 'index') or '0') then
-  return redis.error_reply('FENCED a newer snapshot is stored')
+if op == 'snapshot' then
+  if tonumber(ARGV[4]) < tonumber(redis.call('HGET', KEYS[4], 'index') or '0') then
+    return redis.error_reply('FENCED a newer snapshot is stored')
+  end
+  for i = 5, #KEYS do
+    if redis.call('EXISTS', KEYS[i]) == 0 then return redis.error_reply('MISSING a chunk of the snapshot is missing') end
+  end
 end
 redis.call('HSET', KEYS[1], 'counter', ARGV[3])
+local snap = redis.call('HMGET', KEYS[4], 'id', 'chunks', 'pending', 'pendingchunks')
 if op == 'logs' then
-  redis.call('ZREMRANGEBYSCORE', KEYS[2], ARGV[4], '+inf')
-  for i = 5, #ARGV, 2 do redis.call('ZADD', KEYS[2], ARGV[i], ARGV[i + 1]) end
+  dropentries(ARGV[4], '+inf')
+  for i = 5, #KEYS do
+    local j = 2 * i - 5
+    local n = tostring(math.floor(tonumber(ARGV[j]) / 65536))
+    redis.call('SET', KEYS[i], ARGV[j + 1])
+    redis.call('ZADD', shard(n), ARGV[j], ARGV[j])
+    redis.call('ZADD', KEYS[2], n, n)
+  end
 elseif op == 'delete' then
-  redis.call('ZREMRANGEBYSCORE', KEYS[2], ARGV[4], ARGV[5])
+  dropentries(ARGV[4], ARGV[5])
 elseif op == 'set' then
   redis.call('HSET', KEYS[3], ARGV[4], ARGV[5])
+elseif op == 'chunk' then
+  if snap[3] and snap[3] ~= ARGV[4] and snap[3] ~= snap[1] then dropchunks(snap[3], snap[4]) end
+  redis.call('SET', KEYS[5], ARGV[6])
+  redis.call('HSET', KEYS[4], 'pending', ARGV[4], 'pendingchunks', tonumber(ARGV[5]) + 1)
 elseif op == 'snapshot' then
-  redis.call('HSET', KEYS[4], 'index', ARGV[4], 'meta', ARGV[5], 'data', ARGV[6])
+  redis.call('HSET', KEYS[4], 'index', ARGV[4], 'meta', ARGV[5], 'id', ARGV[6], 'chunks', ARGV[7])
+  if snap[1] and snap[1] ~= ARGV[6] then dropchunks(snap[1], snap[2]) end
+  if snap[3] and snap[3] ~= ARGV[6] and snap[3] ~= snap[1] then dropchunks(snap[3], snap[4]) end
+  redis.call('HDEL', KEYS[4], 'pending', 'pendingchunks')
+elseif op == 'strays' then
+  if snap[3] and snap[3] ~= snap[1] then dropchunks(snap[3], snap[4]) end
+  redis.call('HDEL', KEYS[4], 'pending', 'pendingchunks')
 elseif op == 'reset' then
+  dropentries('-inf', '+inf')
+  dropchunks(snap[1], snap[2])
+  if snap[3] ~= snap[1] then dropchunks(snap[3], snap[4]) end
   redis.call('DEL', KEYS[2], KEYS[3], KEYS[4])
 end
 return 'OK'
@@ -113,27 +158,28 @@ return 'OK'
 
 var valkeyLua = valkey.NewLuaScript(valkeyScript)
 
-// valkeyStore keeps one proxy's Raft log in a sorted set scored by index, its stable
-// store in a hash, its latest snapshot in a hash, and the fence of its writes, the
-// owner token and the write counter, in a fourth hash. The four keys share the proxy's
-// ID as their hash tag, so they sit in one slot of a Valkey cluster.
+// valkeyStore keeps each of one proxy's Raft log entries in a string key of its own,
+// and their indexes in sorted sets scored by index, 65,536 indexes to a set, which a
+// sorted set, entrysets, lists. Its stable store is a hash, and
+// its latest snapshot sits compressed in chunk keys that a hash, snapmeta, names with
+// the snapshot's meta. The fence of its writes, the owner token and the write
+// counter, is a third hash. Every key carries the proxy's ID as its hash tag, so all
+// of them sit in one slot of a Valkey cluster. It reaches Valkey through the process's
+// client of the valkey block.
 type valkeyStore struct {
-	opt                                  valkey.ClientOption
-	fenceKey, logKey, stableKey, snapKey string
-	timeout                              time.Duration
-	wait                                 config.RaftValkeyWait
-	owner                                string
-	stop                                 <-chan struct{}
-	log                                  *slog.Logger
+	*Valkey
+	base                                  string
+	fenceKey, setsKey, stableKey, metaKey string
+	wait                                  config.RaftValkeyWait
+	owner                                 string
+	stop                                  <-chan struct{}
+	log                                   *slog.Logger
+	done                                  atomic.Bool
+	once                                  sync.Once
 
-	mu        sync.Mutex
-	c         valkey.Client
-	closed    bool
-	building  bool
-	good      time.Time
-	failed    bool
-	resetting sync.Mutex
-	dials     *atomic.Int64
+	// snapmu orders the snapshot writes and reads, so that one snapshot's chunks are
+	// written and switched to before the next snapshot starts its own.
+	snapmu sync.Mutex
 
 	// wmu orders the writes: each takes the next counter and has its answer before the
 	// next one starts. prev is the owner token open replaced, and sent reports that
@@ -147,218 +193,51 @@ type valkeyStore struct {
 	set     map[string][]byte
 }
 
-func openValkeyStores(id string, v config.RaftValkey, log *slog.Logger, stop <-chan struct{}) (raftStores, error) {
-	s, err := newValkeyStore(id, v, log, stop)
-	if err != nil {
-		return raftStores{}, err
+func openValkeyStores(id string, v config.RaftValkey, k *Valkey, log *slog.Logger, stop <-chan struct{}) (raftStores, error) {
+	if k == nil {
+		return raftStores{}, errors.New("cluster.raft.store valkey needs the valkey block")
 	}
+	s := newValkeyStore(id, v, k, log, stop)
 	logs, err := raft.NewLogCache(valkeyLogCache, s)
 	if err != nil {
+		_ = s.Close()
 		return raftStores{}, err
 	}
 	return raftStores{logs: logs, stable: s, snaps: valkeySnapshots{s}, close: s.Close, valkey: s}, nil
 }
 
-// newValkeyStore makes the store. Its calls that repeat until Valkey answers stop
+// newValkeyStore makes the store on k. Its calls that repeat until Valkey answers stop
 // repeating once stop closes.
-func newValkeyStore(id string, v config.RaftValkey, log *slog.Logger, stop <-chan struct{}) (*valkeyStore, error) {
-	opt := valkey.ClientOption{InitAddress: v.Addresses, Username: v.User, SelectDB: v.Database,
-		Dialer: net.Dialer{Timeout: v.Timeout.Connect}, DisableCache: true}
-	if v.PasswordFile != "" {
-		if _, err := config.ReadSecret(v.PasswordFile); err != nil {
-			return nil, fmt.Errorf("cluster.raft.valkey.password_file: %w", err)
-		}
-		opt.AuthCredentialsFn = func(valkey.AuthCredentialsContext) (valkey.AuthCredentials, error) {
-			p, err := config.ReadSecret(v.PasswordFile)
-			return valkey.AuthCredentials{Username: v.User, Password: p}, err
-		}
-	}
-	if v.TLS.CAFile != "" {
-		t, err := valkeyTLS(v.TLS)
-		if err != nil {
-			return nil, err
-		}
-		opt.TLSConfig = t
-		opt.DialCtxFn = func(ctx context.Context, dst string, d *net.Dialer, _ *tls.Config) (net.Conn, error) {
-			t, err := valkeyTLS(v.TLS)
-			if err != nil {
-				return nil, err
-			}
-			return (&tls.Dialer{NetDialer: d, Config: t}).DialContext(ctx, "tcp", dst)
-		}
-	}
-	dialed := new(atomic.Int64)
-	if sn := v.Sentinel; sn.MasterSet != "" {
-		if sn.PasswordFile != "" {
-			if _, err := config.ReadSecret(sn.PasswordFile); err != nil {
-				return nil, fmt.Errorf("cluster.raft.valkey.sentinel.password_file: %w", err)
-			}
-		}
-		// The marker tells the sentinels' connections from the primary's: valkey-go passes
-		// DialCtxFn the dialer of the side it dials (dial in valkey.go, newSentinelOpt in
-		// sentinel.go) and AuthCredentialsFn that conn's RemoteAddr (pipe.go).
-		marker := &net.Resolver{}
-		var sentinels sync.Map
-		var tried atomic.Int64
-		dials := rate.NewLimiter(rate.Every(200*time.Millisecond), 10)
-		opt.InitAddress = sn.Addresses
-		opt.Sentinel = valkey.SentinelOption{MasterSet: sn.MasterSet, TopologyRefreshInterval: valkeySentinelRefresh,
-			Dialer: net.Dialer{Timeout: v.Timeout.Connect, Resolver: marker}}
-		dial := opt.DialCtxFn
-		if dial == nil {
-			dial = func(ctx context.Context, dst string, d *net.Dialer, _ *tls.Config) (net.Conn, error) {
-				return d.DialContext(ctx, "tcp", dst)
-			}
-		}
-		opt.DialCtxFn = func(ctx context.Context, dst string, d *net.Dialer, t *tls.Config) (net.Conn, error) {
-			if d.Resolver == marker {
-				select {
-				case <-stop:
-					return nil, errStoreClosed
-				default:
-				}
-				// A minute without a try means a refresh passed, which ends valkey-go's retry loops.
-				if now := time.Now().UnixNano(); now-tried.Swap(now) > int64(time.Minute) {
-					dialed.Store(0)
-				}
-				if err := dials.Wait(ctx); err != nil {
-					return nil, err
-				}
-			}
-			c, err := dial(ctx, dst, d, t)
-			if err == nil {
-				sentinels.Store(c.RemoteAddr().String(), d.Resolver == marker)
-				if d.Resolver == marker && dialed.Add(1) == valkeySentinelDialsWarn {
-					log.Warn("dovproxy keeps connecting to the valkey sentinels; they may not know the set or may refuse the password, or it can't use the primary they name",
-						"master_set", sn.MasterSet, "connects", valkeySentinelDialsWarn, "replaces_client_at", valkeySentinelDialsMax)
-				}
-			}
-			return c, err
-		}
-		if v.User != "" || v.PasswordFile != "" || sn.User != "" || sn.PasswordFile != "" {
-			opt.AuthCredentialsFn = func(c valkey.AuthCredentialsContext) (valkey.AuthCredentials, error) {
-				user, file := v.User, v.PasswordFile
-				if on, _ := sentinels.Load(c.Address.String()); on == true {
-					user, file = sn.User, sn.PasswordFile
-				}
-				if file == "" {
-					return valkey.AuthCredentials{Username: user}, nil
-				}
-				p, err := config.ReadSecret(file)
-				return valkey.AuthCredentials{Username: user, Password: p}, err
-			}
-		}
-	}
+func newValkeyStore(id string, v config.RaftValkey, k *Valkey, log *slog.Logger, stop <-chan struct{}) *valkeyStore {
 	base := v.Prefix + "{" + id + "}:"
-	return &valkeyStore{opt: opt, fenceKey: base + "fence", logKey: base + "log", stableKey: base + "stable", snapKey: base + "snapshot",
-		timeout: v.Timeout.Command, wait: v.Wait, owner: uuid.NewString(), stop: stop, log: log, good: time.Now(), dials: dialed, set: map[string][]byte{}}, nil
+	s := &valkeyStore{Valkey: k, base: base, fenceKey: base + "fence", setsKey: base + "entrysets", stableKey: base + "stable", metaKey: base + "snapmeta",
+		wait: v.Wait, owner: uuid.NewString(), stop: stop, log: log, set: map[string][]byte{}}
+	k.use(stop, &s.wmu)
+	return s
 }
 
-func valkeyTLS(t config.RaftValkeyTLS) (*tls.Config, error) {
-	ca, err := os.ReadFile(t.CAFile)
-	if err != nil {
-		return nil, fmt.Errorf("cluster.raft.valkey.tls.ca_file: %w", err)
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(ca) {
-		return nil, fmt.Errorf("cluster.raft.valkey.tls.ca_file: no certificate in %s", t.CAFile)
-	}
-	cfg := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-	if t.CertFile != "" {
-		cert, err := tls.LoadX509KeyPair(t.CertFile, t.KeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("cluster.raft.valkey.tls: %w", err)
-		}
-		cfg.Certificates = []tls.Certificate{cert}
-	}
-	return cfg, nil
-}
-
-// client connects on first use, and again on each use after a failed connect or a
-// reset.
-func (s *valkeyStore) client() (valkey.Client, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+// client is the process's client, until the store closes.
+func (s *valkeyStore) client(ctx context.Context) (valkey.Client, error) {
+	if s.done.Load() {
 		return nil, errStoreClosed
 	}
-	if s.c != nil {
-		return s.c, nil
-	}
-	if s.building {
-		return nil, errConnecting
-	}
-	sentinel := s.opt.Sentinel.MasterSet != ""
-	if sentinel {
-		s.building = true
-		s.mu.Unlock()
-	}
-	c, err := valkey.NewClient(s.opt)
-	if sentinel {
-		s.mu.Lock()
-		s.building = false
-	}
-	if err != nil {
-		return nil, fmt.Errorf("valkey: %w", err)
-	}
-	if s.closed {
-		c.Close()
-		return nil, errStoreClosed
-	}
-	s.c, s.good, s.failed = c, time.Now(), false
-	s.dials.Store(0)
-	return c, nil
+	return s.Valkey.client(ctx)
 }
 
-func (s *valkeyStore) answered(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.failed = err != nil && !errors.Is(err, errFenced) && !ownerRefused(err); !s.failed {
-		s.good = time.Now()
-	}
+// connect returns the client, waiting at most the command timeout for a connect
+// another call has in progress.
+func (s *valkeyStore) connect() (valkey.Client, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	return s.client(ctx)
 }
 
-// resetClient drops a client that keeps failing. While the primary refuses it, each
-// failed refresh in valkey-go leaves one more retry loop running (sentinel.go, listWatch
-// and refreshRetry), and only closing the client ends them.
-func (s *valkeyStore) resetClient() {
-	if s.opt.Sentinel.MasterSet == "" || !s.resetting.TryLock() {
-		return
-	}
-	defer s.resetting.Unlock()
-	stale := func() bool {
-		// The refresh can fail while the store's own calls still pass.
-		return s.failed && time.Since(s.good) >= valkeySentinelStale || s.dials.Load() >= valkeySentinelDialsMax
-	}
-	s.mu.Lock()
-	run := stale()
-	s.mu.Unlock()
-	if !run {
-		return
-	}
-	s.wmu.Lock()
-	s.mu.Lock()
-	var old valkey.Client
-	last, n := time.Since(s.good).Round(time.Second), s.dials.Load()
-	if stale() {
-		old, s.c, s.good, s.failed = s.c, nil, time.Now(), false
-	}
-	s.mu.Unlock()
-	s.wmu.Unlock()
-	if old != nil {
-		s.log.Warn("connecting to valkey anew through the sentinels", "last_good_answer", last, "sentinel_connects", n)
-		old.Close()
-	}
-}
-
+// Close ends the store's use of the client, which closes once its other users are done.
 func (s *valkeyStore) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.closed = true
-	if s.c != nil {
-		s.c.Close()
-		s.c = nil
-	}
+	s.once.Do(func() {
+		s.done.Store(true)
+		s.release()
+	})
 	return nil
 }
 
@@ -389,7 +268,7 @@ func (s *valkeyStore) repeat(what string, try func() error) error {
 
 // do sends cmd once. Its error is Valkey's or the connection's; a nil reply is no error.
 func (s *valkeyStore) do(cmd func(valkey.Builder) valkey.Completed) (valkey.ValkeyResult, error) {
-	c, err := s.client()
+	c, err := s.connect()
 	if err != nil {
 		return valkey.ValkeyResult{}, err
 	}
@@ -428,29 +307,46 @@ func valkeyReply(err error) error {
 	return fmt.Errorf("valkey: %w", err)
 }
 
-func (s *valkeyStore) keys() []string { return []string{s.fenceKey, s.logKey, s.stableKey, s.snapKey} }
+func (s *valkeyStore) keys() []string {
+	return []string{s.fenceKey, s.setsKey, s.stableKey, s.metaKey}
+}
 
-// script runs the script once with argv. With wait.replicas set it runs on a dedicated
-// connection, which returns a redirect as an error rather than follow it, with a WAIT
-// after it, and fails when fewer replicas than that acknowledge it.
-func (s *valkeyStore) script(argv []string) (valkey.ValkeyResult, error) {
-	c, err := s.client()
+// entryKey is the key of the log entry at index.
+func (s *valkeyStore) entryKey(index uint64) string {
+	return s.base + "entry:" + strconv.FormatUint(index, 10)
+}
+
+// chunkKey is the key of chunk n of the snapshot with the ID id.
+func (s *valkeyStore) chunkKey(id string, n int) string {
+	return s.base + "snap:" + id + ":" + strconv.Itoa(n)
+}
+
+// script runs the script once with argv, and extra after the store's keys. With
+// wait.replicas set, a write runs on a dedicated connection, which returns a redirect
+// as an error rather than follow it, with a WAIT after it, and fails when fewer
+// replicas than that acknowledge it.
+func (s *valkeyStore) script(argv []string, extra ...string) (valkey.ValkeyResult, error) {
+	plain := s.wait.Replicas == 0 || argv[0] == "check" || argv[0] == "edge"
+	limit := s.timeout
+	if !plain {
+		limit += s.wait.Timeout
+	}
+	c, err := s.connect()
 	if err != nil {
 		return valkey.ValkeyResult{}, err
 	}
-	if s.wait.Replicas == 0 || argv[0] == "check" {
-		ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
-		defer cancel()
-		r := valkeyLua.Exec(ctx, c, s.keys(), argv)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	keys := append(s.keys(), extra...)
+	if plain {
+		r := valkeyLua.Exec(ctx, c, keys, argv)
 		err = valkeyReply(r.Error())
 		s.answered(err)
 		return r, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeout+s.wait.Timeout)
-	defer cancel()
 	var r valkey.ValkeyResult
 	err = c.Dedicated(func(d valkey.DedicatedClient) error {
-		res := d.DoMulti(ctx, d.B().Eval().Script(valkeyScript).Numkeys(int64(len(s.keys()))).Key(s.keys()...).Arg(argv...).Build(),
+		res := d.DoMulti(ctx, d.B().Eval().Script(valkeyScript).Numkeys(int64(len(keys))).Key(keys...).Arg(argv...).Build(),
 			d.B().Wait().Numreplicas(int64(s.wait.Replicas)).Timeout(s.wait.Timeout.Milliseconds()).Build())
 		r = res[0]
 		werr := valkeyReply(r.Error())
@@ -470,11 +366,12 @@ func (s *valkeyStore) script(argv []string) (valkey.ValkeyResult, error) {
 	return r, err
 }
 
-// write runs op once with the next counter, and on success done, with wmu held.
-func (s *valkeyStore) write(op string, args []string, done func()) error {
+// write runs op once with the next counter and keys after the store's own, and on
+// success done, with wmu held.
+func (s *valkeyStore) write(op string, keys, args []string, done func()) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	if err := s.writeLocked(op, args); err != nil {
+	if err := s.writeLocked(op, keys, args); err != nil {
 		return err
 	}
 	if done != nil {
@@ -487,8 +384,8 @@ func (s *valkeyStore) write(op string, args []string, done func()) error {
 // keys back from the owner open replaced, which Valkey names again after it lost the
 // takeover, and sends op once more. Only a fence that names another owner fails the
 // write as fenced; any other error of the take-back is returned as it is.
-func (s *valkeyStore) writeLocked(op string, args []string) error {
-	err := s.send(op, args)
+func (s *valkeyStore) writeLocked(op string, keys, args []string) error {
+	err := s.send(op, keys, args)
 	if !errors.Is(err, errFenced) {
 		return err
 	}
@@ -499,7 +396,7 @@ func (s *valkeyStore) writeLocked(op string, args []string) error {
 		return oerr
 	}
 	s.log.Warn("valkey named the process this one replaced as the owner of its keys; took them back")
-	return s.send(op, args)
+	return s.send(op, keys, args)
 }
 
 // ownerRefused reports whether the script refused an own because the fence names
@@ -509,21 +406,22 @@ func ownerRefused(err error) bool {
 	return errors.As(err, &ve) && strings.HasPrefix(ve.Error(), "OWNER")
 }
 
-func (s *valkeyStore) send(op string, args []string) error {
+func (s *valkeyStore) send(op string, keys, args []string) error {
 	s.counter++
-	_, err := s.script(append([]string{op, s.owner, strconv.FormatUint(s.counter, 10)}, args...))
+	_, err := s.script(append([]string{op, s.owner, strconv.FormatUint(s.counter, 10)}, args...), keys...)
 	return err
 }
 
 // writeUntil repeats write until Valkey takes it.
-func (s *valkeyStore) writeUntil(what, op string, args []string, done func()) error {
-	return s.repeat(what, func() error { return s.write(op, args, done) })
+func (s *valkeyStore) writeUntil(what, op string, keys, args []string, done func()) error {
+	return s.repeat(what, func() error { return s.write(op, keys, args, done) })
 }
 
-// valkeyState is what the check operation reads in one step.
+// valkeyState is what the check operation reads in one step. strays reports chunks of
+// a snapshot that was never switched to.
 type valkeyState struct {
-	snap, last, above uint64
-	term, snapshot    bool
+	snap, last, above      uint64
+	term, snapshot, strays bool
 }
 
 // gap reports whether the log above the snapshot misses an entry.
@@ -539,16 +437,16 @@ func (s *valkeyStore) state() (valkeyState, error) {
 		return valkeyState{}, err
 	}
 	vals, err := r.ToArray()
-	if err != nil || len(vals) != 5 {
+	if err != nil || len(vals) != 6 {
 		return valkeyState{}, fmt.Errorf("valkey: check: %d values: %w", len(vals), err)
 	}
-	var n [5]uint64
+	var n [6]uint64
 	for i := range vals {
 		if n[i], err = vals[i].AsUint64(); err != nil {
 			return valkeyState{}, fmt.Errorf("valkey: check: %w", err)
 		}
 	}
-	return valkeyState{snap: n[0], last: n[1], above: n[2], term: n[3] == 1, snapshot: n[4] == 1}, nil
+	return valkeyState{snap: n[0], last: n[1], above: n[2], term: n[3] == 1, snapshot: n[4] == 1, strays: n[5] == 1}, nil
 }
 
 // open takes the keys over for this process: from then on the writes of an older
@@ -556,8 +454,9 @@ func (s *valkeyStore) state() (valkeyState, error) {
 // the keys only from the owner that one found, or from no owner, never from a newer
 // process. Then it deletes this proxy's log, stable store and
 // snapshot when the log misses an entry above the snapshot, or holds entries or a
-// snapshot with no term, and reports whether it did. When it keeps them, check writes
-// the vote they hold again if Valkey loses it. It tries each call once.
+// snapshot with no term, and reports whether it did. When it keeps them, it deletes the
+// chunks of a snapshot that was never switched to, and check writes the vote they hold
+// again if Valkey loses it. It tries each call once.
 func (s *valkeyStore) open() (bool, error) {
 	s.resetClient()
 	err := func() error {
@@ -602,6 +501,11 @@ func (s *valkeyStore) open() (bool, error) {
 	s.last = st.last
 	s.wmu.Unlock()
 	if !st.gap() && (st.term || (st.last == 0 && !st.snapshot)) {
+		if st.strays {
+			if err := s.write("strays", nil, nil, nil); err != nil {
+				return false, err
+			}
+		}
 		vote := []string{"LastVoteTerm", "LastVoteCand"}
 		r, err := s.do(func(b valkey.Builder) valkey.Completed { return b.Hmget().Key(s.stableKey).Field(vote...).Build() })
 		if err != nil {
@@ -620,7 +524,7 @@ func (s *valkeyStore) open() (bool, error) {
 		}
 		return false, nil
 	}
-	if err := s.write("reset", nil, func() {
+	if err := s.write("reset", nil, nil, func() {
 		s.last, s.trunc = 0, false
 		clear(s.set)
 	}); err != nil {
@@ -647,7 +551,7 @@ func (s *valkeyStore) check() (bool, []string, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	if st.last > s.last {
-		if err := s.writeLocked("delete", []string{strconv.FormatUint(s.last+1, 10), "+inf"}); err != nil {
+		if err := s.writeLocked("delete", nil, []string{strconv.FormatUint(s.last+1, 10), "+inf"}); err != nil {
 			return gap, nil, err
 		}
 		s.log.Warn("deleted raft log entries in valkey above the last one this proxy wrote", "from", s.last+1, "to", st.last)
@@ -665,7 +569,7 @@ func (s *valkeyStore) check() (bool, []string, error) {
 		if err == nil && bytes.Equal(got, s.set[k]) {
 			continue
 		}
-		if err := s.writeLocked("set", []string{k, string(s.set[k])}); err != nil {
+		if err := s.writeLocked("set", nil, []string{k, string(s.set[k])}); err != nil {
 			return gap, fixed, err
 		}
 		fixed = append(fixed, k)
@@ -678,41 +582,40 @@ func (s *valkeyStore) FirstIndex() (uint64, error) { return s.edgeIndex("0") }
 func (s *valkeyStore) LastIndex() (uint64, error) { return s.edgeIndex("-1") }
 
 func (s *valkeyStore) edgeIndex(rank string) (uint64, error) {
-	r, err := s.read("read a log index", func(b valkey.Builder) valkey.Completed {
-		return b.Zrange().Key(s.logKey).Start(rank).Stop(rank).Withscores().Build()
+	var r valkey.ValkeyResult
+	err := s.repeat("read a log index", func() error {
+		var err error
+		r, err = s.script([]string{"edge", "", rank})
+		return err
 	})
 	if err != nil {
 		return 0, err
 	}
-	zs, err := r.AsZScores()
+	n, err := r.AsUint64()
 	if err != nil {
 		return 0, fmt.Errorf("valkey: %w", err)
 	}
-	if len(zs) == 0 {
-		return 0, nil
-	}
-	return uint64(zs[0].Score), nil
+	return n, nil
 }
 
 func (s *valkeyStore) GetLog(index uint64, out *raft.Log) error {
 	if index >= maxScore {
 		return raft.ErrLogNotFound
 	}
-	i := strconv.FormatUint(index, 10)
 	r, err := s.read("read a log entry", func(b valkey.Builder) valkey.Completed {
-		return b.Zrange().Key(s.logKey).Min(i).Max(i).Byscore().Build()
+		return b.Get().Key(s.entryKey(index)).Build()
 	})
 	if err != nil {
 		return err
 	}
-	vals, err := r.AsStrSlice()
+	b, err := r.AsBytes()
+	if valkey.IsValkeyNil(err) {
+		return raft.ErrLogNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("valkey: %w", err)
 	}
-	if len(vals) == 0 {
-		return raft.ErrLogNotFound
-	}
-	if err := json.Unmarshal([]byte(vals[0]), out); err != nil {
+	if err := decodeEntry(b, out); err != nil {
 		return fmt.Errorf("valkey: log entry %d: %w", index, err)
 	}
 	if out.Index != index {
@@ -730,26 +633,28 @@ func (s *valkeyStore) StoreLogs(logs []*raft.Log) error {
 	if len(logs) == 0 {
 		return nil
 	}
+	keys := make([]string, 0, len(logs))
 	args := make([]string, 1, 1+2*len(logs))
 	args[0] = strconv.FormatUint(logs[0].Index, 10)
 	for _, l := range logs {
 		if l.Index >= maxScore {
 			return fmt.Errorf("valkey: log index %d is too large for a sorted-set score", l.Index)
 		}
-		b, err := json.Marshal(l)
+		b, err := encodeEntry(l)
 		if err != nil {
 			return err
 		}
-		args = append(args, strconv.FormatUint(l.Index, 10), string(b))
+		keys = append(keys, s.entryKey(l.Index))
+		args = append(args, strconv.FormatUint(l.Index, 10), valkey.BinaryString(b))
 	}
 	done := func() { s.last, s.trunc = logs[len(logs)-1].Index, false }
 	s.wmu.Lock()
 	trunc := s.trunc
 	s.wmu.Unlock()
 	if trunc || logs[0].Index == 1 {
-		return s.writeUntil("store log entries", "logs", args, done)
+		return s.writeUntil("store log entries", "logs", keys, args, done)
 	}
-	return s.write("logs", args, done)
+	return s.write("logs", keys, args, done)
 }
 
 // DeleteRange deletes the entries from lo to hi. One whose range reaches the last
@@ -763,15 +668,15 @@ func (s *valkeyStore) DeleteRange(lo, hi uint64) error {
 	}
 	s.wmu.Unlock()
 	if !tail {
-		return s.write("delete", args, nil)
+		return s.write("delete", nil, args, nil)
 	}
-	return s.writeUntil("truncate the log", "delete", args, func() { s.last = min(s.last, lo-1) })
+	return s.writeUntil("truncate the log", "delete", nil, args, func() { s.last = min(s.last, lo-1) })
 }
 
 // Set repeats until Valkey takes it.
 func (s *valkeyStore) Set(key, val []byte) error {
 	k, v := string(key), slices.Clone(val)
-	return s.writeUntil("save "+k, "set", []string{k, string(val)}, func() { s.set[k] = v })
+	return s.writeUntil("save "+k, "set", nil, []string{k, string(val)}, func() { s.set[k] = v })
 }
 
 func (s *valkeyStore) Get(key []byte) ([]byte, error) {
@@ -806,9 +711,11 @@ func (s *valkeyStore) GetUint64(key []byte) (uint64, error) {
 	return binary.BigEndian.Uint64(v), nil
 }
 
-// valkeySnapshots keeps the latest snapshot. A sink writes it only on Close, in one
-// step, so a canceled snapshot leaves the one before, and Valkey refuses one older than
-// the stored one.
+// valkeySnapshots keeps the latest snapshot. A sink compresses the snapshot as it is
+// written and stores it only on Close: first its chunks, then, in one step, the switch
+// to it, which deletes the chunks of the one before. So a canceled snapshot, or one cut
+// off before the switch, leaves the one before, and Valkey refuses one older than the
+// stored one.
 type valkeySnapshots struct{ s *valkeyStore }
 
 func (v valkeySnapshots) Create(version raft.SnapshotVersion, index, term uint64, configuration raft.Configuration,
@@ -821,7 +728,7 @@ func (v valkeySnapshots) Create(version raft.SnapshotVersion, index, term uint64
 }
 
 func (v valkeySnapshots) List() ([]*raft.SnapshotMeta, error) {
-	r, err := v.s.read("list the snapshot", func(b valkey.Builder) valkey.Completed { return b.Hget().Key(v.s.snapKey).Field("meta").Build() })
+	r, err := v.s.read("list the snapshot", func(b valkey.Builder) valkey.Completed { return b.Hget().Key(v.s.metaKey).Field("meta").Build() })
 	if err != nil {
 		return nil, err
 	}
@@ -840,8 +747,10 @@ func (v valkeySnapshots) List() ([]*raft.SnapshotMeta, error) {
 }
 
 func (v valkeySnapshots) Open(id string) (*raft.SnapshotMeta, io.ReadCloser, error) {
+	v.s.snapmu.Lock()
+	defer v.s.snapmu.Unlock()
 	r, err := v.s.read("read the snapshot", func(b valkey.Builder) valkey.Completed {
-		return b.Hmget().Key(v.s.snapKey).Field("meta", "data").Build()
+		return b.Hmget().Key(v.s.metaKey).Field("meta", "chunks").Build()
 	})
 	if err != nil {
 		return nil, nil, err
@@ -864,22 +773,92 @@ func (v valkeySnapshots) Open(id string) (*raft.SnapshotMeta, io.ReadCloser, err
 	if m.ID != id {
 		return nil, nil, fmt.Errorf("valkey: no snapshot %s; the latest is %s", id, m.ID)
 	}
-	data, err := vals[1].AsBytes()
-	if err != nil {
-		return nil, nil, fmt.Errorf("valkey: %w", err)
+	n, err := vals[1].AsInt64()
+	if err != nil || n < 1 {
+		return nil, nil, fmt.Errorf("valkey: snapshot %s: %d chunks: %w", id, n, err)
 	}
-	return &m, io.NopCloser(bytes.NewReader(data)), nil
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = v.s.chunkKey(id, i)
+	}
+	r, err = v.s.read("read the snapshot", func(b valkey.Builder) valkey.Completed { return b.Mget().Key(keys...).Build() })
+	if err != nil {
+		return nil, nil, err
+	}
+	if vals, err = r.ToArray(); err != nil || len(vals) != len(keys) {
+		return nil, nil, fmt.Errorf("valkey: snapshot %s: %d chunks: %w", id, len(vals), err)
+	}
+	parts := make([]io.Reader, len(vals))
+	for i, c := range vals {
+		b, err := c.AsBytes()
+		if err != nil {
+			return nil, nil, fmt.Errorf("valkey: snapshot %s: chunk %d: %w", id, i, err)
+		}
+		parts[i] = bytes.NewReader(b)
+	}
+	return &m, flate.NewReader(io.MultiReader(parts...)), nil
+}
+
+// valkeySnapChunk is the most bytes of a compressed snapshot one key holds.
+const valkeySnapChunk = 16 << 20
+
+// putChunks stores data in the chunk keys of the snapshot with the ID id, in order,
+// and returns how many it wrote.
+func (s *valkeyStore) putChunks(id string, data []byte) (int, error) {
+	n := 0
+	for {
+		c := data[:min(valkeySnapChunk, len(data))]
+		data = data[len(c):]
+		if err := s.write("chunk", []string{s.chunkKey(id, n)}, []string{id, strconv.Itoa(n), valkey.BinaryString(c)}, nil); err != nil {
+			return n, err
+		}
+		n++
+		if len(data) == 0 {
+			return n, nil
+		}
+	}
+}
+
+// putSnapshot switches to the snapshot of meta, stored in n chunks, unless every chunk
+// isn't there or a newer snapshot is stored, and deletes the chunks of the one it
+// replaces.
+func (s *valkeyStore) putSnapshot(meta raft.SnapshotMeta, n int) error {
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = s.chunkKey(meta.ID, i)
+	}
+	return s.write("snapshot", keys, []string{strconv.FormatUint(meta.Index, 10), string(b), meta.ID, strconv.Itoa(n)}, nil)
 }
 
 type valkeySink struct {
 	s      *valkeyStore
 	meta   raft.SnapshotMeta
 	buf    bytes.Buffer
+	zw     *flate.Writer
 	closed bool
 }
 
+func (k *valkeySink) writer() (*flate.Writer, error) {
+	if k.zw == nil {
+		zw, err := flate.NewWriter(&k.buf, flate.BestSpeed)
+		if err != nil {
+			return nil, err
+		}
+		k.zw = zw
+	}
+	return k.zw, nil
+}
+
 func (k *valkeySink) Write(p []byte) (int, error) {
-	n, err := k.buf.Write(p)
+	zw, err := k.writer()
+	if err != nil {
+		return 0, err
+	}
+	n, err := zw.Write(p)
 	k.meta.Size += int64(n)
 	return n, err
 }
@@ -887,7 +866,8 @@ func (k *valkeySink) Write(p []byte) (int, error) {
 func (k *valkeySink) ID() string { return k.meta.ID }
 
 func (k *valkeySink) Cancel() error {
-	k.buf.Reset()
+	k.zw = nil
+	k.buf = bytes.Buffer{}
 	return nil
 }
 
@@ -896,9 +876,108 @@ func (k *valkeySink) Close() error {
 		return nil
 	}
 	k.closed = true
-	meta, err := json.Marshal(k.meta)
+	zw, err := k.writer()
 	if err != nil {
 		return err
 	}
-	return k.s.write("snapshot", []string{strconv.FormatUint(k.meta.Index, 10), string(meta), k.buf.String()}, nil)
+	if err = zw.Close(); err != nil {
+		return err
+	}
+	k.s.snapmu.Lock()
+	defer k.s.snapmu.Unlock()
+	n, err := k.s.putChunks(k.meta.ID, k.buf.Bytes())
+	if err != nil {
+		return err
+	}
+	return k.s.putSnapshot(k.meta, n)
+}
+
+// The encoding of a log entry: entryVersion, a byte of flags, then the index, the
+// term, the type, AppendedAt in Unix nanoseconds, and the lengths of Data and
+// Extensions as varints, then Data and Extensions. Data longer than
+// entryCompressAbove is stored compressed.
+const (
+	entryVersion       = 1
+	entryCompressed    = 1 << 0
+	entryNoTime        = 1 << 1
+	entryCompressAbove = 1 << 10
+)
+
+func encodeEntry(l *raft.Log) ([]byte, error) {
+	data, flags := l.Data, byte(0)
+	if len(data) > entryCompressAbove {
+		var b bytes.Buffer
+		w, err := flate.NewWriter(&b, flate.BestSpeed)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.Write(data); err != nil {
+			return nil, err
+		}
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
+		data, flags = b.Bytes(), flags|entryCompressed
+	}
+	var at int64
+	if l.AppendedAt.IsZero() {
+		flags |= entryNoTime
+	} else {
+		at = l.AppendedAt.UnixNano()
+	}
+	out := make([]byte, 0, 3+5*binary.MaxVarintLen64+len(data)+len(l.Extensions))
+	out = append(out, entryVersion, flags)
+	out = binary.AppendUvarint(out, l.Index)
+	out = binary.AppendUvarint(out, l.Term)
+	out = append(out, byte(l.Type))
+	out = binary.AppendVarint(out, at)
+	out = binary.AppendUvarint(out, uint64(len(data)))
+	out = binary.AppendUvarint(out, uint64(len(l.Extensions)))
+	out = append(out, data...)
+	return append(out, l.Extensions...), nil
+}
+
+func decodeEntry(b []byte, out *raft.Log) error {
+	if len(b) < 2 {
+		return fmt.Errorf("%d bytes are no entry", len(b))
+	}
+	if b[0] != entryVersion {
+		return fmt.Errorf("unknown entry version %d", b[0])
+	}
+	flags := b[1]
+	if flags&^(entryCompressed|entryNoTime) != 0 {
+		return fmt.Errorf("unknown entry flags %#x", flags)
+	}
+	r := bytes.NewReader(b[2:])
+	index, err1 := binary.ReadUvarint(r)
+	term, err2 := binary.ReadUvarint(r)
+	typ, err3 := r.ReadByte()
+	at, err4 := binary.ReadVarint(r)
+	dl, err5 := binary.ReadUvarint(r)
+	el, err6 := binary.ReadUvarint(r)
+	if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
+		return fmt.Errorf("entry header: %w", err)
+	}
+	rest := b[len(b)-r.Len():]
+	if dl > uint64(len(rest)) || el != uint64(len(rest))-dl {
+		return fmt.Errorf("entry holds %d bytes after its header, not %d and %d", len(rest), dl, el)
+	}
+	data, ext := rest[:dl], rest[dl:]
+	if flags&entryCompressed != 0 {
+		var err error
+		if data, err = io.ReadAll(flate.NewReader(bytes.NewReader(data))); err != nil {
+			return fmt.Errorf("entry data: %w", err)
+		}
+	}
+	*out = raft.Log{Index: index, Term: term, Type: raft.LogType(typ)}
+	if len(data) > 0 {
+		out.Data = data
+	}
+	if len(ext) > 0 {
+		out.Extensions = ext
+	}
+	if flags&entryNoTime == 0 {
+		out.AppendedAt = time.Unix(0, at)
+	}
+	return nil
 }

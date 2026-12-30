@@ -41,7 +41,10 @@ type Config struct {
 	Replicate Replicate `yaml:"replicate"`
 	Bans      Bans      `yaml:"bans"`
 	// BansSet is whether the document has a bans block.
-	BansSet bool `yaml:"-"`
+	BansSet bool   `yaml:"-"`
+	Valkey  Valkey `yaml:"valkey"`
+	// ValkeySet is whether the document has a valkey block.
+	ValkeySet bool `yaml:"-"`
 }
 
 type Dovecot struct {
@@ -165,6 +168,7 @@ func Defaults() Config {
 		Failover: Failover{Confirm: ConfirmManual},
 		Fence:    fenceDefaults(),
 		Bans:     bansDefaults(),
+		Valkey:   valkeyDefaults(),
 	}
 }
 
@@ -181,6 +185,9 @@ func Load(path string) (*Config, error) {
 }
 
 func Parse(data []byte) (*Config, error) {
+	if moved := movedValkeyKeys(data); len(moved) > 0 {
+		return nil, errors.New(strings.Join(moved, "; "))
+	}
 	c := Defaults()
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -193,6 +200,7 @@ func Parse(data []byte) (*Config, error) {
 	}
 	c.ClusterSet = hasCluster(data)
 	c.BansSet = hasBans(data)
+	c.ValkeySet = hasTopKey(data, "valkey")
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
@@ -235,6 +243,7 @@ func (c *Config) validate() error {
 	if c.Backend.Master.PasswordFile == "" {
 		add("backend.master.password_file is empty")
 	}
+	c.validateValkey(add)
 	c.validateCluster(add)
 	c.validateMoves(add)
 	c.validateJobs(add)
