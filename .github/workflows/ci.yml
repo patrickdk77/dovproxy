@@ -25,7 +25,7 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
-      # make test's -timeout 30m: internal/server alone took 26m on four dedicated cores
+      # -timeout 90m, as in make test: internal/server alone takes about 30m on four dedicated cores
       - run: CGO_CPUS="0-$(($(nproc) - 1))" sh scripts/cgo.sh sh -c 'go vet ./... && go test -race -count=1 -timeout 90m ./...'
 
   lint:

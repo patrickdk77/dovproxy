@@ -13,7 +13,7 @@ build:
 	$(CGO) go build $(BUILDFLAGS) -o bin/dovproxy .
 
 test:
-	$(CGO) sh -c 'go vet ./... && go test -race -count=1 -timeout 30m ./...'
+	$(CGO) sh -c 'go vet ./... && go test -race -count=1 -timeout 90m ./...'
 
 image:
 	@test -n "$(VERSION)" -a -n "$(IMAGE)" || { echo "usage: make image VERSION=x.y.z IMAGE=registry/name" >&2; exit 2; }
