@@ -67,8 +67,16 @@ type Backend struct {
 	Probe     Probe           `yaml:"probe"`
 	Timeout   BackendTimeout  `yaml:"timeout"`
 	Keepalive Keepalive       `yaml:"keepalive"`
+	Reuse     BackendReuse    `yaml:"reuse"`
 	// TLS is nil when dovproxy.yaml has no backend.tls.
 	TLS *BackendTLS `yaml:"tls"`
+}
+
+// BackendReuse is backend.reuse: how long an LMTP session to a backend waits idle for
+// the next transaction, 0 for not at all, and how many wait for each backend.
+type BackendReuse struct {
+	Idle    time.Duration `yaml:"idle"`
+	MaxIdle int           `yaml:"max_idle"`
 }
 
 type StaticBackend struct {
@@ -157,6 +165,7 @@ func Defaults() Config {
 			Probe:     Probe{Interval: 2 * time.Second, FailRounds: 3},
 			Timeout:   BackendTimeout{Connect: 5 * time.Second, Login: 15 * time.Second},
 			Keepalive: Keepalive{Idle: 30 * time.Second, Interval: 10 * time.Second, Count: 3, UserTimeout: 60 * time.Second},
+			Reuse:     BackendReuse{Idle: 2 * time.Second, MaxIdle: 4},
 		},
 		Drain: Drain{Delay: 5 * time.Second, Grace: 30 * time.Second},
 		Cache: Cache{
@@ -285,6 +294,12 @@ func (c *Config) validate() error {
 	}
 	if c.Backend.Keepalive.UserTimeout/time.Millisecond > 2147483647 {
 		add("backend.keepalive.user_timeout must be at most 2147483647ms, the kernel's limit")
+	}
+	if c.Backend.Reuse.Idle < 0 {
+		add("backend.reuse.idle must not be negative")
+	}
+	if c.Backend.Reuse.MaxIdle < 1 {
+		add("backend.reuse.max_idle must be at least 1")
 	}
 	if c.Drain.Delay < 0 || c.Drain.Grace < 0 {
 		add("drain.delay and drain.grace must not be negative")

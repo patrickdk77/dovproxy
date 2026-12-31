@@ -36,6 +36,9 @@ backend:
     interval: 11s
     count: 4
     user_timeout: 61s
+  reuse:
+    idle: 3s
+    max_idle: 6
 routing:
   file: /etc/dovproxy/routes.yaml
 drain:
@@ -66,6 +69,9 @@ func TestParseFull(t *testing.T) {
 	if k.Idle != 31*time.Second || k.Interval != 11*time.Second || k.Count != 4 || k.UserTimeout != 61*time.Second {
 		t.Errorf("keepalive: %+v", k)
 	}
+	if r := c.Backend.Reuse; r.Idle != 3*time.Second || r.MaxIdle != 6 {
+		t.Errorf("reuse: %+v", r)
+	}
 	if c.Routing.File != "/etc/dovproxy/routes.yaml" || c.Drain.Delay != 6*time.Second || c.Drain.Grace != 40*time.Second || c.Admin.Listen != ":9090" {
 		t.Errorf("rest: %+v", c)
 	}
@@ -91,6 +97,25 @@ func TestDefaults(t *testing.T) {
 	d := Defaults()
 	if c.Dovecot != d.Dovecot || c.Backend.Timeout != d.Backend.Timeout || c.Backend.Keepalive != d.Backend.Keepalive || c.Drain != d.Drain || c.Admin != d.Admin {
 		t.Errorf("defaults not applied: %+v", c)
+	}
+	if c.Backend.Reuse != (BackendReuse{Idle: 2 * time.Second, MaxIdle: 4}) {
+		t.Errorf("backend.reuse defaults: %+v", c.Backend.Reuse)
+	}
+}
+
+// backend.reuse.idle of 0 turns reuse off; a negative idle and a max_idle below 1
+// fail the load.
+func TestBackendReuse(t *testing.T) {
+	with := func(keys string) (*Config, error) {
+		return Parse([]byte(strings.Replace(minimal, "routing:", "  reuse:\n"+keys+"routing:", 1)))
+	}
+	if c, err := with("    idle: 0s\n"); err != nil || c.Backend.Reuse.Idle != 0 || c.Backend.Reuse.MaxIdle != 4 {
+		t.Errorf("idle 0: %+v %v", c, err)
+	}
+	for keys, want := range map[string]string{"    idle: -1s\n": "backend.reuse.idle must not be negative", "    max_idle: 0\n": "backend.reuse.max_idle must be at least 1"} {
+		if _, err := with(keys); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v", keys, err)
+		}
 	}
 }
 

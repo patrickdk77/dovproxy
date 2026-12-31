@@ -64,6 +64,8 @@ type Deps struct {
 	InFlight *route.InFlight
 	// Cuts holds the backend connections, which outlive a reload's new Deps.
 	Cuts *Cuts
+	// Reuse keeps the backend sessions between transactions.
+	Reuse *Reuse
 }
 
 // ClientConn is one accepted client connection, after its PROXY header.

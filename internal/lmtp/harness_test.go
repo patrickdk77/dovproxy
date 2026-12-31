@@ -218,6 +218,14 @@ type fakeBackend struct {
 	stall   time.Duration
 	// partials are the bytes of each message that ended before its end of data.
 	partials []string
+	// xclientCaps replaces the fields of the XCLIENT capability, and dropAfterRSET
+	// closes the connection at the first command after an RSET. afterRSET is sent
+	// 300 ms after the reply to RSET, or closes the connection when it is "CLOSE".
+	// rsetDelay delays the reply to RSET.
+	xclientCaps   string
+	dropAfterRSET bool
+	afterRSET     string
+	rsetDelay     time.Duration
 }
 
 // newFakeBackend starts a backend. opts set fields that serve reads before any command,
@@ -313,6 +321,7 @@ func (b *fakeBackend) serve(c net.Conn, rec *fakeBackend, n int) {
 	var rcpts []string
 	var bdat strings.Builder
 	lhlos := 0
+	rset := false
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -323,7 +332,7 @@ func (b *fakeBackend) serve(c net.Conn, rec *fakeBackend, n int) {
 		rec.lines = append(rec.lines, line)
 		rec.conns[n] = append(rec.conns[n], line)
 		rec.mu.Unlock()
-		if b.dropAt != "" && strings.HasPrefix(line, b.dropAt) {
+		if b.dropAt != "" && strings.HasPrefix(line, b.dropAt) || b.dropAfterRSET && rset {
 			return
 		}
 		if b.resetAt != "" && strings.HasPrefix(line, b.resetAt) {
@@ -354,7 +363,11 @@ func (b *fakeBackend) serve(c net.Conn, rec *fakeBackend, n int) {
 				caps = strings.Replace(caps, "250-CHUNKING\r\n", "", 1)
 			}
 			if !b.noXclient {
-				caps += "250-XCLIENT ADDR PORT PROTO HELO LOGIN SESSION CLIENT-TRANSPORT TTL TIMEOUT DESTNAME DESTADDR DESTPORT\r\n"
+				fields := "ADDR PORT PROTO HELO LOGIN SESSION CLIENT-TRANSPORT TTL TIMEOUT DESTNAME DESTADDR DESTPORT"
+				if b.xclientCaps != "" {
+					fields = b.xclientCaps
+				}
+				caps += "250-XCLIENT " + fields + "\r\n"
 			}
 			w(caps + "250 XRCPTFORWARD\r\n")
 		case "XCLIENT":
@@ -429,6 +442,17 @@ func (b *fakeBackend) serve(c net.Conn, rec *fakeBackend, n int) {
 				continue
 			}
 			w(fmt.Sprintf("250 2.0.0 Added %d octets\r\n", size))
+		case "RSET":
+			rcpts, rset = nil, true
+			time.Sleep(b.rsetDelay)
+			w("250 2.0.0 OK\r\n")
+			if b.afterRSET != "" {
+				time.Sleep(300 * time.Millisecond)
+				if b.afterRSET == "CLOSE" {
+					return
+				}
+				w(b.afterRSET)
+			}
 		case "QUIT":
 			time.Sleep(b.quitDelay)
 			w("221 2.0.0 Bye\r\n")

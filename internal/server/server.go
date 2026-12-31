@@ -363,6 +363,9 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 		MaxIdle: cfg.Cache.Session.MaxIdle, CheckoutTimeout: cfg.Cache.Session.CheckoutTimeout,
 		ProbeInterval: cfg.Cache.Session.Probe.Interval, ProbeTimeout: cfg.Cache.Session.Probe.Timeout})
 	s.btls.Store(btls)
+	if old != nil && backendTLSChanged(old.Backend.TLS, cfg.Backend.TLS) {
+		s.dropIdle("")
+	}
 	s.deps.Store(&frontend.Deps{
 		Auth:        auth,
 		CurrentAuth: s.currentAuth,
@@ -658,6 +661,29 @@ func listenTargets(ln doveconf.Listener) ([]lnKey, error) {
 	return out, nil
 }
 
+// backendTLSChanged reports whether backend.tls differs between two loads: its
+// presence, its CA file or the certificates in it, or the backends in plaintext.
+func backendTLSChanged(a, b *config.BackendTLS) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	return a.CAFile != b.CAFile || !a.Roots.Equal(b.Roots) || !slices.Equal(slices.Sorted(slices.Values(a.Plaintext)), slices.Sorted(slices.Values(b.Plaintext)))
+}
+
+// dropIdle ends the LMTP sessions that backend.reuse keeps to backend id, or to every
+// backend for "".
+func (s *Server) dropIdle(id string) {
+	n := 0
+	if id == "" {
+		n = s.lmtp.reuse.DropAll()
+	} else {
+		n = s.lmtp.reuse.Drop(id)
+	}
+	if n > 0 {
+		s.Log.Debug("closed idle LMTP sessions", "backend", id, "count", n)
+	}
+}
+
 // backendTLS is cfg's backend.tls for the dials to the backends, nil without one.
 func backendTLS(cfg *config.Config) *backend.TLS {
 	t := cfg.Backend.TLS
@@ -820,8 +846,11 @@ func (s *Server) setReach(id string, ok bool) {
 	if !seen || prev.ok != ok {
 		s.Log.Info("backend reachability", "backend", id, "reachable", ok)
 	}
-	if !ok && s.pool != nil {
-		s.pool.FlushBackend(id, cache.KillBackend)
+	if !ok {
+		if s.pool != nil {
+			s.pool.FlushBackend(id, cache.KillBackend)
+		}
+		s.dropIdle(id)
 	}
 }
 
@@ -1520,6 +1549,7 @@ func (s *Server) drain() {
 	if s.pool != nil {
 		s.pool.Close()
 	}
+	s.lmtp.reuse.Close()
 	s.Log.Info("draining: readiness fails now", "delay", cfg.Drain.Delay.String(), "grace", cfg.Drain.Grace.String())
 	time.Sleep(cfg.Drain.Delay)
 	s.mu.Lock()
@@ -1581,6 +1611,7 @@ func (s *Server) Close() {
 	if s.pool != nil {
 		s.pool.Close()
 	}
+	s.lmtp.reuse.Close()
 	s.mu.Lock()
 	auth := s.auth
 	s.mu.Unlock()

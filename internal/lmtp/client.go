@@ -32,7 +32,7 @@ var (
 const maxReplySize = 4096
 
 // quitWriteTimeout bounds the write of QUIT, which Dovecot queues without blocking and
-// then closes the connection.
+// then closes the connection, and the RSET that ends a transaction on a kept session.
 const quitWriteTimeout = time.Second
 
 // Failure details of lmtp_proxy_handle_connection_error, by SMTP_CLIENT_COMMAND_ERROR_*.
@@ -113,6 +113,10 @@ type client struct {
 	// payload is a message or chunk the backend has started to read and not all of.
 	payload bool
 	caps    map[string][]string
+	// xclient are the XCLIENT commands the session got last, and xclientSet the
+	// fields of every XCLIENT it got.
+	xclient    []string
+	xclientSet map[string]bool
 	// release takes the connection out of Cuts once it closes.
 	release func()
 }
@@ -387,7 +391,12 @@ func (c *client) doHandshake(name string, xc xclientData) error {
 	if !ok {
 		return nil
 	}
-	cmds := xc.commands(args)
+	return c.sendXclient(name, xc.commands(args))
+}
+
+// sendXclient sends the XCLIENT commands, each answered with Dovecot's greeting, and
+// LHLO after them, as smtp_client_connection_send_xclient does.
+func (c *client) sendXclient(name string, cmds []string) error {
 	if len(cmds) == 0 {
 		return nil
 	}
@@ -400,7 +409,77 @@ func (c *client) doHandshake(name string, xc xclientData) error {
 			return dovproxyError(failConnect, "backend refused XCLIENT: "+strings.TrimSpace(r.String()))
 		}
 	}
+	c.xclient = cmds
+	if c.xclientSet == nil {
+		c.xclientSet = map[string]bool{}
+	}
+	for f := range xclientFieldNames(cmds) {
+		c.xclientSet[f] = true
+	}
 	return c.lhlo(name)
+}
+
+// xclientFieldNames are the fields that XCLIENT commands set.
+func xclientFieldNames(cmds []string) map[string]bool {
+	out := map[string]bool{}
+	for _, line := range cmds {
+		for _, f := range strings.Fields(line)[1:] {
+			name, _, _ := strings.Cut(f, "=")
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// fits reports whether XCLIENT can give a session that ended a transaction the values
+// xc has. Dovecot keeps a field that a later XCLIENT leaves out, and [UNAVAILABLE]
+// keeps it too, so a session can't take a transaction that has no value for a field
+// an earlier XCLIENT set, such as DESTNAME after a client without a TLS server name.
+func (c *client) fits(xc xclientData) bool {
+	args, ok := c.caps["XCLIENT"]
+	if !ok {
+		return true
+	}
+	now := xclientFieldNames(xc.commands(args))
+	for f := range c.xclientSet {
+		if !now[f] {
+			return false
+		}
+	}
+	return true
+}
+
+// again readies a session that ended a transaction for the next one: XCLIENT and LHLO
+// when its XCLIENT values differ from the ones the session got last. Dovecot takes
+// XCLIENT once a transaction has ended, with or without RSET, and answers it with its
+// greeting. The steps run under the handshake's timeout, as on a new session.
+func (c *client) again(name string, xc xclientData) error {
+	c.timeout = connectTimeout
+	defer func() { c.timeout = commandTimeout }()
+	args, ok := c.caps["XCLIENT"]
+	if !ok {
+		return nil
+	}
+	cmds := xc.commands(args)
+	if slices.Equal(cmds, c.xclient) {
+		return nil
+	}
+	return c.sendXclient(name, cmds)
+}
+
+// rset ends a transaction whose replies were all read with RSET, and wants its 250
+// within quitWriteTimeout.
+func (c *client) rset() error {
+	c.inData, c.until = false, time.Now().Add(quitWriteTimeout)
+	defer func() { c.until, c.timeout = time.Time{}, commandTimeout }()
+	r, err := c.cmd("RSET")
+	if err != nil {
+		return err
+	}
+	if r.code != 250 {
+		return &replyError{r}
+	}
+	return nil
 }
 
 // xclientData are the proxy data lmtp_proxy_init gives the smtp client.

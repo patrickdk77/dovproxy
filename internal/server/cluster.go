@@ -166,6 +166,7 @@ func (s *Server) onFlush(backend, reason string) {
 	if n := s.pool.FlushBackend(backend, r); n > 0 {
 		s.Log.Info("closed the parked connections of a backend", "backend", backend, "reason", r, "count", n)
 	}
+	s.dropIdle(backend)
 	if reason == "address" {
 		s.enforceRoutes()
 	}

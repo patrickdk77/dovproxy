@@ -45,6 +45,7 @@ type recipient struct {
 type backendSession struct {
 	id      string
 	addr    string
+	gen     uint64
 	xc      xclientData
 	c       *client
 	rcpts   []*recipient
@@ -372,20 +373,38 @@ func (s *session) backendSession(t *transaction, b route.Backend) (bs *backendSe
 		return cur, false
 	}
 	t.proxySeq++
-	bs = &backendSession{id: b.ID, xc: s.xclientData(t)}
+	bs = &backendSession{id: b.ID, gen: s.d.Reuse.generation(), xc: s.xclientData(t)}
 	if port := s.c.BackendPort(); port != 0 {
 		bs.addr = net.JoinHostPort(b.Address, strconv.Itoa(port))
 	}
 	t.backends[b.ID] = bs
 	t.order = append(t.order, bs)
-	c, err := s.connect(bs)
-	if err != nil {
-		bs.err = err
-		s.backendDone(bs, err)
-		return bs, true
+	var r reply
+	var err error
+	if c := s.d.Reuse.take(bs.id, bs.addr, func(c *client) bool { return c.fits(bs.xc) }); c != nil {
+		if err = c.again(s.myDomain, bs.xc); err == nil {
+			r, err = c.cmd(t.mailLine)
+		}
+		if err == nil {
+			bs.c = c
+		} else {
+			// The first command shows whether a kept session still works. No recipient
+			// has gone to it yet, so a new one takes its place.
+			s.log.Info("idle backend session failed; connecting again", "backend", bs.id, "err", err)
+			c.end()
+		}
 	}
-	bs.c, bs.ready = c, true
-	r, err := bs.c.cmd(t.mailLine)
+	if bs.c == nil {
+		c, cerr := s.connect(bs)
+		if cerr != nil {
+			bs.err = cerr
+			s.backendDone(bs, cerr)
+			return bs, true
+		}
+		bs.c = c
+		r, err = bs.c.cmd(t.mailLine)
+	}
+	bs.ready = true
 	if err == nil && !r.success() {
 		err = &replyError{r}
 	}
@@ -491,7 +510,9 @@ func (s *session) backendDone(bs *backendSession, err error) {
 	s.d.Metrics.LMTPBackendSession(bs.id, result)
 }
 
-// finish ends every backend session of the transaction and counts it.
+// finish ends the transaction, counts it and ends its hold on its users. A backend
+// session with every reply read is kept for the next transaction with backend.reuse;
+// every other one ends.
 func (t *transaction) finish(s *session, result string) {
 	if result == "aborted" {
 		for range t.rcpts {
@@ -509,7 +530,6 @@ func (t *transaction) finish(s *session, result string) {
 			open = append(open, &backendSession{c: bs.again})
 		}
 	}
-	parallel(open, func(bs *backendSession) { bs.c.quit() })
 	for _, bs := range t.order {
 		s.backendDone(bs, bs.err)
 	}
@@ -517,6 +537,18 @@ func (t *transaction) finish(s *session, result string) {
 	for _, done := range t.holds {
 		done()
 	}
+	parallel(open, func(bs *backendSession) {
+		if bs.id == "" || bs.c.payload || !s.d.Reuse.On() {
+			bs.c.quit()
+			return
+		}
+		if err := bs.c.rset(); err != nil {
+			s.log.Debug("backend session not kept: RSET failed", "backend", bs.id, "err", err)
+			bs.c.end()
+			return
+		}
+		s.d.Reuse.put(bs.id, bs.addr, bs.c, bs.gen)
+	})
 }
 
 // dataCheck follows smtp_server_connection_data_check_state as it runs when the command

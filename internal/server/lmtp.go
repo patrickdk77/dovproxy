@@ -21,6 +21,7 @@ type lmtpState struct {
 	host     string
 	inFlight route.InFlight
 	cuts     lmtp.Cuts
+	reuse    lmtp.Reuse
 }
 
 var hostDomain = lmtp.HostDomain
@@ -43,6 +44,7 @@ func (s *Server) applyLMTP(cfg *config.Config, on bool) {
 		Idle: cfg.Backend.Keepalive.Idle, Interval: cfg.Backend.Keepalive.Interval,
 		Count: cfg.Backend.Keepalive.Count, UserTimeout: cfg.Backend.Keepalive.UserTimeout,
 	}, TLS: &s.btls}
+	s.lmtp.reuse.SetConfig(lmtp.ReuseConfig{Idle: cfg.Backend.Reuse.Idle, MaxIdle: cfg.Backend.Reuse.MaxIdle})
 	s.lmtp.deps.Store(&lmtp.Deps{
 		Userdb:    &userdb.Client{Path: cfg.Dovecot.Auth.UserdbSocket, Timeout: cfg.Dovecot.Auth.Timeout},
 		Router:    doveadmRouter{s},
@@ -53,6 +55,7 @@ func (s *Server) applyLMTP(cfg *config.Config, on bool) {
 		Hostname:  s.lmtp.host,
 		InFlight:  &s.lmtp.inFlight,
 		Cuts:      &s.lmtp.cuts,
+		Reuse:     &s.lmtp.reuse,
 	})
 }
 

@@ -158,6 +158,21 @@ Keep the line out of the top level, where it would also limit the TLS connection
 
 A move between pools runs dsync from the old backend to the new one's ssl doveadm listener. So in a fleet with any TLS backend, every backend, TLS or plaintext, also gets the same line inside `protocol doveadm { }`. That covers the doveadm listeners and the syncs the doveadm server runs. Since a TLS backend's certificate sits at every `ssl_server_cert_file` path, an ssl doveadm listener named in `fence.doveadm.listener` serves it too. So the certificate also needs the listener's host as a DNS SAN, and the other backends' `ssl_client_ca_file` must hold the backend CA. That CA is then the private CA that `deploy/fence/README.md` says signs the backends' doveadm certificates.
 
+Keep `restart_request_count = 1` and `client_limit = 1` in every backend's `service doveadm`, as Dovecot's defaults have them. In Dovecot 2.4.5 a doveadm process that serves a second connection sends that reply's rows after its status line. dovproxy stops reading at the status line, so it loses those rows, and a `who` comes back empty. LMTP has no such problem.
+
+An LMTP session to a backend stays open after a transaction whose replies dovproxy has all read, so the next transaction to that backend skips the connect, the TLS handshake and the start of a new lmtp process on the backend. dovproxy ends the transaction with RSET instead of QUIT and keeps the session if the 250 comes within a second.
+
+```yaml
+backend:
+  reuse:
+    idle: 2s
+    max_idle: 4
+```
+
+A kept session waits `idle` for the next transaction, and each proxy keeps at most `max_idle` of them for each backend. `idle: 0` turns reuse off. The next transaction to the backend takes the newest kept session. When its XCLIENT values differ from the session's, it sends XCLIENT and LHLO again. They always differ on a backend that lists `SESSION` in XCLIENT, since each transaction has its own session ID. Dovecot keeps a field that a later XCLIENT leaves out, so a transaction with no value for a field that a session got earlier, such as `DESTNAME` from a client without a TLS server name, leaves that session alone and connects anew. If the kept session fails at that first command, dovproxy connects again and retries once. A kept session ends when the backend sends anything or closes it, when the backend leaves `up`, when its fence agent reports the storage check stalled, on `dovproxyctl backend flush-cache`, and when a reload changes `backend.tls`. A session that is in a transaction at that moment ends with the transaction. A reload that changes `idle` ends the kept sessions, and so do drain and shutdown, after which the proxy keeps none. Each kept session holds one lmtp process on the backend, since lmtp runs with `client_limit = 1`. A move doesn't wait for kept sessions, only for open transactions.
+
+doveadm commands keep one connection each. Dovecot 2.4.5's doveadm server can send a command's rows after its status line once its process has served a command before, so on a kept connection the proxy couldn't tell where a reply ends.
+
 On SIGTERM a proxy that leads the cluster first hands the Raft leadership to another proxy, for up to 5 seconds. Then dovproxy fails readiness and waits `drain.delay`. Then it stops accepting, gives the open sessions `drain.grace` to finish, and ends the rest the way Dovecot does at shutdown. It waits up to 5 seconds for them to close. An LMTP session that has the whole message and is still waiting for the backends' replies gets longer. A backend may have saved the message already, and Postfix would deliver it again if dovproxy cut the session. So dovproxy waits for those replies and sends its 421 after them, for up to 125 seconds after the end of the message, the reply timeout of Dovecot's LMTP proxy. The pod's `terminationGracePeriodSeconds` has to cover the 5-second hand-off, `drain.delay`, `drain.grace` and those 125 seconds, 170 seconds with the defaults.
 
 ## The Raft store
