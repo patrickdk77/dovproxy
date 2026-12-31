@@ -254,9 +254,13 @@ func TestBuildAndVerifyClient(t *testing.T) {
 	suites := base
 	suites.RequestClientCert = "no"
 	suites.CipherSuites = "TLS_AES_128_GCM_SHA256"
+	if b4, err := c.Build(&suites); err != nil || b4.Err != nil {
+		t.Errorf("ssl_cipher_suites with one Go suite: %v %v", b4, err)
+	}
+	suites.CipherSuites = "TLS_AES_128_CCM_SHA256"
 	var u *Unsupported
 	if _, err := c.Build(&suites); !errors.As(err, &u) || !strings.Contains(err.Error(), "ssl_cipher_suites") {
-		t.Errorf("ssl_cipher_suites without every Go suite: %v", err)
+		t.Errorf("ssl_cipher_suites without a Go suite: %v", err)
 	}
 	suites.CipherSuites = " TLS_CHACHA20_POLY1305_SHA256 :BOGUS:TLS_AES_128_CCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
 	if b4, err := c.Build(&suites); err != nil || b4.Err != nil {

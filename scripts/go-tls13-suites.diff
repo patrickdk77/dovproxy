@@ -1,0 +1,54 @@
+This patch lets a program choose its TLS 1.3 suites in src/crypto/tls. When
+Config.CipherSuites lists TLS 1.3 suites, a TLS 1.3 client offers only those, in that
+order, and a server picks the first of them that the client offers. A list with no
+TLS 1.3 suite leaves crypto/tls as it is, and so does FIPS 140 mode.
+scripts/go-patch.sh applies it on every Go version. The handshake_server_tls13.go hunk
+has one line of context, since the FIPS check right after it differs between Go 1.27
+and 1.28. The context lines come from the Go project and are under the Go BSD license.
+
+--- a/src/crypto/tls/cipher_suites.go
++++ b/src/crypto/tls/cipher_suites.go
+@@ -671,6 +671,21 @@
+ 	return nil
+ }
+ 
++// tls13CipherSuites is the TLS 1.3 suites in c.CipherSuites, in that order, or stock
++// when it lists none.
++func (c *Config) tls13CipherSuites(stock []uint16) []uint16 {
++	var list []uint16
++	for _, id := range c.CipherSuites {
++		if cipherSuiteTLS13ByID(id) != nil {
++			list = append(list, id)
++		}
++	}
++	if list == nil {
++		return stock
++	}
++	return list
++}
++
+ // A list of cipher suite IDs that are, or have been, implemented by this
+ // package.
+ //
+--- a/src/crypto/tls/handshake_client.go
++++ b/src/crypto/tls/handshake_client.go
+@@ -142,7 +142,7 @@
+ 			hello.cipherSuites = append(hello.cipherSuites, allowedCipherSuitesTLS13FIPS...)
+ 		} else if hasAESGCMHardwareSupport {
+-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13...)
++			hello.cipherSuites = append(hello.cipherSuites, config.tls13CipherSuites(defaultCipherSuitesTLS13)...)
+ 		} else {
+-			hello.cipherSuites = append(hello.cipherSuites, defaultCipherSuitesTLS13NoAES...)
++			hello.cipherSuites = append(hello.cipherSuites, config.tls13CipherSuites(defaultCipherSuitesTLS13NoAES)...)
+ 		}
+ 
+--- a/src/crypto/tls/handshake_server_tls13.go
++++ b/src/crypto/tls/handshake_server_tls13.go
+@@ -178,5 +178,5 @@
+ 
+-	preferenceList := defaultCipherSuitesTLS13
++	preferenceList := c.config.tls13CipherSuites(defaultCipherSuitesTLS13)
+ 	if !hasAESGCMHardwareSupport || !isAESGCMPreferred(hs.clientHello.cipherSuites) {
+-		preferenceList = defaultCipherSuitesTLS13NoAES
++		preferenceList = c.config.tls13CipherSuites(defaultCipherSuitesTLS13NoAES)
+ 	}

@@ -25,6 +25,10 @@ dovproxy links OpenSSL 3.5 and zlib through cgo. `make build` builds `bin/dovpro
 
 The build patches crypto/tls in Go 1.27 to list ML-DSA in signature_algorithms_cert again, which Go 1.27.4 dropped for https://go.dev/issue/82536. Backends with ML-DSA certificates refuse a client without it, so a dovproxy built with stock Go 1.27.4 and later 1.27 releases can't reach them.
 
+On every Go version the build also patches crypto/tls with `scripts/go-tls13-suites.diff`, so a program can choose its TLS 1.3 suites. Stock Go ignores TLS 1.3 suites in `Config.CipherSuites`. With the patch, when the list holds any, a TLS 1.3 client offers only those, in that order, and a TLS 1.3 server picks the first of them that the client offers. A list without one works as in stock Go. `scripts/go-patch.sh` applies the patch, prints one line when the toolchain has it already, and fails the build when it fits in neither direction.
+
+dovproxy uses the patch on the side that faces mail clients, so a TLS 1.3 handshake gets the suite Dovecot would pick. OpenSSL already runs on every ClientHello, as Dovecot's login process would, and the suite it picks there is the only TLS 1.3 suite the handshake may use. That suite follows `ssl_cipher_suites`, `ssl_server_prefer_ciphers` and an SNI switch the way Dovecot's does. When OpenSSL picks one Go doesn't have, such as TLS_AES_128_CCM_SHA256, dovproxy fails the handshake where Dovecot would complete it. An `ssl_cipher_suites` with none of TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256 fails the load. At its first TLS context dovproxy checks that its own crypto/tls has the patch. In a binary built without it, a list that leaves out any of the three fails the load, as it did before the patch.
+
 The Dockerfile builds an image that holds only the binary. It runs inside the Dovecot image, which has doveconf and the libraries it links. `make image` builds it from git tag `v<version>` with `git archive`, so uncommitted changes never get in, and labels it with the version and the tag's commit. `make push` builds it and pushes it:
 
 ```

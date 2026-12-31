@@ -79,7 +79,7 @@ func namedPair(t *testing.T, snap *doveconf.Snapshot) (st, base *doveconf.Settin
 // ssl = no, so a setting Go's handshake cannot honor there fails the load. Settings with
 // ssl = no that no handshake reaches still load.
 func TestNamedSSLNoUnsupportedFailsLoad(t *testing.T) {
-	const suite = "TLS_AES_256_GCM_SHA384"
+	const suite = "TLS_AES_128_CCM_SHA256"
 	for _, c := range []struct {
 		what string
 		set  func(snap *doveconf.Snapshot)

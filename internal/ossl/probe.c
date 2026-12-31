@@ -544,6 +544,20 @@ unsigned int dp_probe_group(struct dp_probe *p)
 	return p->group;
 }
 
+/* The TLS 1.3 suite OpenSSL chose, 0 when it chose TLS 1.3 and no suite, -1 when it
+   chose an older version or none yet. */
+int dp_probe_suite13(struct dp_probe *p)
+{
+	const SSL_CIPHER *c;
+
+	if (SSL_version(p->ssl) != TLS1_3_VERSION)
+		return -1;
+	c = SSL_get_pending_cipher(p->ssl);
+	if (c == NULL)
+		c = SSL_get_current_cipher(p->ssl);
+	return c != NULL ? SSL_CIPHER_get_protocol_id(c) : 0;
+}
+
 const char *dp_probe_reason(struct dp_probe *p)
 {
 	return p->reason != NULL ? p->reason : "";

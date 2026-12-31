@@ -6,7 +6,7 @@
 
 FROM golang:1.27-alpine3.25 AS source
 RUN apk --no-cache add gcc musl-dev openssl-dev zlib-dev patch
-COPY scripts/go-82536.diff scripts/go-patch.sh /go-patch/
+COPY scripts/go-82536.diff scripts/go-tls13-suites.diff scripts/go-patch.sh /go-patch/
 RUN sh /go-patch/go-patch.sh
 WORKDIR /src
 COPY go.mod go.sum ./

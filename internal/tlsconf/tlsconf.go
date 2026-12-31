@@ -286,13 +286,20 @@ func unsupported(p ossl.Params, set ossl.Settings) error {
 	case p.CompressionUsable:
 		return &Unsupported{"ssl_options = compression: TLS compression, which Go does not have"}
 	}
-	if p.MaxVersion == tls.VersionTLS13 {
+	if p.MaxVersion != tls.VersionTLS13 {
+		return nil
+	}
+	if !tls13Suites() {
 		for _, id := range goTLS13Suites {
 			if !slices.Contains(p.Suites, id) {
 				return &Unsupported{fmt.Sprintf("ssl_cipher_suites '%s' with %s leaves out %s, which Go always offers and cannot drop",
 					set.CipherSuites, strings.TrimPrefix(level, "the "), tls.CipherSuiteName(id))}
 			}
 		}
+	}
+	if !slices.ContainsFunc(p.Suites, func(id uint16) bool { return slices.Contains(goTLS13Suites, id) }) {
+		return &Unsupported{fmt.Sprintf("ssl_cipher_suites '%s' with %s holds no TLS 1.3 suite Go has",
+			set.CipherSuites, strings.TrimPrefix(level, "the "))}
 	}
 	return nil
 }
@@ -343,7 +350,7 @@ func (pre *Built) handshakeConfig(b *Built) (*tls.Config, error) {
 	}
 	cfg := &tls.Config{MinVersion: p.MinVersion, MaxVersion: p.MaxVersion, CipherSuites: []uint16{}}
 	for _, id := range p.Suites {
-		if goTLS12Suites[id] {
+		if goTLS12Suites[id] || slices.Contains(goTLS13Suites, id) {
 			cfg.CipherSuites = append(cfg.CipherSuites, id)
 		}
 	}
@@ -399,6 +406,19 @@ func (b *Built) chain(i int) (*tls.Certificate, error) {
 		return nil, errors.New("ca key too small")
 	}
 	return &tls.Certificate{Certificate: certs, PrivateKey: b.certs[i].PrivateKey, Leaf: b.certs[i].Leaf}, nil
+}
+
+// TLS13Suite keeps suite, the TLS 1.3 suite OpenSSL chose for the handshake, as the
+// only TLS 1.3 suite of cfg, a clone of a config HandshakeConfig made. A suite that
+// cfg does not list, one Go lacks, fails the handshake where Go would pick another.
+func TLS13Suite(cfg *tls.Config, suite uint16) error {
+	if !slices.Contains(cfg.CipherSuites, suite) {
+		return fmt.Errorf("OpenSSL chose the TLS 1.3 suite %s, which Go's handshake cannot serve", tls.CipherSuiteName(suite))
+	}
+	cfg.CipherSuites = slices.DeleteFunc(slices.Clone(cfg.CipherSuites), func(id uint16) bool {
+		return id != suite && slices.Contains(goTLS13Suites, id)
+	})
+	return nil
 }
 
 // Resumption sets up tickets for one handshake on cfg, which HandshakeConfig made, for

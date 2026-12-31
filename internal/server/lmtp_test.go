@@ -62,7 +62,7 @@ func TestLMTPNetworkGroupNotBuilt(t *testing.T) {
 // lmtp session takes that context, and loads in the context of a network group. The
 // fixture's remote 198.51.100.10 block sets ssl = no.
 func TestLMTPSSLNoUnsupportedFailsLoad(t *testing.T) {
-	const suite = "TLS_AES_256_GCM_SHA384"
+	const suite = "TLS_AES_128_CCM_SHA256"
 	for _, c := range []struct {
 		what   string
 		remote string

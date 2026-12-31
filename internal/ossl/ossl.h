@@ -123,6 +123,7 @@ const char *dp_probe_ja3(struct dp_probe *p);
 void dp_probe_answer(struct dp_probe *p, struct dp_ctx *sni, int alert);
 long dp_probe_output(struct dp_probe *p, char **out);
 unsigned int dp_probe_group(struct dp_probe *p);
+int dp_probe_suite13(struct dp_probe *p);
 const char *dp_probe_reason(struct dp_probe *p);
 int dp_probe_leaf(struct dp_probe *p, unsigned char **der);
 

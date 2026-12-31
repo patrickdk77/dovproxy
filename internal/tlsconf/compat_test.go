@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -135,7 +136,7 @@ func Ciphers(list string) ([]uint16, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	return c.CipherSuites, b.Level(), nil
+	return slices.DeleteFunc(slices.Clone(c.CipherSuites), func(id uint16) bool { return !goTLS12Suites[id] }), b.Level(), nil
 }
 
 // Curves are the groups Go gets for ssl_curve_list.

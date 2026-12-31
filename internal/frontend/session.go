@@ -1047,8 +1047,11 @@ type alertConn struct {
 	left    int
 	hs      bool
 	hello   []byte
-	// group is the key_share group OpenSSL chose, 0 when it chose none.
-	group uint16
+	// group is the key_share group OpenSSL chose, 0 when it chose none, and suite13
+	// the TLS 1.3 suite, when tls13 says it chose TLS 1.3.
+	group   uint16
+	suite13 uint16
+	tls13   bool
 	// leaf is the certificate OpenSSL chose for the ClientHello it accepted.
 	leaf []byte
 	// second, after OpenSSL's HelloRetryRequest, runs OpenSSL's check of the second
@@ -1196,6 +1199,7 @@ func (s *Session) checkHello(pre *tlsconf.Built, c *alertConn) (*tlsconf.Built, 
 		return nil, nil, nil, errors.New("OpenSSL accepted a ClientHello without the client hello callback")
 	}
 	c.group = p.Group()
+	c.suite13, c.tls13 = p.Suite13()
 	if r == ossl.ProbeRetry {
 		c.second = func() error {
 			_, err := s.decide(pre, p, c, hc)
@@ -1300,6 +1304,11 @@ func (s *Session) startTLS(ctx context.Context, pre *tlsconf.Built) (err error) 
 				versions = slices.DeleteFunc(slices.Clone(versions), func(v uint16) bool { return v > tls.VersionTLS12 })
 			}
 			pre.Resumption(cfg, versions)
+			if base.tls13 {
+				if err := tlsconf.TLS13Suite(cfg, base.suite13); err != nil {
+					return nil, err
+				}
+			}
 			// crypto/tls sends a HelloRetryRequest exactly when OpenSSL did, for the
 			// same group.
 			if base.group != 0 {

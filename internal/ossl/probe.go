@@ -109,6 +109,20 @@ func (p *Probe) Group() uint16 {
 	return uint16(g)
 }
 
+// Suite13 is the TLS 1.3 suite OpenSSL chose for the ClientHello, with tls13 false when
+// it chose an older version. tls13 with a suite of 0 is a TLS 1.3 choice with no suite.
+func (p *Probe) Suite13() (suite uint16, tls13 bool) {
+	s := C.dp_probe_suite13(p.p)
+	runtime.KeepAlive(p)
+	if s < 0 {
+		return 0, false
+	}
+	if s > math.MaxUint16 {
+		return 0, true
+	}
+	return uint16(s), true
+}
+
 // Reason is the error Dovecot logs for the failed SSL_accept: "SSL_accept() failed: "
 // and OpenSSL's error queue.
 func (p *Probe) Reason() string { return C.GoString(C.dp_probe_reason(p.p)) }

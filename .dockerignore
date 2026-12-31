@@ -4,4 +4,5 @@
 !*.go
 !internal
 !scripts/go-82536.diff
+!scripts/go-tls13-suites.diff
 !scripts/go-patch.sh
