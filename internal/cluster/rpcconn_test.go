@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -132,7 +133,17 @@ func keyUpdateRPC(t *testing.T, n *Node, f pemFiles) (*net.TCPConn, *ossl.Client
 		t.Fatal(err)
 	}
 	t.Cleanup(oc.Free)
-	c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(t.Context(), "tcp", n.cfg.Load().RPC.Listen)
+	d := net.Dialer{Timeout: 5 * time.Second, Control: func(_, _ string, rc syscall.RawConn) error {
+		var serr error
+		cerr := rc.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+			if serr == nil {
+				serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096)
+			}
+		})
+		return errors.Join(cerr, serr)
+	}}
+	c, err := d.DialContext(t.Context(), "tcp", n.cfg.Load().RPC.Listen)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,13 +153,7 @@ func keyUpdateRPC(t *testing.T, n *Node, f pemFiles) (*net.TCPConn, *ossl.Client
 			t.Errorf("closing the client's connection: %v", cerr)
 		}
 	})
-	err = raw.SetReadBuffer(4096)
-	if err == nil {
-		err = raw.SetWriteBuffer(4096)
-	}
-	if err == nil {
-		err = raw.SetDeadline(time.Now().Add(5 * time.Second))
-	}
+	err = raw.SetDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, 16<<10)
 	for err == nil {
 		var done bool
