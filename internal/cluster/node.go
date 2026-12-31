@@ -220,7 +220,7 @@ func New(o Options) (*Node, error) {
 			}
 		}
 		d := &net.Dialer{Timeout: 5 * time.Second}
-		n.client = &http.Client{Transport: &http.Transport{
+		n.client = &http.Client{Transport: newSwapTransport(&http.Transport{
 			TLSClientConfig: n.tls.client(),
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				return d.DialContext(ctx, network, n.addr(addr))
@@ -228,7 +228,7 @@ func New(o Options) (*Node, error) {
 			TLSHandshakeTimeout: 5 * time.Second,
 			MaxIdleConnsPerHost: 4,
 			IdleConnTimeout:     rpcClientIdle(cl.Lease.TTL),
-		}}
+		})}
 		n.rpcSrv = &http.Server{Handler: n.readDeadline(n.rpcAuth(n.rpcHandler())), ReadHeaderTimeout: 5 * time.Second,
 			WriteTimeout: rpcServerIdle(cl.Lease.TTL), IdleTimeout: rpcServerIdle(cl.Lease.TTL),
 			ErrorLog: slog.NewLogLogger(n.log.Handler(), slog.LevelDebug)}
@@ -327,7 +327,8 @@ func (n *Node) SetBackends(list []config.StaticBackend) {
 // Reload applies a reloaded cluster block, backend list and TLS material. Settings that
 // need a restart keep their running values, and so does the peer list when the change
 // between DNS and a list, or a proxy that runs without TLS, needs a restart to reach
-// the new peers. A leader reconciles membership at once.
+// the new peers. A leader reconciles membership at once. New TLS material moves the
+// RPC client to a new transport, so every later RPC presents the new certificate.
 func (n *Node) Reload(cl config.Cluster, st Settings, t *TLS) {
 	backends := st.Backends
 	old := n.cfg.Load()
@@ -338,8 +339,8 @@ func (n *Node) Reload(cl config.Cluster, st Settings, t *TLS) {
 	cl.Raft.DNS, cl.RPC.Listen = old.Raft.DNS, old.RPC.Listen
 	n.cfg.Store(&cl)
 	n.set.Store(settingsOf(backends, st.DNS, st.Probe, st.Moves, st.Failover))
-	if n.tls != nil && t != nil {
-		n.tls.cur.Store(t)
+	if n.tls != nil && t != nil && !n.tls.cur.Swap(t).Same(t) {
+		n.client.Transport.(*swapTransport).swap()
 	}
 	select {
 	case n.kick <- struct{}{}:

@@ -47,7 +47,7 @@ func NewAgentClient(cl config.Cluster, t *TLS, r Resolver, log *slog.Logger) *Ag
 	st := &tlsState{}
 	st.cur.Store(t)
 	c := &AgentClient{cfg: cl, resolver: r, log: log, tls: st, peers: 1}
-	c.http = &http.Client{Transport: &http.Transport{
+	c.http = &http.Client{Transport: newSwapTransport(&http.Transport{
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			limit := connectMax
 			if d, ok := ctx.Value(connectLimit{}).(time.Duration); ok && d < limit {
@@ -59,14 +59,14 @@ func NewAgentClient(cl config.Cluster, t *TLS, r Resolver, log *slog.Logger) *Ag
 		},
 		MaxIdleConnsPerHost: 2,
 		IdleConnTimeout:     rpcClientIdle(cl.Lease.TTL),
-	}}
+	})}
 	return c
 }
 
-// SetTLS swaps in reloaded TLS material for the connections made from now on.
+// SetTLS swaps in reloaded TLS material for the requests made from now on.
 func (c *AgentClient) SetTLS(t *TLS) {
 	c.tls.cur.Store(t)
-	c.http.CloseIdleConnections()
+	c.http.Transport.(*swapTransport).swap()
 }
 
 // rpcAddrs lists every peer's RPC address: the host of its Raft address with the port

@@ -10,12 +10,15 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -138,6 +141,84 @@ func TestReloadSwapsTheTLSMaterial(t *testing.T) {
 	}
 	if err := raftDial(t.Context(), n.raftLn.Addr().String(), tlsStateOf(t, other).client()); err != nil {
 		t.Fatalf("the Raft port with the reloaded CA's certificate: %v", err)
+	}
+}
+
+// A proxy reloads to a certificate from a new CA while one RPC is in flight and starts
+// another during it. Once the peer drops the old CA, the next RPC still passes: the
+// connection of the RPC in flight closes instead of carrying it with the old certificate.
+func TestReloadedCertificateReachesTheNextRPC(t *testing.T) {
+	c := newTestCluster(t, 1)
+	cl := c.clusterConfig(0, c.peerList(1), 1)
+	n := c.start(0, cl, nil)
+	c.waitLeases(0)
+	old := n.tls.cur.Load()
+	renewed := tlsStateOf(t, newCA(t, c.dir, "renewed")).cur.Load()
+	checkReloadInFlight(t, n.client, old, renewed.pool, func() {
+		n.Reload(cl, Settings{Backends: testBackends}, &TLS{pool: old.pool, cert: renewed.cert})
+	})
+}
+
+// The same holds for a fence agent's SetTLS.
+func TestAgentSetTLSReachesTheNextRPC(t *testing.T) {
+	dir := t.TempDir()
+	old := tlsStateOf(t, newCA(t, dir, "old")).cur.Load()
+	renewed := tlsStateOf(t, newCA(t, dir, "renewed")).cur.Load()
+	a := NewAgentClient(config.Cluster{}, old, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	checkReloadInFlight(t, a.http, old, renewed.pool, func() { a.SetTLS(&TLS{pool: old.pool, cert: renewed.cert}) })
+}
+
+// checkReloadInFlight runs a peer with old's certificate that checks each request's
+// client certificate against old's pool and renewed. It sends one RPC through client
+// that waits in the peer while reload runs, and one more before it ends. Both replies
+// have no body, so net/http hands their connections back before the RPC returns. Then
+// the peer drops old's pool, and the next RPC must pass.
+func checkReloadInFlight(t *testing.T, client *http.Client, old *TLS, renewed *x509.CertPool, reload func()) {
+	t.Helper()
+	var dropped atomic.Bool
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if verifyChain(r.TLS.PeerCertificates, renewed) != nil && (dropped.Load() || verifyChain(r.TLS.PeerCertificates, old.pool) != nil) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/slow" {
+			close(started)
+			<-release
+		}
+	})}
+	srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{old.cert}, ClientAuth: tls.RequireAnyClientCert}
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	t.Cleanup(func() { _ = srv.Close() })
+	rpc := func(path string) error {
+		res, err := httpGet(t.Context(), client, "https://"+ln.Addr().String()+path)
+		if err != nil {
+			return err
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			return errors.New(res.Status)
+		}
+		return nil
+	}
+	slow := make(chan error, 1)
+	go func() { slow <- rpc("/slow") }()
+	<-started
+	reload()
+	if err := rpc("/"); err != nil {
+		t.Fatalf("the RPC during the reload: %v", err)
+	}
+	close(release)
+	if err := <-slow; err != nil {
+		t.Fatalf("the RPC in flight at the reload: %v", err)
+	}
+	dropped.Store(true)
+	if err := rpc("/"); err != nil {
+		t.Fatalf("the RPC after the peer dropped the old CA: %v", err)
 	}
 }
 

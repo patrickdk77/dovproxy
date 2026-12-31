@@ -615,7 +615,7 @@ func TestRPCClientsDropIdleConnectionsBeforeTheServer(t *testing.T) {
 		cl := c.clusterConfig(0, c.peerList(1), 1)
 		cl.Lease.TTL = tc.ttl
 		n := c.start(0, cl, nil)
-		srv, peer := n.rpcSrv.IdleTimeout, n.client.Transport.(*http.Transport).IdleConnTimeout
+		srv, peer := n.rpcSrv.IdleTimeout, n.client.Transport.(*swapTransport).cur.Load().IdleConnTimeout
 		if srv != tc.server || peer != tc.peer {
 			t.Errorf("with a TTL of %s the server keeps idle connections %s and the peer client %s, want %s and %s", tc.ttl, srv, peer, tc.server, tc.peer)
 		}
@@ -634,7 +634,7 @@ func TestRPCClientsDropIdleConnectionsBeforeTheServer(t *testing.T) {
 			acl := cl
 			acl.Lease.TTL = ac.ttl
 			a := NewAgentClient(acl, c.opts[0].TLS, nil, c.opts[0].Log)
-			idle := a.http.Transport.(*http.Transport).IdleConnTimeout
+			idle := a.http.Transport.(*swapTransport).cur.Load().IdleConnTimeout
 			a.Close()
 			if idle != ac.idle {
 				t.Errorf("an agent client with a TTL of %s keeps idle connections %s, want %s", ac.ttl, idle, ac.idle)

@@ -3,6 +3,7 @@ package cluster
 import (
 	"math"
 	"net/http"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,6 +19,28 @@ func rpcServerIdle(ttl time.Duration) time.Duration {
 }
 
 func rpcClientIdle(ttl time.Duration) time.Duration { return 2 * min(ttl, 15*time.Second) }
+
+// swapTransport is an RPC client's transport. swap puts a clone in place and closes
+// the old one's idle connections. The old one gets no new request, so its closeIdle
+// stays set, and a connection in flight at the swap closes when it comes back instead
+// of carrying the next RPC with the old certificate.
+type swapTransport struct {
+	cur atomic.Pointer[http.Transport]
+}
+
+func newSwapTransport(t *http.Transport) *swapTransport {
+	s := &swapTransport{}
+	s.cur.Store(t)
+	return s
+}
+
+func (s *swapTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return s.cur.Load().RoundTrip(r)
+}
+
+func (s *swapTransport) CloseIdleConnections() { s.cur.Load().CloseIdleConnections() }
+
+func (s *swapTransport) swap() { s.cur.Swap(s.cur.Load().Clone()).CloseIdleConnections() }
 
 // readDeadline gives a request one lease TTL to send its body. net/http clears the
 // deadline when the body has been read to its end, so a handler may wait after its
