@@ -208,11 +208,11 @@ func TestLaterRecipientBeforeReady(t *testing.T) {
 		dials := 0
 		var mu sync.Mutex
 		inner := d.Dial
-		d.Dial = func(ctx context.Context, addr string) (net.Conn, error) {
+		d.Dial = func(ctx context.Context, id, addr string) (net.Conn, error) {
 			mu.Lock()
 			dials++
 			mu.Unlock()
-			return inner(ctx, addr)
+			return inner(ctx, id, addr)
 		}
 		h.start(d)
 		rr := h.begin("MAIL FROM:<>", "RCPT TO:<alice@example.com>", "RCPT TO:<carol@example.com>")

@@ -134,7 +134,7 @@ func (s *session) laterRecipient(bs *backendSession) error {
 		bs.lost = true
 		if bs.addr != "" {
 			go func() {
-				if c, err := dialBackend(s.ctx, s.d.Dial, bs.addr); err == nil {
+				if c, err := dialBackend(s.ctx, s.d.Dial, bs.id, bs.addr); err == nil {
 					_ = c.Close()
 				}
 			}()
@@ -409,7 +409,7 @@ func (s *session) connect(bs *backendSession) (*client, error) {
 	cut, done := s.d.Cuts.track(bs.id)
 	dctx, dcancel := context.WithCancel(s.ctx)
 	stopDial := context.AfterFunc(cut, dcancel)
-	conn, err := dialBackend(dctx, s.d.Dial, bs.addr)
+	conn, err := dialBackend(dctx, s.d.Dial, bs.id, bs.addr)
 	stopDial()
 	dcancel()
 	if err != nil {

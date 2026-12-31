@@ -3,8 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -174,12 +173,12 @@ func TestDrainRunsOnce(t *testing.T) {
 }
 
 // writeClusterTLS writes a CA and a peer certificate it signs, with serial, into dir.
-func writeClusterTLS(t *testing.T, dir string, caKey *ecdsa.PrivateKey, ca *x509.Certificate, serial int64) {
+func writeClusterTLS(t *testing.T, dir string, caKey *mldsa.PrivateKey, ca *x509.Certificate, serial int64) {
 	t.Helper()
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key := mldsaKey(t)
 	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "proxy"},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}, ca, &key.PublicKey, caKey)
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}, ca, key.Public(), caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,10 +208,10 @@ func TestClusterTLSFilesAreWatched(t *testing.T) {
 	t.Setenv(fakeEnv, "1")
 	t.Setenv(fakeEnv+"_PORT", strconv.Itoa(port))
 	dir, tlsDir := t.TempDir(), t.TempDir()
-	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey := mldsaKey(t)
 	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "cluster CA"}, NotBefore: time.Now().Add(-time.Hour),
 		NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
-	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
 	ca, _ := x509.ParseCertificate(caDER)
 	writeClusterTLS(t, tlsDir, caKey, ca, 2)
 	conf, master, yaml := filepath.Join(dir, "dovecot.conf"), filepath.Join(dir, "master"), filepath.Join(dir, "dovproxy.yaml")

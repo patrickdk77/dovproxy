@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"strconv"
 
+	"dovproxy/internal/backend"
 	"dovproxy/internal/config"
 	"dovproxy/internal/doveadm"
 	"dovproxy/internal/fence"
@@ -14,18 +15,20 @@ import (
 
 func init() { fenceDovecot = localDoveadm }
 
-// localDoveadm is the fence agent's link to the doveadm listener at cfg.Address, through
-// the doveadm client the proxies use for the backends. It reads cfg.PasswordFile at each
-// call, so a new password takes effect without a restart.
-func localDoveadm(cfg config.FenceDoveadm) fence.LocalDovecot {
-	host, port, _ := net.SplitHostPort(cfg.Address)
+// localDoveadm is the fence agent's link to the doveadm listener at f.Doveadm.Address,
+// through the doveadm client the proxies use for the backends, with f.ID as the
+// backend's ID. It reads f.Doveadm.PasswordFile at each call, so a new password takes
+// effect without a restart.
+func localDoveadm(f config.Fence, bt *backend.TLS) fence.LocalDovecot {
+	host, port, _ := net.SplitHostPort(f.Doveadm.Address)
 	p, _ := strconv.Atoi(port)
-	return &fenceDoveadm{file: cfg.PasswordFile, port: p, b: route.Backend{ID: "local", Address: host}}
+	return &fenceDoveadm{file: f.Doveadm.PasswordFile, port: p, tls: bt, b: route.Backend{ID: f.ID, Address: host}}
 }
 
 type fenceDoveadm struct {
 	file string
 	port int
+	tls  *backend.TLS
 	b    route.Backend
 }
 
@@ -34,7 +37,7 @@ func (f *fenceDoveadm) client() (*doveadm.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return doveadm.NewClient(&doveadm.Config{TCPPort: f.port,
+	return doveadm.NewClient(&doveadm.Config{TCPPort: f.port, TLS: backend.HoldTLS(f.tls),
 		Secrets: func(netip.Addr, netip.Addr) doveadm.Secrets { return doveadm.Secrets{Password: pw} }}), nil
 }
 

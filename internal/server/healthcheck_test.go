@@ -233,7 +233,7 @@ func TestBannerOfEachProtocol(t *testing.T) {
 			}
 			_, _ = io.Copy(io.Discard, c)
 		})
-		if got := bannerProbe("127.0.0.1", map[string]int{tc.proto: port}, time.Second); got != tc.ok {
+		if got := bannerProbe(nil, "dovecot-1", "127.0.0.1", map[string]int{tc.proto: port}, time.Second); got != tc.ok {
 			t.Errorf("%s %q: %v, want %v", tc.proto, tc.greet, got, tc.ok)
 		}
 	}

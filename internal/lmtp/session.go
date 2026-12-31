@@ -52,7 +52,7 @@ type UserLookup interface {
 type Deps struct {
 	Userdb    UserLookup
 	Router    route.Router
-	Dial      func(ctx context.Context, addr string) (net.Conn, error)
+	Dial      func(ctx context.Context, id, addr string) (net.Conn, error)
 	Log       *slog.Logger
 	Metrics   *metrics.Proxy
 	OnBackend func(id string, ok bool)

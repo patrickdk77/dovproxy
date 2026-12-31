@@ -369,7 +369,7 @@ func TestCommitCountsEverySieveSave(t *testing.T) {
 func TestProbeErrorAddsCertificateError(t *testing.T) {
 	_, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
 	other := t.TempDir()
-	testCA(t, other, "rogue")
+	listenerCA(t, other, "rogue")
 	dest := tlsListener(t, filepath.Join(other, "rogue.crt"), filepath.Join(other, "rogue.key"), func(c *tls.Config) {
 		c.MinVersion = tls.VersionTLS12
 		c.MaxVersion, c.ClientAuth = tls.VersionTLS12, tls.RequireAnyClientCert // #nosec G402 -- the test needs a TLS 1.2 peer

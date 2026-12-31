@@ -9,11 +9,14 @@ import (
 	"dovproxy/internal/doveconf"
 )
 
-// watched fingerprints the watched files a full reload reads, and the routing file
-// apart.
-func (s *Server) watched(cfg *config.Config, refs []string) (full, routes string) {
+// watched fingerprints the watched files a full reload reads, the routing file apart,
+// and backend.tls.ca_file, which a full reload reads too.
+func (s *Server) watched(cfg *config.Config, refs []string) (full, routes, ca string) {
 	full = fileFP(s.ConfigPath) + "\n" + dovecotFP(cfg) + "|" + refsFP(refs) + "|" + certFP(s.fcfg.Load().Snap) + "|" + clusterFP(cfg)
-	return full, fileFP(cfg.Routing.File)
+	if cfg.Backend.TLS != nil {
+		ca = fileFP(cfg.Backend.TLS.CAFile)
+	}
+	return full, fileFP(cfg.Routing.File), ca
 }
 
 // adminReload is Reload for the admin API. A request that waited while another full
@@ -30,7 +33,7 @@ func (s *Server) adminReload(reason string) error {
 		s.mu.Lock()
 		cfg, refs := s.cfg, s.fileRefs
 		s.mu.Unlock()
-		if full, routes := s.watched(cfg, refs); full+"\n"+routes == s.lastFull {
+		if full, routes, ca := s.watched(cfg, refs); full+"\n"+routes+"\n"+ca == s.lastFull {
 			s.Log.Info("skipped a reload: a full reload of the same files ran while it waited", "reason", reason)
 			return s.lastErr
 		}

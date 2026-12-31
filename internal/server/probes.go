@@ -2,12 +2,14 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"dovproxy/internal/backend"
 	"dovproxy/internal/config"
 )
 
@@ -15,23 +17,24 @@ import (
 // line that ends its greeting.
 var banners = map[string]string{"imap": "* OK", "pop3": "+OK", "sieve": "OK"}
 
-// bannerProbe counts the backend reachable when every login port answers with its
-// protocol's greeting before the timeout.
-func bannerProbe(address string, ports map[string]int, timeout time.Duration) bool {
+// bannerProbe counts backend id at address reachable when every login port answers
+// with its protocol's greeting before the timeout, over TLS when the TLS bt holds
+// covers id.
+func bannerProbe(bt *backend.TLSHolder, id, address string, ports map[string]int, timeout time.Duration) bool {
 	if len(ports) == 0 {
 		return false
 	}
 	deadline := time.Now().Add(timeout)
 	for proto, port := range ports {
-		if !banner(net.JoinHostPort(address, strconv.Itoa(port)), banners[proto], deadline) {
+		if !banner(bt, id, net.JoinHostPort(address, strconv.Itoa(port)), banners[proto], deadline) {
 			return false
 		}
 	}
 	return true
 }
 
-func banner(addr, want string, deadline time.Time) bool {
-	c, err := (&net.Dialer{Deadline: deadline}).Dial("tcp", addr)
+func banner(bt *backend.TLSHolder, id, addr, want string, deadline time.Time) bool {
+	c, err := bt.Load().Dial(context.Background(), &net.Dialer{Deadline: deadline}, id, addr)
 	if err != nil {
 		return false
 	}

@@ -17,7 +17,7 @@ The agent says yes when the cluster assigns the user to its backend and its leas
 
 IMAP, POP3, LMTP, ManageSieve and submission lookups get the first rule only, and so does a lookup that sends no protocol.
 
-A move from another pool copies the mail to the new backend's own ssl doveadm listener. The agent names it in `fence.doveadm.listener` as `tcps:host:port` and sends it to the leader with each lease renewal, and a value with another scheme fails the load. Without a listener, no move that copies mail goes to the backend. `user move` refuses such a move, `flush`, `backend drain -flush` and `rebalance` leave the user where it is, and so do database fields that send the user there. The listener is an `inet_listener` of `service doveadm` with `ssl = yes`. The old backend runs the sync and checks the listener's certificate with the `ssl_client_*` settings at the top level of its dovecot.conf. Its `ssl_client_ca_file` must hold only the private CA that signs the backends' doveadm certificates, and it must not set `ssl_client_ca_dir` to a directory of public CAs. The certificate has to name the host in `listener`. A stolen agent key can name any host as its listener, and this check is all that keeps the user's mail and the old backend's `doveadm_password` from going there.
+A move from another pool copies the mail to the new backend's own ssl doveadm listener. The agent names it in `fence.doveadm.listener` as `tcps:host:port` and sends it to the leader with each lease renewal, and a value with another scheme fails the load. Without a listener, no move that copies mail goes to the backend. `user move` refuses such a move, `flush`, `backend drain -flush` and `rebalance` leave the user where it is, and so do database fields that send the user there. The listener is an `inet_listener` of `service doveadm` with `ssl = yes`. The old backend runs the sync and checks the listener's certificate with the `ssl_client_*` settings at the top level of its dovecot.conf. Its `ssl_client_ca_file` must hold only the private CA that signs the backends' doveadm certificates, and it must not set `ssl_client_ca_dir` to a directory of public CAs. The certificate has to name the host in `listener`. On a TLS backend the listener serves the backend certificate, so the backend CA is that private CA, as the README at the top of the repository explains. A stolen agent key can name any host as its listener, and this check is all that keeps the user's mail and the old backend's `doveadm_password` from going there.
 
 ## The agent
 
@@ -64,14 +64,20 @@ The agent checks its own certificate by the same rule. With a certificate from t
 With OpenSSL, for the backend `dovecot-0` and the agent CA's files `agent-ca.crt` and `agent-ca.key`:
 
 ```sh
-openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-	-subj "/CN=dovecot-0" -keyout agent.key -out agent.csr
+openssl genpkey -algorithm ML-DSA-87 -provparam ml-dsa.output_formats=seed-only -out agent.key
+openssl req -new -key agent.key -subj "/CN=dovecot-0" -out agent.csr
 printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:dovecot-0\n' > agent.ext
 openssl x509 -req -in agent.csr -CA agent-ca.crt -CAkey agent-ca.key -CAcreateserial \
 	-days 90 -extfile agent.ext -out agent.crt
 ```
 
-The pods of a StatefulSet share one template, so on Kubernetes the certificate has to come from something that issues one per pod with the pod name in the DNS SAN, such as a CSI driver, rather than one Secret for every backend.
+The key is ML-DSA-87, which takes OpenSSL 3.5 or later; on a host with an older one, run the commands in the shell this command opens:
+
+```sh
+docker run --rm -it -e OWNER="$(id -u):$(id -g)" -v "$PWD:/w" -w /w alpine:3.25 sh -c 'apk add -q openssl && sh; chown -R "$OWNER" .'
+```
+
+`-provparam ml-dsa.output_formats=seed-only` writes the key as its seed alone, because Go 1.27 refuses a key that also holds the expanded form. The pods of a StatefulSet share one template, so on Kubernetes the certificate has to come from something that issues one per pod with the pod name in the DNS SAN, such as a CSI driver, rather than one Secret for every backend.
 
 The agent rereads its TLS files every 2 seconds and on SIGHUP, so a certificate cert-manager renews in a Secret takes effect before the old one expires. Other settings need a restart.
 

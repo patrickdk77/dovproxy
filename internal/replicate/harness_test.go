@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -710,35 +712,69 @@ func (f *fakeDoveadm) sync(user string, p map[string]any) (any, int) {
 	return []any{}, 0
 }
 
-// testCA makes a CA and a leaf for each name, valid for 127.0.0.1.
+// testCA makes an ML-DSA-87 CA and a leaf for each name, valid for 127.0.0.1.
 func testCA(t *testing.T, dir string, names ...string) {
 	t.Helper()
-	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	writeCA(t, dir, func() crypto.Signer { return mldsaKey(t) }, names...)
+}
+
+// listenerCA makes the same files with P-384 keys, for listeners that stand in
+// for Dovecot's, which can speak TLS 1.2.
+func listenerCA(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	writeCA(t, dir, func() crypto.Signer {
+		k, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}, names...)
+}
+
+func writeCA(t *testing.T, dir string, newKey func() crypto.Signer, names ...string) {
+	t.Helper()
+	caKey := newKey()
 	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA " + dir},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageCertSign}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ca, _ := x509.ParseCertificate(caDER)
 	writePEM(t, filepath.Join(dir, "ca.crt"), "CERTIFICATE", caDER)
-	caKD, _ := x509.MarshalECPrivateKey(caKey)
-	writePEM(t, filepath.Join(dir, "ca.key"), "EC PRIVATE KEY", caKD)
+	writeKey(t, filepath.Join(dir, "ca.key"), caKey)
 	for i, n := range names {
-		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		k := newKey()
 		tmpl := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 2)), Subject: pkix.Name{CommonName: n},
 			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 			IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &k.PublicKey, caKey)
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, k.Public(), caKey)
 		if err != nil {
 			t.Fatal(err)
 		}
 		writePEM(t, filepath.Join(dir, n+".crt"), "CERTIFICATE", der)
-		kd, _ := x509.MarshalECPrivateKey(k)
-		writePEM(t, filepath.Join(dir, n+".key"), "EC PRIVATE KEY", kd)
+		writeKey(t, filepath.Join(dir, n+".key"), k)
 	}
+}
+
+func mldsaKey(t *testing.T) *mldsa.PrivateKey {
+	t.Helper()
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func writeKey(t *testing.T, path string, k crypto.Signer) {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writePEM(t, path, "PRIVATE KEY", der)
 }
 
 // probeTLS is the TLS setup the probe takes for a tcps: listener: Dovecot's

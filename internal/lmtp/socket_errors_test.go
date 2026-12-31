@@ -64,8 +64,8 @@ func TestSocketTimeoutIsLostConnection(t *testing.T) {
 		h, d := setupHarness(t, threeRoutes, threeUsers, a)
 		h.fc.st.LMTP.VerboseReplies = c.verbose
 		dial := d.Dial
-		d.Dial = func(ctx context.Context, addr string) (net.Conn, error) {
-			nc, err := dial(ctx, addr)
+		d.Dial = func(ctx context.Context, id, addr string) (net.Conn, error) {
+			nc, err := dial(ctx, id, addr)
 			if err != nil {
 				return nil, err
 			}

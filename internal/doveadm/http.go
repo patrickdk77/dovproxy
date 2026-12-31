@@ -228,7 +228,7 @@ func backendHTTPType(ctx context.Context, cfg *Config, b route.Backend, method s
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	addr := net.JoinHostPort(b.Address, strconv.Itoa(cfg.HTTPPort))
-	c, err := (&net.Dialer{Timeout: cfg.Connect}).DialContext(ctx, "tcp", addr)
+	c, err := cfg.TLS.Load().Dial(ctx, &net.Dialer{Timeout: cfg.Connect}, b.ID, addr)
 	if err != nil {
 		return 0, "", nil, err
 	}

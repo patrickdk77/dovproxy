@@ -157,7 +157,7 @@ type Result struct {
 	TLS     TLSMode
 	AnyCert bool
 	// Ignored are the ssl and starttls fields of a login that goes to a backend, which
-	// dovproxy reaches in plaintext.
+	// dovproxy reaches as backend.tls says.
 	Ignored []string
 	// FailureAfter is proxy_host_immediate_failure_after, when FailureAfterSet.
 	FailureAfter    time.Duration
@@ -415,8 +415,8 @@ func Decide(ctx context.Context, fields []Field, env Env) (Result, error) {
 	return r, nil
 }
 
-// toBackend is r for a login that goes to a backend: dovproxy's link to its backends
-// is plaintext, so the ssl and starttls fields are ignored.
+// toBackend is r for a login that goes to a backend: backend.tls decides dovproxy's
+// link to its backends, so the ssl and starttls fields are ignored.
 func (r Result) toBackend(tlsFields []string) Result {
 	r.TLS, r.AnyCert, r.Ignored = TLSNone, false, tlsFields
 	return r

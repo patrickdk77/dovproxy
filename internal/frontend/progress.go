@@ -6,6 +6,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"dovproxy/internal/backend"
 )
 
 // progressConn bounds a write by progress, not by its whole length: each write to the
@@ -62,4 +64,13 @@ func (c *progressConn) Write(b []byte) (int, error) {
 		}
 		return total, err
 	}
+}
+
+// backendProgress is d, the progress bound of the writes to backend connection c, or
+// none when c bounds its writes below its TLS itself.
+func backendProgress(c net.Conn, d time.Duration) time.Duration {
+	if backend.Paced(c) {
+		return 0
+	}
+	return d
 }

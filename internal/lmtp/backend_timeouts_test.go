@@ -37,7 +37,7 @@ func TestDialBoundedByConnectTimeout(t *testing.T) {
 	setTimeout(t, &connectTimeout, 300*time.Millisecond)
 	a := newFakeBackend(t, "dovecot-0")
 	h, d := setupHarness(t, threeRoutes, threeUsers, a)
-	d.Dial = func(ctx context.Context, addr string) (net.Conn, error) {
+	d.Dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

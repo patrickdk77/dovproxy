@@ -68,6 +68,9 @@ type Server struct {
 	cfg      *config.Config
 	deps     atomic.Pointer[frontend.Deps]
 	fcfg     atomic.Pointer[frontend.Config]
+	// btls holds backend.tls of the running config, which every dial to a backend
+	// reads.
+	btls     backend.TLSHolder
 	auth     *authclient.Client
 	router   route.Static
 	bound    map[lnKey]*boundListener
@@ -284,8 +287,10 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	if err != nil {
 		return err
 	}
+	btls := backendTLS(cfg)
 	if dcfg != nil {
 		dcfg.InFlight = &s.doveadmInFlight
+		dcfg.TLS = &s.btls
 	}
 	jobList, err := jobs.FromConfig(&cfg.Jobs, doveadm.NewCommands(cfg.Doveadm.ExtraMailCommands))
 	if err != nil {
@@ -357,6 +362,7 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 	s.pool.SetConfig(cache.PoolConfig{TTL: cfg.Cache.Session.TTL, MaxIdlePerUser: cfg.Cache.Session.MaxIdlePerUser,
 		MaxIdle: cfg.Cache.Session.MaxIdle, CheckoutTimeout: cfg.Cache.Session.CheckoutTimeout,
 		ProbeInterval: cfg.Cache.Session.Probe.Interval, ProbeTimeout: cfg.Cache.Session.Probe.Timeout})
+	s.btls.Store(btls)
 	s.deps.Store(&frontend.Deps{
 		Auth:        auth,
 		CurrentAuth: s.currentAuth,
@@ -364,7 +370,7 @@ func (s *Server) apply(cfg *config.Config, yamlFP string, initial bool, routes [
 		Dialer: &backend.Dialer{Connect: cfg.Backend.Timeout.Connect, Keepalive: backend.Keepalive{
 			Idle: cfg.Backend.Keepalive.Idle, Interval: cfg.Backend.Keepalive.Interval,
 			Count: cfg.Backend.Keepalive.Count, UserTimeout: cfg.Backend.Keepalive.UserTimeout,
-		}},
+		}, TLS: &s.btls},
 		MasterUser:     cfg.Backend.Master.User,
 		MasterPassFile: cfg.Backend.Master.PasswordFile,
 		LoginTimeout:   cfg.Backend.Timeout.Login,
@@ -650,6 +656,15 @@ func listenTargets(ln doveconf.Listener) ([]lnKey, error) {
 		}
 	}
 	return out, nil
+}
+
+// backendTLS is cfg's backend.tls for the dials to the backends, nil without one.
+func backendTLS(cfg *config.Config) *backend.TLS {
+	t := cfg.Backend.TLS
+	if t == nil {
+		return nil
+	}
+	return backend.NewTLS(t.Roots, t.Plaintext, cfg.Backend.Timeout.Connect)
 }
 
 func (s *Server) setListeners(snap *doveconf.Snapshot, extra ...doveconf.Listener) {
@@ -1168,7 +1183,7 @@ func (s *Server) cycleLocked(forced bool, reason string) error {
 	var stable []byte
 	var state string
 	pending := false
-	full, routesFP := s.watched(cfg, refs)
+	full, routesFP, caFP := s.watched(cfg, refs)
 	if routesFP == old["routes"] {
 		s.seen = ""
 	} else {
@@ -1199,7 +1214,7 @@ func (s *Server) cycleLocked(forced bool, reason string) error {
 		s.hupPending = false
 		s.dumpAt.Store(nil)
 		err := s.fullReload(reason, stable, routesFP)
-		s.lastFull, s.lastErr, s.lastDump = full+"\n"+routesFP, err, time.Time{}
+		s.lastFull, s.lastErr, s.lastDump = full+"\n"+routesFP+"\n"+caFP, err, time.Time{}
 		if at := s.dumpAt.Load(); at != nil {
 			s.lastDump = *at
 		}
@@ -1346,7 +1361,7 @@ func (s *Server) probeBackends(cfg *config.Config) {
 				if pr.ping {
 					ok = healthPing(net.JoinHostPort(address, strconv.Itoa(pr.port)), timeout)
 				} else {
-					ok = bannerProbe(address, pr.ports, timeout)
+					ok = bannerProbe(&s.btls, id, address, pr.ports, timeout)
 				}
 				s.metrics.BackendProbe(id, ok, time.Since(start))
 			}

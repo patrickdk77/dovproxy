@@ -3,8 +3,7 @@ package replicate
 import (
 	"bufio"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -44,22 +43,25 @@ func issueLeaf(t *testing.T, dir, name string, ips []net.IP, dns []string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	caKey, err := x509.ParseECPrivateKey(read("ca.key").Bytes)
+	key, err := x509.ParsePKCS8PrivateKey(read("ca.key").Bytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caKey, ok := key.(crypto.Signer)
+	if !ok {
+		t.Fatalf("ca.key holds a %T", key)
+	}
+	k := mldsaKey(t)
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		IPAddresses: ips, DNSNames: dns}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &k.PublicKey, caKey)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, k.Public(), caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writePEM(t, filepath.Join(dir, name+".crt"), "CERTIFICATE", der)
-	kd, _ := x509.MarshalECPrivateKey(k)
-	writePEM(t, filepath.Join(dir, name+".key"), "EC PRIVATE KEY", kd)
+	writeKey(t, filepath.Join(dir, name+".key"), k)
 }
 
 func poolOf(t *testing.T, caFile string) *x509.CertPool {

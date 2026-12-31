@@ -37,7 +37,7 @@ func TestDialFromSource(t *testing.T) {
 	}()
 	d := *dialer
 	d.Source = netip.MustParseAddr("127.0.0.2")
-	c, err := d.Dial(context.Background(), ln.Addr().String())
+	c, err := d.Dial(context.Background(), "", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

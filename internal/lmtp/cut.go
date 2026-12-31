@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"sync"
+
+	"dovproxy/internal/backend"
 )
 
 // Cuts holds the backend connections of the LMTP sessions, dialing or open, by backend,
@@ -63,9 +65,10 @@ func (c *Cuts) Cut(id string) int {
 	return len(set)
 }
 
-// shutdown ends both directions of c without closing it, so a read waiting on it sees
-// the end of the stream and a write fails; its owner still closes it.
+// shutdown ends both directions of c's socket without closing it, so a read waiting on
+// c sees the end of the stream and a write fails; its owner still closes it.
 func shutdown(c net.Conn) {
+	c = backend.Raw(c)
 	if hc, ok := c.(interface {
 		CloseRead() error
 		CloseWrite() error

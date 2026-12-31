@@ -42,7 +42,7 @@ func (s *Server) applyLMTP(cfg *config.Config, on bool) {
 	d := &backend.Dialer{Keepalive: backend.Keepalive{
 		Idle: cfg.Backend.Keepalive.Idle, Interval: cfg.Backend.Keepalive.Interval,
 		Count: cfg.Backend.Keepalive.Count, UserTimeout: cfg.Backend.Keepalive.UserTimeout,
-	}}
+	}, TLS: &s.btls}
 	s.lmtp.deps.Store(&lmtp.Deps{
 		Userdb:    &userdb.Client{Path: cfg.Dovecot.Auth.UserdbSocket, Timeout: cfg.Dovecot.Auth.Timeout},
 		Router:    doveadmRouter{s},

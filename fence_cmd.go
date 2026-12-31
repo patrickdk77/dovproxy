@@ -8,14 +8,16 @@ import (
 	"sync"
 	"time"
 
+	"dovproxy/internal/backend"
 	"dovproxy/internal/cluster"
 	"dovproxy/internal/config"
 	"dovproxy/internal/fence"
 )
 
-// fenceDovecot is the agent's doveadm link to the local Dovecot; nil leaves the agent
-// without kicks, process lists and the restart signal.
-var fenceDovecot func(cfg config.FenceDoveadm) fence.LocalDovecot
+// fenceDovecot is the agent's doveadm link to the local Dovecot, over TLS when bt
+// covers the fence's backend ID; nil leaves the agent without kicks, process lists and
+// the restart signal.
+var fenceDovecot func(f config.Fence, bt *backend.TLS) fence.LocalDovecot
 
 // fenceTLSEvery is how often the agent rereads the cluster TLS files.
 var fenceTLSEvery = 2 * time.Second
@@ -50,7 +52,11 @@ func runFence(args []string) int {
 	defer client.Close()
 	o := fence.Options{Fence: cfg.Fence, TTL: cfg.Cluster.Lease.TTL, RPC: client, Log: log}
 	if fenceDovecot != nil {
-		o.Dovecot = fenceDovecot(cfg.Fence.Doveadm)
+		var bt *backend.TLS
+		if t := cfg.Backend.TLS; t != nil {
+			bt = backend.NewTLS(t.Roots, t.Plaintext, cfg.Backend.Timeout.Connect)
+		}
+		o.Dovecot = fenceDovecot(cfg.Fence, bt)
 	} else {
 		log.Warn("no doveadm client to the local Dovecot: the agent cannot kick users, kill mail processes or see Dovecot restart")
 	}

@@ -67,6 +67,8 @@ type Backend struct {
 	Probe     Probe           `yaml:"probe"`
 	Timeout   BackendTimeout  `yaml:"timeout"`
 	Keepalive Keepalive       `yaml:"keepalive"`
+	// TLS is nil when dovproxy.yaml has no backend.tls.
+	TLS *BackendTLS `yaml:"tls"`
 }
 
 type StaticBackend struct {
@@ -199,6 +201,7 @@ func Parse(data []byte) (*Config, error) {
 		return nil, errors.New("more than one YAML document")
 	}
 	c.ClusterSet = hasCluster(data)
+	c.markBackendTLS(data)
 	c.BansSet = hasBans(data)
 	c.ValkeySet = hasTopKey(data, "valkey")
 	if err := c.validate(); err != nil {
@@ -220,6 +223,7 @@ func (c *Config) validate() error {
 		add("dovecot.auth.client_socket is empty")
 	}
 	c.validateBackendSources(add)
+	c.validateBackendTLS(add)
 	seen := map[string]bool{}
 	for i, b := range c.Backend.Static {
 		if b.ID == "" {

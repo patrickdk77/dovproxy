@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"dovproxy/internal/backend"
 	"dovproxy/internal/route"
 )
 
@@ -580,7 +581,7 @@ func (s *tcpSession) forwardDot(bc *backendConn, deadline time.Time) func() dotS
 				mu.Lock()
 				gone := !stopped
 				if gone {
-					if cw, ok := bc.c.(interface{ CloseWrite() error }); ok {
+					if cw, ok := backend.Raw(bc.c).(interface{ CloseWrite() error }); ok {
 						_ = cw.CloseWrite()
 					}
 				}

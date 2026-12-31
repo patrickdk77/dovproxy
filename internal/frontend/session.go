@@ -2071,7 +2071,11 @@ func (s *Session) backendLogin(ctx context.Context, user string, t *target, lt l
 	d := *s.d.Dialer
 	d.Connect = 0
 	d.Source = t.f.Source
-	c, err := d.Dial(ctx, lt.addr)
+	id := b.ID
+	if lt.direct {
+		id = ""
+	}
+	c, err := d.Dial(ctx, id, lt.addr)
 	if err != nil {
 		if dc != nil {
 			dc.failed()
@@ -2243,7 +2247,7 @@ func (s *Session) splice(res *backend.Result, b route.Backend, user string, tr *
 	s.mu.Unlock()
 	s.out.setProgress(clientOutputTimeout)
 	_ = s.conn.SetDeadline(time.Time{})
-	toBackend := &progressConn{Conn: res.Conn, d: s.d.Dialer.Keepalive.UserTimeout}
+	toBackend := &progressConn{Conn: res.Conn, d: backendProgress(res.Conn, s.d.Dialer.Keepalive.UserTimeout)}
 	_ = toBackend.Conn.SetWriteDeadline(time.Time{})
 	done := make(chan struct{})
 	tr.imap = s.ln.Proto == protoIMAP

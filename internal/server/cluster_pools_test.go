@@ -1,8 +1,7 @@
 package server
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -21,6 +20,17 @@ import (
 	"dovproxy/internal/cluster"
 	"dovproxy/internal/config"
 )
+
+// mldsaKey makes an ML-DSA-87 key, the kind the cluster, agent and replicator
+// certificates use.
+func mldsaKey(t *testing.T) *mldsa.PrivateKey {
+	t.Helper()
+	k, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
 
 // freeAddr returns a loopback address with a port nothing listens on.
 func freeAddr(t *testing.T) string {
@@ -42,17 +52,11 @@ func freeAddr(t *testing.T) string {
 func clusterTLS(t *testing.T) (func(string) string, string) {
 	t.Helper()
 	dir := t.TempDir()
-	key := func() *ecdsa.PrivateKey {
-		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return k
-	}
+	key := func() *mldsa.PrivateKey { return mldsaKey(t) }
 	caKey, peerKey := key(), key()
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "cluster test CA"}, NotBefore: time.Now().Add(-time.Hour),
 		NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
-	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, caKey.Public(), caKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +64,7 @@ func clusterTLS(t *testing.T) (func(string) string, string) {
 	peer := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "peer"}, NotBefore: time.Now().Add(-time.Hour),
 		NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
-	peerDER, err := x509.CreateCertificate(rand.Reader, peer, caCert, &peerKey.PublicKey, caKey)
+	peerDER, err := x509.CreateCertificate(rand.Reader, peer, caCert, peerKey.Public(), caKey)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -75,7 +75,7 @@ func TestCutEndsTheDial(t *testing.T) {
 	h, d := setupHarness(t, threeRoutes, threeUsers, a)
 	dialing := make(chan struct{}, 1)
 	d.Cuts = cuts
-	d.Dial = func(ctx context.Context, _ string) (net.Conn, error) {
+	d.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		dialing <- struct{}{}
 		<-ctx.Done()
 		return nil, ctx.Err()

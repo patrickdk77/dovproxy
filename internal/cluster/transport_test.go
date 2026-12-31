@@ -2,8 +2,7 @@ package cluster
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -145,14 +144,8 @@ func TestReloadSwapsTheTLSMaterial(t *testing.T) {
 // LoadTLS checks a certificate file that carries an intermediate after the leaf.
 func TestLoadTLSReadsTheIntermediate(t *testing.T) {
 	dir := t.TempDir()
-	key := func() *ecdsa.PrivateKey {
-		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return k
-	}
-	issue := func(tmpl, parent *x509.Certificate, pub *ecdsa.PublicKey, signer *ecdsa.PrivateKey) (*x509.Certificate, []byte) {
+	key := func() *mldsa.PrivateKey { return mldsaKey(t) }
+	issue := func(tmpl, parent *x509.Certificate, pub any, signer *mldsa.PrivateKey) (*x509.Certificate, []byte) {
 		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
 		if err != nil {
 			t.Fatal(err)
@@ -165,11 +158,11 @@ func TestLoadTLSReadsTheIntermediate(t *testing.T) {
 			NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	}
 	rootKey, midKey, leafKey := key(), key(), key()
-	root, rootPEM := issue(ca(1, "root"), ca(1, "root"), &rootKey.PublicKey, rootKey)
-	mid, midPEM := issue(ca(2, "intermediate"), root, &midKey.PublicKey, rootKey)
+	root, rootPEM := issue(ca(1, "root"), ca(1, "root"), rootKey.Public(), rootKey)
+	mid, midPEM := issue(ca(2, "intermediate"), root, midKey.Public(), rootKey)
 	_, leafPEM := issue(&x509.Certificate{SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "proxy"}, NotBefore: time.Now().Add(-time.Hour),
 		NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}, mid, &leafKey.PublicKey, midKey)
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}, mid, leafKey.Public(), midKey)
 	keyDER, _ := x509.MarshalPKCS8PrivateKey(leafKey)
 	files := map[string][]byte{"ca.pem": rootPEM, "chain.pem": append(leafPEM, midPEM...), "leaf.pem": leafPEM,
 		"key.pem": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})}
@@ -185,5 +178,79 @@ func TestLoadTLSReadsTheIntermediate(t *testing.T) {
 	cl.TLS.CertFile = filepath.Join(dir, "leaf.pem")
 	if _, err := LoadTLS(&cl); err == nil || !strings.HasPrefix(err.Error(), "cluster.tls.cert_file:") {
 		t.Fatalf("the leaf without its intermediate: %v", err)
+	}
+}
+
+// handshake runs a TLS handshake between client and server over a pipe, and returns the
+// client's connection state and the first error of either side.
+func handshake(t *testing.T, client, server *tls.Config) (tls.ConnectionState, error) {
+	t.Helper()
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	for _, c := range []net.Conn{a, b} {
+		if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cc, sc := tls.Client(a, client), tls.Server(b, server)
+	serr := make(chan error, 1)
+	go func() {
+		err := sc.HandshakeContext(t.Context())
+		if err != nil {
+			_ = b.Close()
+		}
+		serr <- err
+	}()
+	cerr := cc.HandshakeContext(t.Context())
+	if cerr != nil {
+		_ = a.Close()
+	}
+	return cc.ConnectionState(), errors.Join(cerr, <-serr)
+}
+
+// LoadTLS takes an ML-DSA-87 certificate with a seed-only PKCS#8 key. Both sides of
+// the cluster's TLS take only the SecP384r1MLKEM1024 key exchange: two peers agree on
+// it, and a peer that offers only X25519MLKEM768 fails, as a client of the Raft and
+// RPC listeners and as a server.
+func TestClusterTLSKeyExchange(t *testing.T) {
+	f := newCA(t, t.TempDir(), "kex")
+	data, err := os.ReadFile(f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := pem.Decode(data); b == nil || len(b.Bytes) > 64 {
+		t.Fatal("the key file holds no seed-only PKCS#8 key")
+	}
+	s := tlsStateOf(t, f)
+	if k, ok := s.cur.Load().cert.PrivateKey.(*mldsa.PrivateKey); !ok || k.PublicKey().Parameters() != mldsa.MLDSA87() {
+		t.Fatalf("LoadTLS loaded a %T", s.cur.Load().cert.PrivateKey)
+	}
+	only := func(c *tls.Config) *tls.Config {
+		c = c.Clone()
+		c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		return c
+	}
+	for _, tc := range []struct {
+		name           string
+		client, server *tls.Config
+		ok             bool
+	}{
+		{"peers", s.client(), s.server(), true},
+		{"RPC", s.client(), s.rpcServer(), true},
+		{"a client that offers only X25519MLKEM768", only(s.client()), s.server(), false},
+		{"an RPC client that offers only X25519MLKEM768", only(s.client()), s.rpcServer(), false},
+		{"a server that offers only X25519MLKEM768", s.client(), only(s.server()), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := handshake(t, tc.client, tc.server)
+			switch {
+			case tc.ok && err != nil:
+				t.Fatal(err)
+			case tc.ok && st.CurveID != tls.SecP384r1MLKEM1024:
+				t.Fatalf("key exchange %v", st.CurveID)
+			case !tc.ok && err == nil:
+				t.Fatalf("the handshake worked with %v", st.CurveID)
+			}
+		})
 	}
 }

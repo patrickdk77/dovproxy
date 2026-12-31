@@ -39,9 +39,14 @@ type Dialer struct {
 	Keepalive Keepalive
 	// Source is the address to connect from; the zero Addr lets the kernel pick.
 	Source netip.Addr
+	// TLS holds backend.tls, which each dial reads; nil connects in plaintext.
+	TLS *TLSHolder
 }
 
-func (d *Dialer) Dial(ctx context.Context, addr string) (net.Conn, error) {
+// Dial connects to addr, the address of backend id, and starts TLS there when the TLS
+// d.TLS holds covers id. An empty id is a host outside the backends, which gets
+// plaintext.
+func (d *Dialer) Dial(ctx context.Context, id, addr string) (net.Conn, error) {
 	ut := int(d.Keepalive.UserTimeout / time.Millisecond)
 	var local net.Addr
 	if d.Source.IsValid() {
@@ -67,7 +72,7 @@ func (d *Dialer) Dial(ctx context.Context, addr string) (net.Conn, error) {
 			return serr
 		},
 	}
-	return nd.DialContext(ctx, "tcp", addr)
+	return d.TLS.Load().dial(ctx, &nd, id, addr, func(c net.Conn) net.Conn { return &pacedConn{Conn: c, d: d.Keepalive.UserTimeout} })
 }
 
 type ClientInfo struct {

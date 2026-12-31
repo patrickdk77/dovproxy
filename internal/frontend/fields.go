@@ -141,9 +141,6 @@ func (s *Session) afterAuth(ctx context.Context, user string) (*target, error) {
 		s.d.Metrics.Nologin(s.ln.Proto)
 		return nil, &refusal{&authFail{res: resLoginDisabled, text: text, user: user}}
 	}
-	for _, f := range res.Ignored {
-		s.log.Debug("field "+f+" ignored: the login goes to a backend, which dovproxy reaches in plaintext", "user", user)
-	}
 	if s.proxyTTL <= 1 {
 		s.log.Error("login refused: " + errProxyLoop.Error())
 		return nil, errProxyLoop
@@ -193,6 +190,15 @@ func (s *Session) afterAuth(ctx context.Context, user string) (*target, error) {
 			s.log.Warn("login refused: no usable route", "user", user, "key", t.key, "err", err)
 		}
 		return nil, &tempError{"no route"}
+	}
+	if len(res.Ignored) > 0 {
+		reach := "in plaintext"
+		if s.d.Dialer != nil && s.d.Dialer.TLS.Load().Config(t.b.ID) != nil {
+			reach = "over TLS"
+		}
+		for _, f := range res.Ignored {
+			s.log.Debug("field "+f+" ignored: the login goes to a backend, which dovproxy reaches "+reach, "user", user)
+		}
 	}
 	return t, nil
 }

@@ -530,10 +530,10 @@ func (c *client) end() {
 	c.quit()
 }
 
-func dialBackend(ctx context.Context, dial func(context.Context, string) (net.Conn, error), addr string) (net.Conn, error) {
+func dialBackend(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), id, addr string) (net.Conn, error) {
 	dctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
-	c, err := dial(dctx, addr)
+	c, err := dial(dctx, id, addr)
 	if err != nil {
 		// smtp_client_connection_connect_timeout, or the connect failure of
 		// smtp_client_connection_destroy.

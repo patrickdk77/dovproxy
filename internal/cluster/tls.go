@@ -158,8 +158,9 @@ func (s *tlsState) rpcServer() *tls.Config {
 // certificate whatever their names, so neither side checks a host name.
 func (s *tlsState) server() *tls.Config {
 	return &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		ClientAuth: tls.RequireAnyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		ClientAuth:       tls.RequireAnyClientCert,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			c := s.cur.Load().cert
 			return &c, nil
@@ -171,6 +172,7 @@ func (s *tlsState) server() *tls.Config {
 func (s *tlsState) client() *tls.Config {
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
+		CurvePreferences:   []tls.CurveID{tls.SecP384r1MLKEM1024},
 		InsecureSkipVerify: true, // #nosec G402 -- VerifyConnection checks the peer's chain against the current CA pool
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			c := s.cur.Load().cert

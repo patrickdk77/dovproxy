@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dovproxy/internal/backend"
 	"dovproxy/internal/doveconf"
 	"dovproxy/internal/fanout"
 	"dovproxy/internal/metrics"
@@ -72,6 +73,9 @@ type Config struct {
 	TCPPort  int
 	HTTPPort int
 	Connect  time.Duration
+	// TLS holds backend.tls, which each connection to a backend reads when it dials;
+	// nil is plaintext.
+	TLS *backend.TLSHolder
 	// Users lists users for the fan-out, and Known gives the users the routing table
 	// knows.
 	Users fanout.Lister

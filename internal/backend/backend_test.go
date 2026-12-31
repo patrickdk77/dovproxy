@@ -54,7 +54,7 @@ func login(proto string) *Login {
 var dialer = &Dialer{Connect: 2 * time.Second, Keepalive: Keepalive{Idle: 31 * time.Second, Interval: 11 * time.Second, Count: 4, UserTimeout: 61 * time.Second}}
 
 func run(t *testing.T, l *Login, addr string) (*Result, error) {
-	c, err := dialer.Dial(context.Background(), addr)
+	c, err := dialer.Dial(context.Background(), "", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func line(r *bufio.Reader) string {
 
 func TestKeepaliveAndUserTimeout(t *testing.T) {
 	addr := serve(t, func(c net.Conn, r *bufio.Reader) { _, _ = io.Copy(io.Discard, r) })
-	c, err := dialer.Dial(context.Background(), addr)
+	c, err := dialer.Dial(context.Background(), "", addr)
 	if err != nil {
 		t.Fatal(err)
 	}

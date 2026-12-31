@@ -982,7 +982,7 @@ func (s *Session) cachedSplice(pc *cache.Conn, res *backend.Result, b route.Back
 	s.mu.Unlock()
 	s.out.setProgress(clientOutputTimeout)
 	_ = s.conn.SetDeadline(time.Time{})
-	toBackend := &progressConn{Conn: res.Conn, d: s.d.Dialer.Keepalive.UserTimeout}
+	toBackend := &progressConn{Conn: res.Conn, d: backendProgress(res.Conn, s.d.Dialer.Keepalive.UserTimeout)}
 	_ = toBackend.Conn.SetWriteDeadline(time.Time{})
 	done := make(chan struct{})
 	// decided closes when the response side answers the held LOGOUT, sends it to the

@@ -1071,20 +1071,22 @@ exit 1
 // prints, where ssl_cipher_list's ssl_client default is "".
 func TestProbeAppliesClientSettings(t *testing.T) {
 	_, b, _ := newPair(t, pairOpts{ttl: time.Second, peerAck: true})
-	dir := filepath.Dir(b.cfg.TLS.CAFile)
-	crt, key := b.cfg.TLS.CertFile, b.cfg.TLS.KeyFile
+	dir := t.TempDir()
+	listenerCA(t, dir, "listener")
+	caFile, crt, key := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "listener.crt"), filepath.Join(dir, "listener.key")
 	tls12 := tlsListener(t, crt, key, func(c *tls.Config) {
 		c.MinVersion = tls.VersionTLS12
 		c.MaxVersion = tls.VersionTLS12 // #nosec G402 -- the test needs a TLS 1.2 peer
 	})
 	x25519 := tlsListener(t, crt, key, func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519} })
-	pool := poolOf(t, b.cfg.TLS.CAFile)
+	pool := poolOf(t, caFile)
 	clientCert := tlsListener(t, crt, key, func(c *tls.Config) { c.ClientAuth, c.ClientCAs = tls.RequireAndVerifyClientCert, pool })
+	link := tlsListener(t, b.cfg.TLS.CertFile, b.cfg.TLS.KeyFile)
 	other := t.TempDir()
 	testCA(t, other, "rogue")
 	rogue := tlsListener(t, filepath.Join(other, "rogue.crt"), filepath.Join(other, "rogue.key"))
 	r := b.build()
-	base := map[string]string{"ssl_client_ca_file": b.cfg.TLS.CAFile}
+	base := map[string]string{"ssl_client_ca_file": caFile}
 	with := func(kv ...string) map[string]string {
 		m := maps.Clone(base)
 		for i := 0; i < len(kv); i += 2 {
@@ -1099,14 +1101,15 @@ func TestProbeAppliesClientSettings(t *testing.T) {
 		want string
 	}{
 		{"no settings", base, tls12, ""},
+		{"an ML-DSA-87 certificate", with("ssl_client_ca_file", b.cfg.TLS.CAFile), link, ""},
 		{"a certificate from another CA, verified by default", base, rogue, "Received invalid SSL certificate"},
 		{"ssl_client_require_valid_cert = no", with("ssl_client_require_valid_cert", "no"), rogue, ""},
 		{"ssl_client { ssl_min_protocol }", with("ssl_client/ssl_min_protocol", "TLSv1.3"), tls12, "SSL_connect() failed"},
 		{"ssl_min_protocol outside ssl_client { }", with("ssl_min_protocol", "TLSv1.3"), tls12, "SSL_connect() failed"},
 		{"an unknown ssl_min_protocol", with("ssl_min_protocol", "TLSv9"), tls12, "Can't set minimum protocol to 'TLSv9' (ssl_min_protocol setting): Unknown value"},
-		{"ssl_client { ssl_cipher_list } with a security level", with("ssl_client/ssl_cipher_list", "DEFAULT:@SECLEVEL=4"), tls12, "SSL"},
-		{"ssl_cipher_list set outside ssl_client { }", with("ssl_cipher_list", "DEFAULT:@SECLEVEL=4"), tls12, "SSL"},
-		{"an empty ssl_cipher_list in ssl_client { } over one outside", with("ssl_cipher_list", "DEFAULT:@SECLEVEL=4", "ssl_client/ssl_cipher_list", ""), tls12, ""},
+		{"ssl_client { ssl_cipher_list } with a security level", with("ssl_client/ssl_cipher_list", "DEFAULT:@SECLEVEL=5"), tls12, "SSL"},
+		{"ssl_cipher_list set outside ssl_client { }", with("ssl_cipher_list", "DEFAULT:@SECLEVEL=5"), tls12, "SSL"},
+		{"an empty ssl_cipher_list in ssl_client { } over one outside", with("ssl_cipher_list", "DEFAULT:@SECLEVEL=5", "ssl_client/ssl_cipher_list", ""), tls12, ""},
 		{"ssl_client { ssl_curve_list }", with("ssl_client/ssl_curve_list", "X448"), x25519, "SSL_connect() failed"},
 		{"ssl_curve_list with X25519", with("ssl_curve_list", "X25519"), x25519, ""},
 		{"an unknown ssl_cipher_suites", with("ssl_client/ssl_cipher_suites", "NOPE"), tls12, "Can't set ciphersuites to 'NOPE' (ssl_cipher_suites setting)"},

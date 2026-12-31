@@ -231,8 +231,9 @@ func (f *linkFiles) current() (*tls.Certificate, *x509.CertPool) {
 // serverConfig takes a client certificate only when it chains to the CA file.
 func (f *linkFiles) serverConfig() *tls.Config {
 	base := &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ClientAuth: tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			c, _ := f.current()
 			return c, nil
@@ -253,7 +254,8 @@ func (f *linkFiles) serverConfig() *tls.Config {
 // restart.
 func (f *linkFiles) clientConfig(host string) *tls.Config {
 	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion:       tls.VersionTLS12,
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			c, _ := f.current()
 			return c, nil

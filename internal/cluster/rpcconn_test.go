@@ -127,7 +127,7 @@ func keyUpdateRPC(t *testing.T, n *Node, f pemFiles) (*net.TCPConn, *ossl.Client
 	if err != nil {
 		t.Fatal(err)
 	}
-	oc, err := ossl.NewClient(ossl.ClientSettings{Cert: string(cert), Key: string(key), MinProtocol: "TLSv1.3", Host: "proxy.example.com"})
+	oc, err := ossl.NewClient(ossl.ClientSettings{Cert: string(cert), Key: string(key), MinProtocol: "TLSv1.3", CurveList: "SecP384r1MLKEM1024", Host: "proxy.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,3 +3,5 @@
 !go.sum
 !*.go
 !internal
+!scripts/go-82536.diff
+!scripts/go-patch.sh

@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"dovproxy/internal/backend"
 	"dovproxy/internal/route"
 
 	"golang.org/x/sys/unix"
@@ -38,7 +39,7 @@ func dialTCP(ctx context.Context, cfg *Config, b route.Backend) (*backendConn, e
 		return nil, errNoListener
 	}
 	addr := net.JoinHostPort(b.Address, strconv.Itoa(cfg.TCPPort))
-	c, err := (&net.Dialer{Timeout: cfg.Connect}).DialContext(ctx, "tcp", addr)
+	c, err := cfg.TLS.Load().Dial(ctx, &net.Dialer{Timeout: cfg.Connect}, b.ID, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -324,16 +325,17 @@ func (b *backendConn) close() { _ = b.c.Close() }
 // reset closes the connection at once: what it has not sent yet is dropped, and the
 // server gets a reset.
 func (b *backendConn) reset() {
-	if tc, ok := b.c.(*net.TCPConn); ok {
+	raw := backend.Raw(b.c)
+	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetLinger(0)
 	}
-	_ = b.c.Close()
+	_ = raw.Close()
 }
 
 // unsent is whether the connection's send queue still holds bytes the server has not
 // acknowledged, TIOCOUTQ. A queue it cannot read counts as holding some.
 func (b *backendConn) unsent() bool {
-	sc, ok := b.c.(syscall.Conn)
+	sc, ok := backend.Raw(b.c).(syscall.Conn)
 	if !ok {
 		return true
 	}

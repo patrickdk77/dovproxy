@@ -60,7 +60,7 @@ func TestVerboseReplies(t *testing.T) {
 			h, d := setupHarness(t, threeRoutes, threeUsers, a)
 			h.fc.st.LMTP.VerboseReplies = true
 			if c.dial {
-				d.Dial = func(ctx context.Context, _ string) (net.Conn, error) {
+				d.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 					<-ctx.Done()
 					return nil, ctx.Err()
 				}

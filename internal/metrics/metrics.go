@@ -358,6 +358,8 @@ func (c *countedConn) Close() error {
 	return c.Conn.Close()
 }
 
+func (c *countedConn) NetConn() net.Conn { return c.Conn }
+
 func (m *Proxy) BackendDial(backend string, d time.Duration) {
 	if m != nil {
 		m.BackendDialSeconds.WithLabelValues(backend).Observe(d.Seconds())

@@ -77,7 +77,7 @@ func TestFenceDoveadmKicksEveryone(t *testing.T) {
 		t.Fatal("dovproxy fence has no doveadm link to its Dovecot")
 	}
 	pw := filepath.Join(t.TempDir(), "doveadm-password")
-	d := fenceDovecot(config.FenceDoveadm{Address: ln.Addr().String(), PasswordFile: pw})
+	d := fenceDovecot(config.Fence{ID: "dovecot-1", Doveadm: config.FenceDoveadm{Address: ln.Addr().String(), PasswordFile: pw}}, nil)
 	if _, err := d.KickAll(t.Context()); err == nil {
 		t.Fatal("a kick without the password file")
 	}

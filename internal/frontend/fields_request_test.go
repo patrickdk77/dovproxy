@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"dovproxy/internal/authclient"
+	"dovproxy/internal/backend"
 	"dovproxy/internal/cache"
 	"dovproxy/internal/route"
 	"dovproxy/internal/userdb"
@@ -269,19 +271,38 @@ func TestLoggedInLineNamesTheDestuser(t *testing.T) {
 	}
 }
 
-// ssl and starttls on a login bound for a backend are ignored, each with a debug line.
+// ssl and starttls on a login bound for a backend are ignored, each with a debug line
+// that says whether backend.tls reaches the backend over TLS or in plaintext.
 func TestIgnoredTLSFieldsAreLogged(t *testing.T) {
-	var logs syncBuf
-	h, _, _ := fieldsHarness(t, "imap", fieldsSetup{
-		userdb: map[string]userdb.Reply{"alice@example.com": userReply("alice@example.com", "host=127.0.0.1", "ssl=yes", "starttls=any-cert")},
-		deps:   func(d *Deps, _ *Config) { debugLog(d, &logs) }})
-	if r := fieldsLogin(h.dial(), "imap", "alice@example.com"); !fieldsLoggedIn("imap", r) {
-		t.Fatalf("login: %q", r)
-	}
-	for _, f := range []string{"ssl", "starttls"} {
-		if n := strings.Count(logs.String(), "level=DEBUG msg=\"field "+f+" ignored: the login goes to a backend"); n != 1 {
-			t.Errorf("%d debug lines for %s: %s", n, f, logs.String())
-		}
+	for _, tc := range []struct {
+		name  string
+		bt    *backend.TLS
+		reach string
+	}{
+		{"plaintext", nil, "in plaintext"},
+		{"TLS", backend.NewTLS(x509.NewCertPool(), nil, time.Second), "over TLS"},
+		{"b1 in plaintext", backend.NewTLS(x509.NewCertPool(), []string{"b1"}, time.Second), "in plaintext"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs syncBuf
+			h, _, _ := fieldsHarness(t, "imap", fieldsSetup{
+				userdb: map[string]userdb.Reply{"alice@example.com": userReply("alice@example.com", "host=127.0.0.1", "ssl=yes", "starttls=any-cert")},
+				deps: func(d *Deps, _ *Config) {
+					debugLog(d, &logs)
+					dd := *d.Dialer
+					dd.TLS = backend.HoldTLS(tc.bt)
+					d.Dialer = &dd
+				}})
+			if r := fieldsLogin(h.dial(), "imap", "alice@example.com"); tc.bt.Config("b1") == nil && !fieldsLoggedIn("imap", r) {
+				t.Fatalf("login: %q", r)
+			}
+			for _, f := range []string{"ssl", "starttls"} {
+				line := "level=DEBUG msg=\"field " + f + " ignored: the login goes to a backend, which dovproxy reaches " + tc.reach + "\""
+				if n := strings.Count(logs.String(), line); n != 1 {
+					t.Errorf("%d debug lines %s: %s", n, line, logs.String())
+				}
+			}
+		})
 	}
 }
 

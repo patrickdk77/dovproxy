@@ -81,6 +81,7 @@ func ParseFence(data []byte) (*Config, error) {
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errors.New("more than one YAML document")
 	}
+	c.markBackendTLS(data)
 	if c.Fence.ID == "" {
 		c.Fence.ID = HostID()
 	}
@@ -123,6 +124,7 @@ func (c *Config) validateFence() error {
 	if _, ok := SSLListener(f.Doveadm.Listener); f.Doveadm.Listener != "" && !ok {
 		add("fence.doveadm.listener %q is not tcps:host:port", f.Doveadm.Listener)
 	}
+	c.validateBackendTLS(add)
 	cl := &c.Cluster
 	switch {
 	case cl.Raft.DNS != "" && len(cl.Raft.Peers) > 0:

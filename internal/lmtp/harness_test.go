@@ -576,7 +576,7 @@ func setupHarness(t *testing.T, routes map[string]string, users map[string]strin
 	d := &Deps{
 		Userdb: h.ud,
 		Router: r,
-		Dial: func(ctx context.Context, addr string) (net.Conn, error) {
+		Dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			real, ok := addrs[addr]
 			if !ok {
 				return nil, fmt.Errorf("dial %s: connection refused", addr)

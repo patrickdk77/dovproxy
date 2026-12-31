@@ -131,7 +131,7 @@ func TestDrainWaitsForLMTPReplies(t *testing.T) {
 	port := holdingBackend(t, got, release)
 	r := &route.Static{}
 	r.Set(map[string]string{"alice@example.com": "b1"}, []route.Backend{{ID: "b1", Address: "127.0.0.1"}})
-	dial := func(ctx context.Context, a string) (net.Conn, error) {
+	dial := func(ctx context.Context, _, a string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", a)
 	}
 	ld := &lmtp.Deps{Userdb: oneUser{}, Router: r, Dial: dial,

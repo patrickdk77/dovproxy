@@ -23,6 +23,8 @@ What it does now:
 
 dovproxy links OpenSSL 3.5 and zlib through cgo. `make build` builds `bin/dovproxy` in a `golang:1.27-alpine3.25` container, the Alpine release the Dovecot image uses.
 
+The build patches crypto/tls in Go 1.27 to list ML-DSA in signature_algorithms_cert again, which Go 1.27.4 dropped for https://go.dev/issue/82536. Backends with ML-DSA certificates refuse a client without it, so a dovproxy built with stock Go 1.27.4 and later 1.27 releases can't reach them.
+
 The Dockerfile builds an image that holds only the binary. It runs inside the Dovecot image, which has doveconf and the libraries it links. `make image` builds it from git tag `v<version>` with `git archive`, so uncommitted changes never get in, and labels it with the version and the tag's commit. `make push` builds it and pushes it:
 
 ```
@@ -126,6 +128,21 @@ With `cluster.raft.dns` instead of the list, the peers are the `_raft._tcp` SRV 
 The first time a user logs in, the leader picks a backend by weighted rendezvous hashing over the backends it reaches. `weight` on a backend entry sets its share, 1 by default. `dovproxyctl user import` assigns existing users to a backend before their first login. It commits them 2,000 to a Raft command. With `-userdb` the proxy commits each 2,000 users as the listing delivers them, so it never holds the whole list. If a command fails, the reply says how many users the import assigned before the failure. Those users keep their backend, and a second run counts them as already assigned. `dovproxyctl user assign` refuses a user who already has another backend. `user import -userdb` lists the users through `dovecot.auth.userdb_socket`, and Dovecot refuses that listing on a socket with mode 0666 unless dovproxy's uid or gid owns the socket. Give the `auth-userdb` listener a `group` that matches dovproxy's gid and mode 0660.
 
 Each backend needs a master passdb that accepts the proxy's master user from the proxies' addresses. The proxies' addresses also go in the backend's `login_trusted_networks`, so the backend logs the client's address instead of the proxy's.
+
+With `backend.tls`, dovproxy starts TLS on every connection it opens to a backend, right after the TCP connect, on the port it uses without TLS. That covers IMAP, POP3 and ManageSieve sessions, parked session-cache connections, LMTP, submission in `backend` mode, the doveadm TCP and HTTP clients and the banner probes, for backends from `backend.static`, `backend.dns` and `dovproxyctl backend add`. A backend whose ID is in `plaintext` stays plaintext.
+
+```yaml
+backend:
+  tls:
+    ca_file: /etc/dovproxy/backend-ca.crt
+    plaintext: [mail0]
+```
+
+dovproxy trusts only the certificates in `ca_file`, never the system roots. It sends the backend ID as SNI, checks the certificate for that ID as a DNS name and requires TLS 1.3 with the SecP384r1MLKEM1024 key exchange. A backend ID that is an IP address gets no SNI, and its certificate must hold that address as an IP address SAN. A `tls` block without `ca_file` fails the load, and so does a `ca_file` with no PEM certificate. A reload, on SIGHUP or when dovproxy.yaml changes, reads `ca_file` again and applies a changed `backend.tls` to new connections. Open connections keep what they have. dovproxy treats a failed handshake as a failed connect. The banner probe fails, and the log lines of sessions, LMTP and doveadm name the backend and give the TLS error. The ping to `service health-check` stays plaintext, and so does a login proxy `host` outside the backends, which keeps its userdb `ssl` and `starttls` fields.
+
+On each TLS backend, set `ssl = yes` on the `inet_listener` of every service the proxies reach, in a file only the backends read, such as a `role.d` file. Plaintext then can't reach those ports. dovproxy offers only the SecP384r1MLKEM1024 key exchange, which Dovecot's defaults leave out. So in the same file set `ssl_curve_list = SecP384r1MLKEM1024` inside `ssl_server { }`, not at the top level. At the top level it would also limit the TLS connections the backend opens itself. The proxies read the backend ports from their own dovecot.conf, where those listeners have no `ssl`. Put the backend's own certificate and key at every `ssl_server_cert_file` and `ssl_server_key_file` path in its dovecot.conf. Dovecot 2.4 opens each of those files when it reads its config. Issue the certificate from a private CA that signs nothing else, with the backend ID as its DNS SAN.
+
+A move between pools runs dsync from the old backend to the new one's ssl doveadm listener. So in a fleet with any TLS backend, every backend, TLS or plaintext, also gets `protocol doveadm { ssl_curve_list = SecP384r1MLKEM1024 }`. That covers the doveadm listeners and the syncs the doveadm server runs. Since a TLS backend's certificate sits at every `ssl_server_cert_file` path, an ssl doveadm listener named in `fence.doveadm.listener` serves it too. So the certificate also needs the listener's host as a DNS SAN, and the other backends' `ssl_client_ca_file` must hold the backend CA. That CA is then the private CA that `deploy/fence/README.md` says signs the backends' doveadm certificates.
 
 On SIGTERM a proxy that leads the cluster first hands the Raft leadership to another proxy, for up to 5 seconds. Then dovproxy fails readiness and waits `drain.delay`. Then it stops accepting, gives the open sessions `drain.grace` to finish, and ends the rest the way Dovecot does at shutdown. It waits up to 5 seconds for them to close. An LMTP session that has the whole message and is still waiting for the backends' replies gets longer. A backend may have saved the message already, and Postfix would deliver it again if dovproxy cut the session. So dovproxy waits for those replies and sends its 421 after them, for up to 125 seconds after the end of the message, the reply timeout of Dovecot's LMTP proxy. The pod's `terminationGracePeriodSeconds` has to cover the 5-second hand-off, `drain.delay`, `drain.grace` and those 125 seconds, 170 seconds with the defaults.
 
@@ -310,7 +327,7 @@ On Kubernetes:
 - The kubernetes confirmer lists and then watches pods, and reads a pod again before it confirms its backend dead, so the proxies' role needs `get`, `list` and `watch` on pods.
 - `backend.dns` on a headless Service needs `publishNotReadyAddresses: true` on that Service, as the Raft Service does. Without it a backend pod that fails readiness leaves the SRV records. Its row is then marked gone and takes no new users, and the leader deletes it once it has none left. From then on its fence agent gets no lease until the pod is ready again.
 
-Each backend runs a fence agent, `dovproxy fence`, which answers the backend's userdb whether the backend owns a user. `deploy/fence/README.md` says how to set it up.
+Each backend runs a fence agent, `dovproxy fence`, which answers the backend's userdb whether the backend owns a user. `deploy/fence/README.md` says how to set it up. The agent reads `backend.tls` from its own file when it starts. It connects to `fence.doveadm.address` over TLS with `fence.id` as the name, unless that ID is in `plaintext`.
 
 The cluster can take two CAs:
 
