@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"dovproxy/internal/kex"
 )
 
 type testCA struct {
@@ -161,6 +163,41 @@ func TestDialTLSToTheBackendID(t *testing.T) {
 			t.Errorf("dial %d: SO_KEEPALIVE %d, TCP_USER_TIMEOUT %d", i, keep, ut)
 		}
 		_ = c.Close()
+	}
+}
+
+// The dial offers SecP384r1MLKEM1024 and MLKEM1024 with Go's default suites. A backend
+// with the same groups, and one that takes only SecP384r1MLKEM1024 with Go's default
+// suites, as dovproxy v0.3.2 did, get SecP384r1MLKEM1024 with no HelloRetryRequest. A
+// CNSA 2.0 backend, with only MLKEM1024, only TLS_AES_256_GCM_SHA384 and an ML-DSA-87
+// certificate, gets both. A backend that takes only TLS_AES_128_GCM_SHA256 gets it.
+func TestDialTLSKeyExchange(t *testing.T) {
+	ca := newTestCA(t)
+	for _, c := range []struct {
+		name   string
+		curves []tls.CurveID
+		suites []uint16
+		curve  tls.CurveID
+		suite  uint16
+		retry  bool
+	}{
+		{"the same groups", kex.Groups(), nil, tls.SecP384r1MLKEM1024, 0, false},
+		{"only SecP384r1MLKEM1024", []tls.CurveID{tls.SecP384r1MLKEM1024}, nil, tls.SecP384r1MLKEM1024, 0, false},
+		{"CNSA 2.0", []tls.CurveID{tls.MLKEM1024}, []uint16{tls.TLS_AES_256_GCM_SHA384}, tls.MLKEM1024, tls.TLS_AES_256_GCM_SHA384, true},
+		{"only TLS_AES_128_GCM_SHA256", nil, []uint16{tls.TLS_AES_128_GCM_SHA256}, tls.SecP384r1MLKEM1024, tls.TLS_AES_128_GCM_SHA256, false},
+	} {
+		addr := serveBanner(t, &tls.Config{Certificates: []tls.Certificate{ca.issue(t, "dovecot-1")}, MinVersion: tls.VersionTLS13,
+			CurvePreferences: c.curves, CipherSuites: c.suites})
+		conn, err := tlsDialer(NewTLS(ca.pool(), nil, 2*time.Second)).Dial(t.Context(), "dovecot-1", addr)
+		if err != nil {
+			t.Errorf("a backend with %s: %v", c.name, err)
+			continue
+		}
+		st := conn.(*tlsConn).Conn.(*tls.Conn).ConnectionState()
+		if st.CurveID != c.curve || c.suite != 0 && st.CipherSuite != c.suite || st.HelloRetryRequest != c.retry {
+			t.Errorf("a backend with %s: key exchange %v, suite %s, HelloRetryRequest %v", c.name, st.CurveID, tls.CipherSuiteName(st.CipherSuite), st.HelloRetryRequest)
+		}
+		_ = conn.Close()
 	}
 }
 

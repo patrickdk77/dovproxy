@@ -262,11 +262,24 @@ func TestLoadTLSReadsTheIntermediate(t *testing.T) {
 	}
 }
 
-// handshake runs a TLS handshake between client and server over a pipe, and returns the
-// client's connection state and the first error of either side.
+// handshake runs a TLS handshake between client and server over loopback TCP, and
+// returns the client's connection state and the first error of either side. A
+// HelloRetryRequest has both sides write at once, which a net.Pipe cannot carry.
 func handshake(t *testing.T, client, server *tls.Config) (tls.ConnectionState, error) {
 	t.Helper()
-	a, b := net.Pipe()
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	a, err := new(net.Dialer).DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer func() { _ = a.Close(); _ = b.Close() }()
 	for _, c := range []net.Conn{a, b} {
 		if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -289,10 +302,14 @@ func handshake(t *testing.T, client, server *tls.Config) (tls.ConnectionState, e
 	return cc.ConnectionState(), errors.Join(cerr, <-serr)
 }
 
-// LoadTLS takes an ML-DSA-87 certificate with a seed-only PKCS#8 key. Both sides of
-// the cluster's TLS take only the SecP384r1MLKEM1024 key exchange: two peers agree on
-// it, and a peer that offers only X25519MLKEM768 fails, as a client of the Raft and
-// RPC listeners and as a server.
+// LoadTLS takes an ML-DSA-87 certificate with a seed-only PKCS#8 key. The cluster's
+// TLS offers SecP384r1MLKEM1024 and MLKEM1024 with Go's default suites, on the Raft
+// listener, the RPC listener and from an agent. Two peers of this build agree on
+// SecP384r1MLKEM1024 with no HelloRetryRequest. A peer of v0.3.2, which offers only
+// SecP384r1MLKEM1024, gets it in every role. A CNSA 2.0 peer, with only MLKEM1024,
+// only TLS_AES_256_GCM_SHA384 and the ML-DSA-87 certificate, gets both in every
+// role. A peer that offers only TLS_AES_128_GCM_SHA256 gets it, and a peer that offers
+// only X25519MLKEM768 fails.
 func TestClusterTLSKeyExchange(t *testing.T) {
 	f := newCA(t, t.TempDir(), "kex")
 	data, err := os.ReadFile(f.key)
@@ -306,32 +323,97 @@ func TestClusterTLSKeyExchange(t *testing.T) {
 	if k, ok := s.cur.Load().cert.PrivateKey.(*mldsa.PrivateKey); !ok || k.PublicKey().Parameters() != mldsa.MLDSA87() {
 		t.Fatalf("LoadTLS loaded a %T", s.cur.Load().cert.PrivateKey)
 	}
-	only := func(c *tls.Config) *tls.Config {
+	only := func(c *tls.Config, id tls.CurveID) *tls.Config {
 		c = c.Clone()
-		c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		c.CurvePreferences = []tls.CurveID{id}
 		return c
 	}
+	cnsa := func(c *tls.Config) *tls.Config {
+		c = only(c, tls.MLKEM1024)
+		c.CipherSuites = []uint16{tls.TLS_AES_256_GCM_SHA384}
+		return c
+	}
+	aes128 := func(c *tls.Config) *tls.Config {
+		c = c.Clone()
+		c.CipherSuites = []uint16{tls.TLS_AES_128_GCM_SHA256}
+		return c
+	}
+	agent := NewAgentClient(config.Cluster{}, s.cur.Load(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	hybrid, mlkem := tls.SecP384r1MLKEM1024, tls.MLKEM1024
 	for _, tc := range []struct {
 		name           string
 		client, server *tls.Config
-		ok             bool
+		curve          tls.CurveID
+		suite          uint16
+		retry          bool
 	}{
-		{"peers", s.client(), s.server(), true},
-		{"RPC", s.client(), s.rpcServer(), true},
-		{"a client that offers only X25519MLKEM768", only(s.client()), s.server(), false},
-		{"an RPC client that offers only X25519MLKEM768", only(s.client()), s.rpcServer(), false},
-		{"a server that offers only X25519MLKEM768", s.client(), only(s.server()), false},
+		{"peers", s.client(), s.server(), hybrid, 0, false},
+		{"RPC", s.client(), s.rpcServer(), hybrid, 0, false},
+		{"agent", nil, s.rpcServer(), hybrid, 0, false},
+		{"a client of v0.3.2", only(s.client(), hybrid), s.server(), hybrid, 0, false},
+		{"an RPC client of v0.3.2", only(s.client(), hybrid), s.rpcServer(), hybrid, 0, false},
+		{"a server of v0.3.2", s.client(), only(s.server(), hybrid), hybrid, 0, false},
+		{"an agent to an RPC server of v0.3.2", nil, only(s.rpcServer(), hybrid), hybrid, 0, false},
+		{"a CNSA 2.0 client", cnsa(s.client()), s.server(), mlkem, tls.TLS_AES_256_GCM_SHA384, false},
+		{"a CNSA 2.0 RPC client", cnsa(s.client()), s.rpcServer(), mlkem, tls.TLS_AES_256_GCM_SHA384, false},
+		{"a CNSA 2.0 server", s.client(), cnsa(s.server()), mlkem, tls.TLS_AES_256_GCM_SHA384, true},
+		{"an agent to a CNSA 2.0 RPC server", nil, cnsa(s.rpcServer()), mlkem, tls.TLS_AES_256_GCM_SHA384, true},
+		{"a client that offers only TLS_AES_128_GCM_SHA256", aes128(s.client()), s.server(), hybrid, tls.TLS_AES_128_GCM_SHA256, false},
+		{"an RPC client that offers only TLS_AES_128_GCM_SHA256", aes128(s.client()), s.rpcServer(), hybrid, tls.TLS_AES_128_GCM_SHA256, false},
+		{"a server that offers only TLS_AES_128_GCM_SHA256", s.client(), aes128(s.server()), hybrid, tls.TLS_AES_128_GCM_SHA256, false},
+		{"an agent to an RPC server that offers only TLS_AES_128_GCM_SHA256", nil, aes128(s.rpcServer()), hybrid, tls.TLS_AES_128_GCM_SHA256, false},
+		{"a client that offers only X25519MLKEM768", only(s.client(), tls.X25519MLKEM768), s.server(), 0, 0, false},
+		{"an RPC client that offers only X25519MLKEM768", only(s.client(), tls.X25519MLKEM768), s.rpcServer(), 0, 0, false},
+		{"a server that offers only X25519MLKEM768", s.client(), only(s.server(), tls.X25519MLKEM768), 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st, err := handshake(t, tc.client, tc.server)
+			var st tls.ConnectionState
+			var err error
+			if tc.client == nil {
+				st, err = agentHandshake(t, agent, tc.server)
+			} else {
+				st, err = handshake(t, tc.client, tc.server)
+			}
 			switch {
-			case tc.ok && err != nil:
+			case tc.curve != 0 && err != nil:
 				t.Fatal(err)
-			case tc.ok && st.CurveID != tls.SecP384r1MLKEM1024:
-				t.Fatalf("key exchange %v", st.CurveID)
-			case !tc.ok && err == nil:
+			case tc.curve != 0 && (st.CurveID != tc.curve || tc.suite != 0 && st.CipherSuite != tc.suite || st.HelloRetryRequest != tc.retry):
+				t.Fatalf("key exchange %v, suite %s, HelloRetryRequest %v", st.CurveID, tls.CipherSuiteName(st.CipherSuite), st.HelloRetryRequest)
+			case tc.curve == 0 && err == nil:
 				t.Fatalf("the handshake worked with %v", st.CurveID)
 			}
 		})
 	}
+}
+
+// agentHandshake dials a TLS server with server's config through the agent client's
+// transport and returns the client's connection state and the first error of either
+// side.
+func agentHandshake(t *testing.T, a *AgentClient, server *tls.Config) (tls.ConnectionState, error) {
+	t.Helper()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	serr := make(chan error, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			serr <- aerr
+			return
+		}
+		defer func() { _ = c.Close() }()
+		if derr := c.SetDeadline(time.Now().Add(5 * time.Second)); derr != nil {
+			serr <- derr
+			return
+		}
+		serr <- c.(*tls.Conn).HandshakeContext(t.Context())
+	}()
+	c, err := a.http.Transport.(*swapTransport).cur.Load().DialTLSContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		return tls.ConnectionState{}, errors.Join(err, <-serr)
+	}
+	defer func() { _ = c.Close() }()
+	return c.(*tls.Conn).ConnectionState(), <-serr
 }

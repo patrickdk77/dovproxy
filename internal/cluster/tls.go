@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"dovproxy/internal/config"
+	"dovproxy/internal/kex"
 
 	"github.com/hashicorp/raft"
 )
@@ -159,7 +160,7 @@ func (s *tlsState) rpcServer() *tls.Config {
 func (s *tlsState) server() *tls.Config {
 	return &tls.Config{
 		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		CurvePreferences: kex.Groups(),
 		ClientAuth:       tls.RequireAnyClientCert,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			c := s.cur.Load().cert
@@ -172,7 +173,7 @@ func (s *tlsState) server() *tls.Config {
 func (s *tlsState) client() *tls.Config {
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS13,
-		CurvePreferences:   []tls.CurveID{tls.SecP384r1MLKEM1024},
+		CurvePreferences:   kex.Groups(),
 		InsecureSkipVerify: true, // #nosec G402 -- VerifyConnection checks the peer's chain against the current CA pool
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			c := s.cur.Load().cert

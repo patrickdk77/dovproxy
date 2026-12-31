@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"dovproxy/internal/kex"
 )
 
 // TLS is backend.tls on the side that connects: the CA certificates a backend's
@@ -51,7 +53,7 @@ func NewTLS(roots *x509.CertPool, plaintext []string, timeout time.Duration) *TL
 		return nil
 	}
 	t := &TLS{
-		base: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		base: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, CurvePreferences: kex.Groups(),
 			ClientSessionCache: tls.NewLRUClientSessionCache(0)},
 		plaintext: map[string]bool{},
 		timeout:   timeout,

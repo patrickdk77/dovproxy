@@ -20,6 +20,7 @@ import (
 
 	"dovproxy/internal/cluster"
 	"dovproxy/internal/config"
+	"dovproxy/internal/kex"
 )
 
 // The link between the two replicators: HTTPS with mutual TLS, JSON bodies. The
@@ -232,7 +233,7 @@ func (f *linkFiles) current() (*tls.Certificate, *x509.CertPool) {
 func (f *linkFiles) serverConfig() *tls.Config {
 	base := &tls.Config{
 		MinVersion:       tls.VersionTLS12,
-		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		CurvePreferences: kex.Groups(),
 		ClientAuth:       tls.RequireAndVerifyClientCert,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			c, _ := f.current()
@@ -255,7 +256,7 @@ func (f *linkFiles) serverConfig() *tls.Config {
 func (f *linkFiles) clientConfig(host string) *tls.Config {
 	return &tls.Config{
 		MinVersion:       tls.VersionTLS12,
-		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+		CurvePreferences: kex.Groups(),
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			c, _ := f.current()
 			return c, nil
