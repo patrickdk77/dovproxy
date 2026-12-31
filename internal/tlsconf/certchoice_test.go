@@ -2,8 +2,11 @@ package tlsconf
 
 import (
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -173,6 +176,67 @@ func TestCertificateIsOpenSSLChoice(t *testing.T) {
 			t.Fatal(b.Err)
 		}
 		if cn, err := chosenCN(b, rawHello(c.tls13, c.suites, c.schemes...)); err != nil || cn != c.want {
+			t.Errorf("%s: %q %v, want %s", c.what, cn, err, c.want)
+		}
+	}
+}
+
+// With an RSA-4096 main certificate and a P-384 alternative one, a TLS 1.3 client that
+// lists ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256 and
+// ecdsa_secp384r1_sha384, in that order, gets the P-384 certificate with
+// ssl_server_prefer_ciphers = server and the RSA one in the client's order. A client
+// that offers only RSA schemes gets RSA either way.
+func TestRSA4096AndP384InTLS13(t *testing.T) {
+	p := newPKI(t)
+	self := func(name string, pub, key any) *x509.Certificate {
+		p.serial++
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(p.serial), Subject: pkix.Name{CommonName: name}, DNSNames: []string{"lab.test"},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := x509.ParseCertificate(der)
+		return c
+	}
+	rk, err := rsa.GenerateKey(rand.Reader, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ek, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, ec := self("rsa4096", &rk.PublicKey, rk), self("p384", &ek.PublicKey, ek)
+	ekd, _ := x509.MarshalECPrivateKey(ek)
+	rsaCert, rsaKey := p.write(t, "rsa4096.crt", &pem.Block{Type: "CERTIFICATE", Bytes: rc.Raw}),
+		p.write(t, "rsa4096.key", &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rk)})
+	ecCert, ecKey := p.write(t, "p384.crt", &pem.Block{Type: "CERTIFICATE", Bytes: ec.Raw}), p.write(t, "p384.key", &pem.Block{Type: "EC PRIVATE KEY", Bytes: ekd})
+	mixed := []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256, tls.PSSWithSHA256, tls.PKCS1WithSHA256, tls.ECDSAWithP384AndSHA384}
+	rsaOnly := []tls.SignatureScheme{tls.PSSWithSHA256, tls.PKCS1WithSHA256}
+	for _, c := range []struct {
+		what    string
+		server  bool
+		schemes []tls.SignatureScheme
+		want    string
+	}{
+		{"server order", true, mixed, "p384"},
+		{"client order", false, mixed, "rsa4096"},
+		{"server order, RSA schemes only", true, rsaOnly, "rsa4096"},
+		{"client order, RSA schemes only", false, rsaOnly, "rsa4096"},
+	} {
+		b := buildWith(t, p, func(st *doveconf.Settings) {
+			st.RequestClientCert, st.CAFile = "no", ""
+			st.MinProtocol = "TLSv1.3"
+			if c.server {
+				st.PreferCiphers = "server"
+			}
+			st.CertFile, st.KeyFile, st.AltCertFile, st.AltKeyFile = rsaCert, rsaKey, ecCert, ecKey
+		})
+		if b.Err != nil {
+			t.Fatal(b.Err)
+		}
+		if cn, err := chosenCN(b, rawHello(true, []uint16{tls.TLS_AES_256_GCM_SHA384}, c.schemes...)); err != nil || cn != c.want {
 			t.Errorf("%s: %q %v, want %s", c.what, cn, err, c.want)
 		}
 	}
