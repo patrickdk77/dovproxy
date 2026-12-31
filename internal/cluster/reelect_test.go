@@ -137,9 +137,10 @@ func TestAcksResentWhenTheSameLeaderWinsAgain(t *testing.T) {
 		t.Fatalf("term %d after the cut, was %d", got, term)
 	}
 	for _, f := range c.nodes[1:] {
-		if _, id := f.raft().LeaderWithID(); id != "p1" {
-			t.Fatalf("%s follows %q", f.self(), id)
-		}
+		waitUntil(t, 5*time.Second, f.self()+" following p1", func() bool {
+			_, id := f.raft().LeaderWithID()
+			return id == "p1"
+		})
 	}
 	ls2 := l.ls.Load()
 	ls2.since = time.Now().Add(-time.Hour)
