@@ -245,11 +245,12 @@ func TestHelloDuringSyncLeavesNoStaleMark(t *testing.T) {
 	waitUntil(t, 5*time.Second, "b's copy holds the mark and a's dsync runs", func() bool {
 		b.r.mu.Lock()
 		p := b.r.copyOfPeer["u"]
+		marked := p != nil && hasMark(p.sieveBy, "a", markDelete, "x")
 		b.r.mu.Unlock()
 		w.mu.Lock()
 		running := w.running["u"]
 		w.mu.Unlock()
-		return p != nil && hasMark(p.sieveBy, "a", markDelete, "x") && running == 1
+		return marked && running == 1
 	})
 	a.change(w, "u", "m2")
 	waitUntil(t, 5*time.Second, "the rerun noted", func() bool {

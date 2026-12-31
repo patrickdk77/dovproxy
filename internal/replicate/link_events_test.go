@@ -1118,8 +1118,9 @@ func TestRerunResetsQueued(t *testing.T) {
 		a.r.mu.Unlock()
 		b.r.mu.Lock()
 		p := b.r.copyOfPeer["u"]
+		peerQueued := p != nil && p.queued.Equal(q)
 		b.r.mu.Unlock()
-		return q.Sub(q0) >= 250*time.Millisecond && p != nil && p.queued.Equal(q)
+		return q.Sub(q0) >= 250*time.Millisecond && peerQueued
 	})
 }
 
