@@ -6,9 +6,12 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 uid=$(id -u)
 gid=$(id -g)
+mod=$(go env GOMODCACHE)
+cache=$(go env GOCACHE)
+mkdir -p "$mod" "$cache"
 exec docker run --rm --cpuset-cpus "${CGO_CPUS:-0-3}" \
 	-v "$ROOT:$ROOT" -w "$PWD" \
-	-v "$(go env GOMODCACHE):/gomod" -v "$(go env GOCACHE):/gocache" \
+	-v "$mod:/gomod" -v "$cache:/gocache" \
 	-e GOMODCACHE=/gomod -e GOCACHE=/gocache -e GOFLAGS=-p=4 -e CGO_ENABLED=1 \
 	-e GOTOOLCHAIN=local -e HOME=/tmp \
 	golang:1.27-alpine3.25 sh -c '
