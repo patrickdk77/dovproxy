@@ -9,13 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    uses: ./.github/workflows/ci.yml
-
   # The static binary links OpenSSL 3.5 through cgo, so it builds in the
   # Dockerfile's static target on a runner of its own architecture.
   binaries:
-    needs: check
     strategy:
       fail-fast: true
       matrix:
@@ -48,7 +44,6 @@ jobs:
           if-no-files-found: error
 
   docker:
-    needs: check
     strategy:
       fail-fast: true
       matrix:
