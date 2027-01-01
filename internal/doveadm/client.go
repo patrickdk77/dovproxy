@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"dovproxy/internal/route"
 )
@@ -183,12 +184,30 @@ func (c *Client) RefusedName(user string) error { return kickWhoName(user) }
 // Kick kicks user's sessions on b with "doveadm kick" and returns how many it kicked.
 // The name goes after "--", so it is never read as an option. A user whose name has '*',
 // '?' or a NUL, or that doveadm reads as an address or a network, gets ErrMaskName;
-// KickAll kicks every user.
+// KickAll kicks every user. "doveadm who" matches a name in any case, but kick finds
+// only the name as anvil has it (src/anvil/connect-limit.c), so Kick also kicks each
+// other name who lists for user. When who fails, Kick still kicks user, and returns the
+// count with who's error.
 func (c *Client) Kick(ctx context.Context, b route.Backend, user string) (int, error) {
 	if err := kickWhoName(user); err != nil {
 		return 0, err
 	}
-	return c.kick(ctx, b, "--", user)
+	names := []string{user}
+	rows, werr := c.who(ctx, b, user)
+	for _, r := range rows {
+		if !slices.Contains(names, r.name) && kickWhoName(r.name) == nil {
+			names = append(names, r.name)
+		}
+	}
+	total := 0
+	for _, name := range names {
+		n, err := c.kick(ctx, b, "--", name)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, werr
 }
 
 // KickAll kicks every user's sessions on b with "doveadm kick *" and returns how many it
@@ -222,25 +241,66 @@ func (c *Client) Who(ctx context.Context, b route.Backend, user string) (int, er
 	if err := kickWhoName(user); err != nil {
 		return 0, err
 	}
-	v, err := c.mustRun(ctx, b, cmdWho, "--", user)
+	rows, err := c.who(ctx, b, user)
 	if err != nil {
 		return 0, err
 	}
-	if len(v)%whoColumns != 0 {
-		return 0, fmt.Errorf("backend %s: who sent %d values, not rows of %d", b.ID, len(v), whoColumns)
-	}
 	total := 0
+	for _, r := range rows {
+		total += r.conns
+	}
+	return total, nil
+}
+
+// whoRow is one row of "doveadm who" for a user: the name as anvil has it and its
+// connections.
+type whoRow struct {
+	name  string
+	conns int
+}
+
+// who returns the rows "doveadm who" lists for user: those whose name has user's
+// routing key, route.NormalizeUser. Dovecot's match folds only ASCII letters
+// (src/lib/wildcard-match.c), so who goes out with whoMask and the key picks the rows.
+func (c *Client) who(ctx context.Context, b route.Backend, user string) ([]whoRow, error) {
+	v, err := c.mustRun(ctx, b, cmdWho, "--", whoMask(user))
+	if err != nil {
+		return nil, err
+	}
+	if len(v)%whoColumns != 0 {
+		return nil, fmt.Errorf("backend %s: who sent %d values, not rows of %d", b.ID, len(v), whoColumns)
+	}
+	key := route.NormalizeUser(user)
+	var rows []whoRow
 	for i := 0; i < len(v); i += whoColumns {
-		if !strings.EqualFold(v[i], user) {
+		if route.NormalizeUser(v[i]) != key {
 			continue
 		}
 		n, err := strconv.Atoi(v[i+1])
 		if err != nil || n < 0 {
-			return 0, fmt.Errorf("backend %s: who sent %q as a connection count", b.ID, v[i+1])
+			return nil, fmt.Errorf("backend %s: who sent %q as a connection count", b.ID, v[i+1])
 		}
-		total += n
+		rows = append(rows, whoRow{v[i], n})
 	}
-	return total, nil
+	return rows, nil
+}
+
+// whoMask is user with a '*' for each run of bytes that may stand for a letter Dovecot
+// does not fold to the key's: every non-ASCII byte, and 'i' and 'k', which
+// strings.ToLower also makes of U+0130 and U+212A.
+func whoMask(user string) string {
+	var m strings.Builder
+	star := false
+	for i := 0; i < len(user); i++ {
+		if c := user[i]; c < utf8.RuneSelf && c|0x20 != 'i' && c|0x20 != 'k' {
+			m.WriteByte(c)
+			star = false
+		} else if !star {
+			m.WriteByte('*')
+			star = true
+		}
+	}
+	return m.String()
 }
 
 // syncLockTimeout is the -l of Sync, the lock timeout the replicator's sync passes,

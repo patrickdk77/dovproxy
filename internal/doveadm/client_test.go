@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"dovproxy/internal/route"
 )
@@ -38,9 +40,13 @@ func TestClientKickWhoProcessesAnvil(t *testing.T) {
 		switch line {
 		case "\t\tkick\t--\talice@example.com":
 			return []string{"\n+\n", "2\t"}
+		case "\t\tkick\t--\tAlice@Example.com":
+			return []string{"\n+\n1\t"}
+		case "\t\twho\t--\tnobody@example.com":
+			return []string{"\n+\n"}
 		case "\t\tkick\t--\tnobody@example.com":
 			return []string{"\n+\n0\t"}
-		case "\t\twho\t--\talice@example.com":
+		case "\t\twho\t--\tal*ce@example.com":
 			return []string{"Alice@Example.com\t2\timap\t(10 11)\t(192.0.2.5)\t", "alice@example.com\t1\tpop3\t(12)\t()\t\n+\n"}
 		case "\t\twho\t-1":
 			return []string{"alice@example.com\timap\t10\t192.0.2.5\t\talt-a\t" +
@@ -54,7 +60,7 @@ func TestClientKickWhoProcessesAnvil(t *testing.T) {
 	}}
 	c, b := clientFor(t, f)
 	ctx := t.Context()
-	if n, err := c.Kick(ctx, b, "alice@example.com"); err != nil || n != 2 {
+	if n, err := c.Kick(ctx, b, "alice@example.com"); err != nil || n != 3 {
 		t.Errorf("kick: %d %v", n, err)
 	}
 	if n, err := c.Kick(ctx, b, "nobody@example.com"); err != nil || n != 0 {
@@ -74,6 +80,107 @@ func TestClientKickWhoProcessesAnvil(t *testing.T) {
 	var se *StatusError
 	if _, err := c.Who(ctx, b, "carol@example.net"); !errors.As(err, &se) || se.Status != "-NOTFOUND" {
 		t.Errorf("who failing: %v", err)
+	}
+}
+
+// A user who logged in as RJ@example.com has sessions anvil keeps under that name.
+// who finds them for rj@example.com, and Kick kicks them by the name who lists.
+// whoMask sends a '*' for 'i' and 'k' because strings.ToLower makes them of U+0130 and
+// U+212A. A Go release that maps another rune to ASCII fails here.
+func TestToLowerMakesASCIIOfOnlyTwoRunes(t *testing.T) {
+	var got []rune
+	for r := rune(utf8.RuneSelf); r <= unicode.MaxRune; r++ {
+		if l := strings.ToLower(string(r)); strings.IndexFunc(l, func(c rune) bool { return c < utf8.RuneSelf }) >= 0 {
+			got = append(got, r)
+		}
+	}
+	if want := []rune{0x0130, 0x212A}; !slices.Equal(got, want) {
+		t.Errorf("strings.ToLower makes ASCII of %U, want %U", got, want)
+	}
+}
+
+func TestKickKicksTheNamesWhoLists(t *testing.T) {
+	var kicked []string
+	f := &fakeBackend{addr: "127.0.0.22", password: "pw", tcp: func(line string) []string {
+		switch line {
+		case "\t\twho\t--\trj@example.com":
+			return []string{"RJ@example.com\t3\timap\t(10 11 12)\t(192.0.2.7)\t\n+\n"}
+		case "\t\tkick\t--\trj@example.com":
+			kicked = append(kicked, "rj@example.com")
+			return []string{"\n+\n0\t"}
+		case "\t\tkick\t--\tRJ@example.com":
+			kicked = append(kicked, "RJ@example.com")
+			return []string{"\n+\n3\t"}
+		case "\t\twho\t--\t*va@example.com":
+			return []string{"\u00c9va@example.com\t1\timap\t(13)\t(192.0.2.8)\t", "Xva@example.com\t1\timap\t(14)\t(192.0.2.9)\t\n+\n"}
+		case "\t\tkick\t--\t\u00e9va@example.com":
+			kicked = append(kicked, "\u00e9va@example.com")
+			return []string{"\n+\n0\t"}
+		case "\t\tkick\t--\t\u00c9va@example.com":
+			kicked = append(kicked, "\u00c9va@example.com")
+			return []string{"\n+\n1\t"}
+		case "\t\tkick\t--\ttemp@example.com":
+			kicked = append(kicked, "temp@example.com")
+			return []string{"\n+\n0\t"}
+		case "\t\twho\t--\t*@example.com":
+			return []string{"\u039d\u0399\u039a\u039f\u03a3@example.com\t1\timap\t(15)\t(192.0.2.10)\t",
+				"\u03bd\u03b9\u03ba\u03bf\u03c2@example.com\t1\timap\t(16)\t(192.0.2.11)\t\n+\n"}
+		case "\t\tkick\t--\t\u03bd\u03b9\u03ba\u03bf\u03c3@example.com":
+			kicked = append(kicked, "\u03bd\u03b9\u03ba\u03bf\u03c3@example.com")
+			return []string{"\n+\n0\t"}
+		case "\t\tkick\t--\t\u039d\u0399\u039a\u039f\u03a3@example.com":
+			kicked = append(kicked, "\u039d\u0399\u039a\u039f\u03a3@example.com")
+			return []string{"\n+\n1\t"}
+		case "\t\twho\t--\t*brah*m@example.com":
+			return []string{"\u0130brahim@example.com\t1\timap\t(17)\t(192.0.2.12)\t\n+\n"}
+		case "\t\tkick\t--\tibrahim@example.com":
+			kicked = append(kicked, "ibrahim@example.com")
+			return []string{"\n+\n0\t"}
+		case "\t\tkick\t--\t\u0130brahim@example.com":
+			kicked = append(kicked, "\u0130brahim@example.com")
+			return []string{"\n+\n1\t"}
+		}
+		return []string{"\n-NOTFOUND\n"}
+	}}
+	c, b := clientFor(t, f)
+	ctx := t.Context()
+	if n, err := c.Kick(ctx, b, "rj@example.com"); err != nil || n != 3 {
+		t.Errorf("kick: %d %v", n, err)
+	}
+	// Dovecot folds only ASCII case, so who goes out with a '*' for the non-ASCII
+	// letter, and only the rows that fold to the user count.
+	if n, err := c.Who(ctx, b, "\u00e9va@example.com"); err != nil || n != 1 {
+		t.Errorf("who \u00e9va: %d %v", n, err)
+	}
+	if n, err := c.Kick(ctx, b, "\u00e9va@example.com"); err != nil || n != 1 {
+		t.Errorf("kick \u00e9va: %d %v", n, err)
+	}
+	// A failed who still kicks the user, and the error goes back so the caller tries
+	// again.
+	var se *StatusError
+	if n, err := c.Kick(ctx, b, "temp@example.com"); !errors.As(err, &se) || n != 0 {
+		t.Errorf("kick with who failing: %d %v", n, err)
+	}
+	// The rows count by routing key: final sigma is another account, though
+	// strings.EqualFold would match it.
+	if n, err := c.Who(ctx, b, "\u03bd\u03b9\u03ba\u03bf\u03c3@example.com"); err != nil || n != 1 {
+		t.Errorf("who sigma: %d %v", n, err)
+	}
+	if n, err := c.Kick(ctx, b, "\u03bd\u03b9\u03ba\u03bf\u03c3@example.com"); err != nil || n != 1 {
+		t.Errorf("kick sigma: %d %v", n, err)
+	}
+	// strings.ToLower makes 'i' of U+0130, so the key is ASCII and who still goes out
+	// with a '*' for each 'i'.
+	if n, err := c.Who(ctx, b, "ibrahim@example.com"); err != nil || n != 1 {
+		t.Errorf("who ibrahim: %d %v", n, err)
+	}
+	if n, err := c.Kick(ctx, b, "ibrahim@example.com"); err != nil || n != 1 {
+		t.Errorf("kick ibrahim: %d %v", n, err)
+	}
+	want := []string{"rj@example.com", "RJ@example.com", "\u00e9va@example.com", "\u00c9va@example.com", "temp@example.com",
+		"\u03bd\u03b9\u03ba\u03bf\u03c3@example.com", "\u039d\u0399\u039a\u039f\u03a3@example.com", "ibrahim@example.com", "\u0130brahim@example.com"}
+	if !slices.Equal(kicked, want) {
+		t.Errorf("kicked %q, want %q", kicked, want)
 	}
 }
 
@@ -430,7 +537,7 @@ func TestClientKickWhoRefuseMaskNames(t *testing.T) {
 		" 192.0.2.4", "192.0.2.4 ", "2001:db8::1%lo", "-h192.0.2.1", "-1", "192.0.2.4/0x10", "1e5", "4294967296",
 		"2001:db8::1%", ll + "%lo/200", "2001:db8::1%4294967296", "2001:db8:fe80::1%lo", "2001:db8:ff02::1%lo", mapped + "%lo",
 		long(255), "[" + long(255) + "]", long(255) + "/64"}
-	want := append(make([]string, 0, 1+2*len(taken)), "\t\tkick\t*")
+	want := append(make([]string, 0, 1+3*len(taken)), "\t\tkick\t*")
 	for _, u := range taken {
 		if _, err := c.Kick(t.Context(), b, u); err != nil {
 			t.Errorf("kick %q: %v", u, err)
@@ -438,7 +545,7 @@ func TestClientKickWhoRefuseMaskNames(t *testing.T) {
 		if _, err := c.Who(t.Context(), b, u); err != nil {
 			t.Errorf("who %q: %v", u, err)
 		}
-		want = append(want, "\t\tkick\t--\t"+tabEscape(u), "\t\twho\t--\t"+tabEscape(u))
+		want = append(want, "\t\twho\t--\t"+tabEscape(u), "\t\tkick\t--\t"+tabEscape(u), "\t\twho\t--\t"+tabEscape(u))
 	}
 	if got := f.got(); !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)

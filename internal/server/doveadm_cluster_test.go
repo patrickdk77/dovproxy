@@ -223,7 +223,7 @@ func TestClusterKicksThroughTheDoveadmClient(t *testing.T) {
 	dv.mu.Lock()
 	lines := slices.Clone(dv.lines)
 	dv.mu.Unlock()
-	if !slices.Equal(lines, []string{"\t\tkick\t--\tbob@example.com"}) {
+	if !slices.Equal(lines, []string{"\t\twho\t--\tbob@example.com", "\t\tkick\t--\tbob@example.com"}) {
 		t.Fatalf("doveadm lines %q", lines)
 	}
 }

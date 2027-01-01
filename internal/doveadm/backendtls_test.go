@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -76,8 +77,11 @@ func startTLSBackend(t *testing.T, f *fakeBackend, cert tls.Certificate) (tcpPor
 func TestDoveadmOverTLS(t *testing.T) {
 	pool, cert := tlsPair(t, "dovecot-1")
 	f := &fakeBackend{addr: "127.0.0.31", password: "pw", tcp: func(line string) []string {
-		if line == "\t\tkick\t--\talice@example.com" {
+		switch line {
+		case "\t\tkick\t--\talice@example.com":
 			return []string{"\n+\n", "1\t"}
+		case "\t\twho\t--\tal*ce@example.com":
+			return []string{"\n+\n"}
 		}
 		return []string{"\n-\n"}
 	}}
@@ -107,7 +111,7 @@ func TestDoveadmOverTLS(t *testing.T) {
 	if _, _, err := backendHTTP(t.Context(), cfg, wrong, http.MethodGet, nil); !errors.As(err, &he) || !errors.As(err, new(x509.HostnameError)) {
 		t.Fatalf("HTTP on a certificate for another ID: %v", err)
 	}
-	if got := f.got(); len(got) != 1 || got[0] != "\t\tkick\t--\talice@example.com" {
+	if got := f.got(); !slices.Equal(got, []string{"\t\twho\t--\tal*ce@example.com", "\t\tkick\t--\talice@example.com"}) {
 		t.Fatalf("the backend got %q", got)
 	}
 }
